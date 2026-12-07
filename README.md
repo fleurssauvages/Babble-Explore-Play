@@ -123,8 +123,8 @@ chains of calls.
 
 <p align="center">
   <img src="assets/readme/heuristic.png" alt="the learned time still needed to make a on b from each relation state" width="560"><br>
-  <sub><i>Figure 9. The time to go from one state to a goal state (here a on b), with the number of play examples
-  behind each value (grey: no examples).</i></sub>
+  <sub><i>Figure 9. The time to go from one state to a goal state (here a on b), with the effect model's probability
+  that the call making it succeeds from there (grey: no play examples behind the time).</i></sub>
 </p>
 
 ### Cognitive map
