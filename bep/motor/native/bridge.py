@@ -51,7 +51,9 @@ def enabled() -> bool:
 
 def _pair(env, x, target) -> dict:
     const, dst, src = env.pview_spec(x, target)
-    return {"const": const, "src": np.asarray(src, np.int32), "dst": np.asarray(dst, np.int32)}
+    slot, idx = env.support_spec(x, target)          # (ObjWorld.pair_view: OR-ed after the copies)
+    return {"const": const, "src": np.asarray(src, np.int32), "dst": np.asarray(dst, np.int32),
+            "or_dst": int(slot), "or_src": np.asarray(idx, np.int32)}
 
 
 def _relations(R) -> tuple[list, np.ndarray, np.ndarray]:

@@ -27,6 +27,9 @@ Relations are read from the kept keys by which pair of roles the change concerns
 
 Mirror keys (the same events seen with X and Y exchanged) are merged, keeping the order in which X is the
 body that moved.
+
+Every probe also feeds babble's Go-Explore memory (bep.babble.cells): the cell of each settled state, and the
+physical state the archive may restart from.
 """
 from __future__ import annotations
 
@@ -35,10 +38,11 @@ from collections import Counter, defaultdict
 import numpy as np
 from scipy.spatial import cKDTree
 
-from ..config import EVENTS, PROBE
+from ..config import BABBLE, EVENTS, PROBE
 from ..world.geometry import characteristic_length, quat_to_mat
 from ..world.objects import TYPES, VIEW_DIM, VIEW_S, pair_world
 from ..world.relations import CC, HC, SC, Relation, RelationSet, cc_features, hc_features, member_vector, tilt_of
+from .cells import Cells
 
 FLAGS = ("fingers", "hand", "xy", "xt", "yt", "hy")
 ORDERS = (("A", "B"), ("B", "A"))
@@ -132,12 +136,22 @@ def factor_keys(f0, f1, mo, jd) -> list[str]:
     return out
 
 
-def cell_of(f, p) -> str:
-    """A Go-Explore cell of a settled state (for the novelty archive only, never a symbol): its contact flags
-    and X's position relative to Y in object units, binned by one unit horizontally (folded: |x|, |y|) and
-    half a unit vertically, clipped to +-3 units."""
-    b = np.clip(np.round([abs(p[0]), abs(p[1]), 2 * p[2]]), -3, 3).astype(int)
-    return "".join(map(str, f)) + ":" + ",".join(map(str, b))
+def cell_of(v: np.ndarray) -> list[str]:
+    """Go-Explore cells of settled pair views v (N, VIEW_DIM) (bep.babble.cells; never a symbol): the contact
+    flags; X's position relative to Y in contact units, binned by one unit horizontally (folded: |x|, |y|) and
+    half a unit vertically; the hand's position relative to X in X's half extents, binned by one unit (folded:
+    |x|, |y|); positions clipped to +-BABBLE['cell_clip'] bins; the gripper's opening relative to X's grasp
+    width, cut at BABBLE['cell_open'] (narrower than X, about X's width, wider)."""
+    v = np.atleast_2d(v)
+    f = flags(v)
+    c = BABBLE["cell_clip"]
+    p = cc_features(v, VIEW_S, "AB")["p"]
+    h = hc_features(v, VIEW_S, rotation=False)
+    bx = np.clip(np.round(np.stack([np.abs(p[:, 0]), np.abs(p[:, 1]), 2 * p[:, 2]], 1)), -c, c).astype(int)
+    bh = np.clip(np.round(np.stack([np.abs(h["p"][:, 0]), np.abs(h["p"][:, 1]), h["p"][:, 2]], 1)), -c, c).astype(int)
+    w = np.digitize(h["width"], BABBLE["cell_open"])
+    return ["".join(map(str, f[i])) + ":" + ",".join(map(str, bx[i])) + ":" + ",".join(map(str, bh[i])) + f":{w[i]}"
+            for i in range(len(v))]
 
 
 def command_class(kind: str, dE) -> str:
@@ -192,51 +206,47 @@ class Events:
     def __init__(self):
         self.recs: list[dict] = []
         self.rows: Rows = Rows()
+        self.cells = Cells()
 
     def add(self, recs: list[dict]) -> None:
         base = len(self.recs)
         for k, r in enumerate(recs):
             r["uid"] = base + k
         self.recs += recs
-        self._rows(recs)
+        for r, cells in zip(recs, self._rows(recs)):
+            if cells is not None:
+                self.cells.visit(cells, r["commands"], r["pair"], r.get("origin"))
+        self.cells.forget()
         for r in recs:
             _compact(r)
-        self._forget_states()
 
     def __setstate__(self, state: dict) -> None:
         """Event stores pickled in the earlier layout (every view per row, raw snapshots in the records) are
         converted: their settled views stored once per probe and role order, their records compacted (the raw
-        snapshots may come from another sensor layout: the stored views are used, not rebuilt)."""
+        snapshots may come from another sensor layout: the stored views are used, not rebuilt).  Stores from
+        before the cell archive start with an empty one (their records' physical states are dropped)."""
         self.__dict__.update(state)
         if not isinstance(self.rows, Rows):
             self.rows = _convert_rows(self.rows)
         if dict.__contains__(self.rows, "v_start"):
             self.rows = _slim_rows(self.rows)
+        dict.pop(self.rows, "cell", None)
+        if "cells" not in state:
+            self.cells = Cells()
         for r in self.recs:
             _compact(r)
-        self._forget_states()
 
-    def _forget_states(self) -> None:
-        """Commands keep their physical state only while a restart may start from them (the probes of the latest
-        BABBLE['restart_pool'] rows, restart_bases): tens of MB over a full store otherwise."""
-        if not len(self):
-            return
-        idx = np.flatnonzero(self.rows["order"] == 0)[-EVENTS_POOL():]
-        oldest = int(self.rows["uid"][idx].min()) if len(idx) else len(self.recs)
-        for r in self.recs[:oldest]:
-            if r["commands"] and "state" in r["commands"][0]:
-                for c in r["commands"]:
-                    c.pop("state", None)
-                    c.pop("ctrl", None)
-
-    def _rows(self, recs) -> None:
-        """Per command and role order: views, flags, motion, key (appended to self.rows)."""
+    def _rows(self, recs) -> list:
+        """Per command and role order: views, flags, motion, key (appended to self.rows).  Returns, per probe,
+        the cells of its settled states in role order (X, Y) = its pair (None: a probe without commands)."""
         new = defaultdict(list)
         views, n_views = [], len(self.rows.views)
+        cells_out = []
         for r in recs:
             env = pair_world(*r["pair"])
             cmds = r["commands"]
             if not cmds:
+                cells_out.append(None)
                 continue
             sets = np.array([r["s_init"]] + [c["s_set"] for c in cmds])
             st = np.array([c["s_start"] for c in cmds])
@@ -244,12 +254,13 @@ class Events:
             rest = r["s_rest"]
             for o, (x, y) in enumerate(ORDERS):
                 vs = env.pair_view(sets, x, y)
+                if o == 0:
+                    cells_out.append(cell_of(vs))
                 v0, v1 = env.pair_view(st, x, y), env.pair_view(en, x, y)
                 vr = env.pair_view(rest, x, y)
                 f = flags(vs).astype(np.int8)
                 mo = motion(v0, v1, vs[:-1], vs[1:])
                 jd = joint_dir(vs[:-1], vs[1:])
-                pv = cc_features(vs, VIEW_S, "AB")["p"]
                 pair = tuple(r["pair"]) if o == 0 else tuple(r["pair"][::-1])
                 base = n_views                                  # vs[0..n], then the rest view
                 views += [vs, vr[None]]
@@ -283,10 +294,9 @@ class Events:
                     new["dEz"].append(float(dE[2]))
                     new["cmdc"].append(command_class(cmds[j]["kind"], dE))
                     new["factors"].append(tuple(factor_keys(f[j], f[j + 1], int(mo[j]), int(jd[j]))))
-                    new["cell"].append(cell_of(f[j + 1], pv[j + 1]))
         rows = self.rows
         for k, v in new.items():
-            if k in ("key", "pair", "kind", "cmdc", "factors", "cell"):
+            if k in ("key", "pair", "kind", "cmdc", "factors"):
                 arr = np.empty(len(v), dtype=object)
                 arr[:] = v
             else:
@@ -295,36 +305,10 @@ class Events:
                              else np.concatenate([dict.__getitem__(rows, k), arr]))
         if views:
             rows.views = np.concatenate([rows.views] + [v.astype(VIEW_DTYPE) for v in views])
+        return cells_out
 
     def __len__(self):
         return len(self.rows.get("key", []))
-
-    # --------------------------------------------------------- the novelty archive
-    def restart_bases(self, rng, n: int) -> list:
-        """n archived end states to restart probes from, as Go-Explore returns to cells: a cell (the settled
-        contact flags and a coarse bin of X's position relative to Y, ``cell_of``) is chosen with weight
-        1 / sqrt(1 + its count), then a state in it."""
-        if not len(self):
-            return []
-        cell = self.rows["cell"]
-        idx = np.flatnonzero(self.rows["order"] == 0)[-EVENTS_POOL():]
-        if not len(idx):
-            return []
-        cells = defaultdict(list)
-        for i in idx:
-            cells[cell[i]].append(i)
-        names = sorted(cells)
-        counts = Counter(cell[self.rows["order"] == 0])
-        w = np.array([1.0 / np.sqrt(1.0 + counts[k]) for k in names])
-        pick = [cells[names[c]][int(rng.integers(len(cells[names[c]])))]
-                for c in rng.choice(len(names), size=n, p=w / w.sum())]
-        out = []
-        for i in pick:
-            r = self.recs[self.rows["uid"][i]]
-            c = r["commands"][self.rows["cmd"][i]]
-            if "state" in c:                                # (kept for the restart pool, _forget_states)
-                out.append({"pair": tuple(r["pair"]), "state": c["state"], "ctrl": c["ctrl"]})
-        return out
 
     def trim(self, max_probes: int) -> None:
         """Keep the most recent ``max_probes`` probes (and their rows and views): memory over long runs."""
@@ -427,22 +411,17 @@ def _slim_rows(rows: Rows) -> Rows:
     return rows
 
 
-RAW = ("s_start", "s_end", "s_set")
+RAW = ("s_start", "s_end", "s_set", "state", "ctrl")
 
 
 def _compact(r: dict) -> None:
-    """Drop a probe record's raw sensor snapshots once its rows exist (the rows keep their pair views): later
-    readers use its pair and each command's state and ctrl (restarts)."""
+    """Drop a probe record's raw sensor snapshots and physical states once its rows exist (the rows keep their
+    pair views, the cell archive the states it may restart from): later readers use its pair and commands."""
     r.pop("s_rest", None)
     r.pop("s_init", None)
     for c in r["commands"]:
         for k in RAW:
             c.pop(k, None)
-
-
-def EVENTS_POOL() -> int:
-    from ..config import BABBLE
-    return BABBLE["restart_pool"]
 
 
 # ------------------------------------------------------------------ keys: candidates, contingency, chunks
@@ -589,15 +568,25 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
     if len(sel) >= EVENTS["min_members"]:
         V = R["v_set"][sel]
         fh = hc_features(V, VIEW_S, rotation=False, body=True)
-        # how often gripping X and moving up carries it (the affordance's precision)
+        g = Relation("g?", HC, {"c_l": True, "c_r": True}, member_vector(HC, fh), membership_radius(fh["body"]),
+                     body_members=fh["body"], stats={"contact_only": True})
+        # the affordance's precision: how often moving up from one of the relation's own grasps (a state on the
+        # table whose grasp features lie within the membership radius of its members) carries X.  Every state
+        # with both fingers on X would also count fingertips closed past an edge, which never carry: the ratio
+        # would then measure how often babble reaches those, not the relation
         f0 = np.array(list(R["f0"]))
         L = characteristic_length(R.views[:, VIEW_S.A_ext][R["i_pre"]])     # X's size (the same in every view)
         lifting = (f0[:, 0] == 2) & (f0[:, 3] == 1) & (R["dEz"] > EVENTS["moved"] * L) & (R["kind"] == "move")
-        prec = float(held[lifting].mean()) if lifting.any() else 0.0
-        g = Relation("g?", HC, {"c_l": True, "c_r": True}, member_vector(HC, fh), membership_radius(fh["body"]),
-                     body_members=fh["body"], stats={"contact_only": True})
+        li = np.flatnonzero(lifting)
+        from_g = np.zeros(len(li), bool)
+        if len(li):
+            d, _ = g._tree.query(hc_features(R.view("v_pre", li), VIEW_S, rotation=False, body=True)["body"], k=1)
+            from_g = d <= g.delta
+        prec = float(held[li[from_g]].mean()) if from_g.any() else 0.0
+        prec_any = float(held[li].mean()) if len(li) else 0.0
         g.stats.update(members=int(len(sel)), verified_carry=True, lift_precision=round(prec, 3),
-                       precision_on_events=round(prec, 3), dynamic=False,
+                       precision_on_events=round(prec, 3), lifts_from_members=int(from_g.sum()),
+                       lift_precision_any=round(prec_any, 3), dynamic=False,
                        lift_subjects=dict(Counter(R["pair"][i][0] for i in sel)),
                        **{"from": "X left its support and follows the hand, both fingers on X"})
         rels.append(g)

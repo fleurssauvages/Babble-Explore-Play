@@ -1,6 +1,7 @@
 """Learning: epochs of curiosity-driven activities (babble, explore, play, imagine), with sleep between them.
 
-    python -m bep.learn --scene pair_cubes --epochs 4          # -> runs/pair_cubes/
+    python -m bep.learn --scene 2cubes --epochs 4              # -> runs/2cubes/
+    python -m bep.learn --scene 3cubes --epochs 4              # -> runs/3cubes/
 
 Epoch k:
   * activities, until LOOP['epoch_s'] of wall time: the arbiter (bep.arbiter) picks babble, explore of a
@@ -107,6 +108,8 @@ def remap_modes(archive, old_bits: list, new_bits: list) -> None:
 class Loop:
     def __init__(self, out: Path, scene: str, seed: int = 0, workers: int | None = None):
         from .workers import Pool
+        from .world.scenes import scene_name
+        scene = scene_name(scene)
         self.out, self.scene_name, self.seed = Path(out), scene, seed
         self.out.mkdir(parents=True, exist_ok=True)
         self.scene = scene_info(scene)
@@ -207,7 +210,7 @@ class Loop:
         if name == "babble":
             start = len(self.events)
             st = babble_block(self.pool, self.events, self.rng, task_seed(self.seed, 5000 + self.n_blocks),
-                              schema_bases=self.schema_bases)
+                              schema_bases=self.schema_bases, table_dir=self.out)
             competence = 1.0 - st["novelty"]
             for ext in self.extensions:                      # how well the event predictor foresaw them
                 c = ext.babble_competence(self.events, start) if hasattr(ext, "babble_competence") else None
@@ -319,7 +322,7 @@ def make_loop(args) -> Loop:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--scene", default="pair_cubes")
+    ap.add_argument("--scene", default="2cubes", help="learning scene: 2cubes or 3cubes")
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--out", default=None)
     ap.add_argument("--seed", type=int, default=0)

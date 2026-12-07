@@ -176,7 +176,7 @@ def call_and_record(env, R, lib, t: str, x: str, target) -> tuple[dict, dict]:
     g1, p1 = relation_graph(env, R), object_poses(env)
     ok = call_succeeded(out["result"], made_instance(prim.kind, t, x, target), as_tuples(g0), as_tuples(g1))
     rec = _record(env, prim, x, target, g0, p0, g1, p1, ok, out["result"], out["time"])
-    rec.update(flags0=[int(v) for v in flags(view0)], phi0=round(phi0, 3),
+    rec.update(relations=sorted(r.name for r in R), flags0=[int(v) for v in flags(view0)], phi0=round(phi0, 3),
                hop0=round(hop0, 3) if np.isfinite(hop0) else None)
     start = {"primitive": t, "ok": ok, "view": view0, "ctrl": ctrl0, "pair": prim.role_pair(env, x, target),
              "flags0": rec["flags0"], "before": rec["before"], "x": x, "target": rec["target"]}
@@ -201,7 +201,11 @@ def _plausible(env, lib, proto, rels, poses, cands, rng):
             continue
         prim, field, _ = lib[t]
         rec = context_record(env, prim, field, x, target, rels, poses)
-        p, _ = pre[t].predict(features(proto[t], rec)[None])
+        f = features(proto[t], rec)[None]
+        if not pre[t].fits(f):
+            keep.append(c)
+            continue
+        p, _ = pre[t].predict(f)
         if p[0] >= PLAY["pre_filter"]:
             keep.append(c)
     return keep or cands
@@ -218,6 +222,7 @@ def episode(task: dict) -> dict:
     ctx_count = Counter(tuple((h["context"][0], tuple(h["context"][1]))) for h in history if "context" in h)
     layout, joints = random_layout(env, rng)
     apply_layout(env, layout, joints=joints)
+    env.turn_home_hand(rng)                  # the hand at home, turned by a random yaw: grasps begin from any axis
     recs, starts = [], []
     for _ in range(PLAY["chain_max"]):
         g0, p0 = relation_graph(env, R), object_poses(env)

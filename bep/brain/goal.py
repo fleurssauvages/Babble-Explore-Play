@@ -7,7 +7,8 @@ robustly enter the goal (``goal_from_example``):
 
 * the example is settled as given and in GOAL['samples'] copies jittered by the Hand of God (each body
   displaced and turned a little, in its own units; moving parts' joints a little), each settled;
-* required: the object-object and object-state instances among the example's bodies that hold in at least
+* required: the object-object (among the bodies, and of each body with the table) and object-state instances
+  of the example's bodies that hold in at least
   GOAL['robust'] of these samples;
 * forbidden: near misses only, instances that (almost) never hold in the samples but are within GOAL['near']
   of holding in the example (the relation's own residual) or that appear in some jittered sample;
@@ -23,7 +24,7 @@ from collections import Counter
 import mujoco
 import numpy as np
 
-from ..config import GOAL, GRIP_MAX
+from ..config import GOAL, GRIP_MAX, TABLE
 from ..world.graph import as_tuples, object_poses, relation_graph, relation_graphs
 
 
@@ -60,11 +61,14 @@ class Goal:
 
 
 def _candidates(env, R, bodies) -> list[tuple]:
-    """Every object-object instance on an ordered pair of ``bodies`` and every object-state instance of a
-    moving part among them (the relation applying to the bodies' kinds, as bep.world.graph reads them)."""
+    """Every object-object instance on an ordered pair of ``bodies`` and of each body with the table, and every
+    object-state instance of a moving part among them (the relation applying to the bodies' kinds, as
+    bep.world.graph reads them)."""
     kd = getattr(env, "kinds", {})
     out = [(r.name, u, v) for r in R.cc for u in bodies for v in bodies
            if u != v and r.applies(kd.get(u), kd.get(v))]
+    out += [(r.name, u, TABLE) for r in R.cc for u in bodies
+            if u not in getattr(env, "fixtures", {}) and r.applies(kd.get(u), "spot")]
     out += [(r.name, u, "") for r in R.sc for u in bodies if u in env.fixtures and r.applies(kd.get(u))]
     return out
 
@@ -73,11 +77,16 @@ def residuals(env, R, sens, insts) -> dict:
     """Distance (object units) of each instance's feature to its relation's members in state ``sens``
     (0: it holds geometrically)."""
     from ..world.geometry import Spot
+    from ..world.graph import table_spot
     from ..world.objects import VIEW_S
     from ..world.relations import cc_features, sc_features
     out, feats = {}, {}
     for q, u, v in insts:
         r = R.get(q)
+        if v == TABLE:                                  # against the table spot under u (bep.world.graph)
+            view = env.pair_view(sens, u, table_spot(env, sens, u, r))
+            out[(q, u, v)] = float(np.asarray(r.residual_f(cc_features(view, VIEW_S, "AB"))).reshape(-1)[0])
+            continue
         if (u, v) not in feats:
             view = env.pair_view(sens, u, v if v else Spot(0.0, 0.0, 0.0))
             feats[(u, v)] = cc_features(view, VIEW_S, "AB") if v else sc_features(view, VIEW_S, "A")

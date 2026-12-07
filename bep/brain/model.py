@@ -62,7 +62,7 @@ class WorldModel:
 
     def made(self, key) -> tuple | None:
         t, x, tt = key
-        return made_instance(self.models[t].prim_kind, t, x, tt if tt != "spot" else None)
+        return made_instance(self.models[t].prim_kind, t, x, tt)
 
     def outcomes(self, s: frozenset, poses: dict, key: tuple) -> list:
         """[(probability, next state, duration, next poses)] of a call from s: success first, then failure;

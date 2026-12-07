@@ -26,7 +26,7 @@ tasks, on the floating hand or on the full arm.
   reorganises what they learned between epochs. Each block is named after the brain function it resembles; the names are analogies, not models of the brain.</i></sub>
 </p>
 
-Learning is a sequence of **epochs** (`python -m bep.learn`). Within an epoch, curiosity hands about 60 s of
+Learning is a sequence of **epochs** (`python -m bep.learn`). Within an epoch, curiosity hands about 30 s of
 wall time to babble, explore, play and imagine, block by block; between epochs, sleep reorganises what was
 learned. Each block is the counterpart of a mechanism of development or of the brain:
 
@@ -159,16 +159,18 @@ success reward (dopamine burst) + barrier (withdrawal reflex).
 ### Learn
 
 ```bash
-python -m bep.learn --epochs 5
+python -m bep.learn --scene 3cubes --epochs 5
 ```
 
-Learning saves its progress in `runs/pair_cubes/`, with a snapshot `epoch_<k>/` after every epoch. Rerunning with a
-larger `--epochs` continues the run where it stopped.
+There are two learning scenes: `2cubes` (the default) and `3cubes`. Babble and explore always work on pairs of
+bodies; the scene only changes play, which in `3cubes` also meets a third body (for example one already resting on
+the target). Learning saves its progress in `runs/<scene>/`, with a snapshot `epoch_<k>/` after every epoch.
+Rerunning with a larger `--epochs` continues the run where it stopped.
 
 - `--seed 7 --out runs/seed7` starts a separate run with seed `7` (default `0`).
 - `--workers 4` limits learning to four worker processes (default: every core).
 
-Each epoch is a fixed budget of wall time (60 s of activities, then sleep). Run nothing else heavy alongside, or the
+Each epoch is a fixed budget of wall time (30 s of activities, then sleep). Run nothing else heavy alongside, or the
 epoch learns less.
 
 ### Solve a task
@@ -178,7 +180,8 @@ python -m bep.brain.solve --scene cubes4 --task tower
 ```
 
 The solver plans over the schemas' learned effects, then executes each call with Spike-MPPI on the Franka arm. It
-loads the latest learning snapshot under `runs/`. Cubes are listed from bottom to top.
+loads the latest learning snapshot of `3cubes` under `runs/` (`--learned-from 2cubes` for the two-cube learning,
+`--learning <dir>` for a given one). Cubes are listed from bottom to top.
 
 | Task options | Goal |
 |---|---|
@@ -243,7 +246,7 @@ bep/
     ├── relations.py        relational state and discovered relations
     ├── hog.py              the Hand of God, which moves the floating hand
     ├── reach.py            the arm's reachability map
-    └── scenes.py           pair_cubes, cubes4, cubes6
+    └── scenes.py           2cubes, 3cubes (learning), cubes4, cubes6 (tasks)
 ```
 
 ## Install

@@ -5,10 +5,13 @@ Action a = (primitive, subject X, target T), T = cube or table spot.
 Everything below is fitted from the play log; no transition rule is written:
 
 * success      P(ok | s, a): logistic regression on role-relative features
-               (per discovered relation r: #r(., X), #r(X, .), #r(., T),
-               #r(T, .); hand relations on X / on others; T is a spot;
+               (per discovered relation r: #r(., X), #r(X, body), #r(., T),
+               #r(T, body), r(X, table), r(T, table); hand relations on X /
+               on others; T is a spot;
                |XT|; reach radius of X and T; clearance around T; heights)
-* duration     E[t | ok, s, a]: ridge regression on the same features
+* duration     E[t | ok, s, a]: ridge regression on the same features, kept within the durations of the
+               successful calls it was fitted on (a linear fit extrapolates, e.g. to no time at all, in contexts
+               play never met)
 * relations    for every possible instance (r, u, v) after the call:
                P(holds after | it held before, roles(u, v), outcome) with
                roles in {X, T, O(ther), E(hand)}: one smoothed table for
@@ -31,25 +34,28 @@ from pathlib import Path
 import numpy as np
 from scipy.special import expit
 
-from ..config import EXEC, HAND
+from ..config import EXEC, HAND, TABLE
 from ..world.objects import SPOT, kind_shape
 from ..world.relations import CC, HC
 
 
 # ------------------------------------------------------------------ success
 def made_instance(kind: str, t: str, x: str, target) -> tuple | None:
-    """The relation instance a call (primitive t of the given relation kind, subject x) is meant to make."""
+    """The relation instance a call (primitive t of the given relation kind, subject x) is meant to make: an
+    object-object relation with its target body, or with the table for a table spot (``target`` a spot, its
+    coordinates, or "spot")."""
     if kind == "hand-object":
         return (t, HAND, x)
     if kind == "object-state":
         return (t, x, "")
-    return (t, x, target) if isinstance(target, str) else None
+    if target is None:
+        return None
+    return (t, x, target) if isinstance(target, str) and target != "spot" else (t, x, TABLE)
 
 
 def call_succeeded(result: str, made, before, after) -> bool:
-    """The call finished and made its relation.  Without a relation instance to check (a table spot: no body to
-    relate to), finishing is the test: the executor reports done only once the goal held relative to the spot
-    """
+    """The call finished and made its relation (with the table for a placement on a table spot).  Without a
+    relation instance to check, finishing is the test."""
     before, after = set(map(tuple, before)), set(map(tuple, after))
     if result != "done":
         return False
@@ -62,11 +68,32 @@ def role(o: str, x: str, t) -> str:
         return "-"                                  # second slot of a state relation
     if o == HAND:
         return "hand"
+    if o == TABLE:
+        return "table"
     if o == x:
         return "X"
     if isinstance(t, str) and o == t:
         return "T"
     return "O"
+
+
+def roles_of(inst, x: str, t, rels) -> tuple:
+    """The roles of an instance's two ends in a call.  An instance between bystanders (bodies other than X and
+    the target, or the table) refines each bystander by its own relations before the call, read in roles
+    (e.g. "O[r0(O,table)]": resting on the table, "O[g0(hand,O)]": held, "O[r0(O,O)]": on another
+    bystander): what a call does to a bystander depends on what it is doing, and a context never seen falls
+    back to the frame assumption (EffectModel.p_inst).  An instance with X, the target or the hand is the
+    call's own effect: plain roles."""
+    _, u, v = inst
+    ru, rv = role(u, x, t), role(v, x, t)
+    if ru not in ("O", "table") or rv not in ("O", "table", "-"):
+        return ru, rv
+
+    def refine(o, r):
+        if r != "O":
+            return r
+        return "O[" + ",".join(sorted({f"{q}({role(a, x, t)},{role(b, x, t)})" for (q, a, b) in rels if o in (a, b)})) + "]"
+    return refine(u, ru), refine(v, rv)
 
 
 def target_pos(t, poses, x=None) -> np.ndarray:
@@ -95,10 +122,12 @@ def features(rels: set, poses: dict, x: str, t, cc_names, hc_names, shapes, sc_n
     for s in sc_names:                              # states of X, of T, and of whatever X rests on / in
         f += [float((s, x, "") in rels), float((s, tname, "") in rels) if tname else 0.0,
               float(sum((s, v, "") in rels for (q, u, v) in rels if q in cc_names and u == x))]
-    for r in cc_names:
-        f += [sum(1 for (q, u, v) in rels if q == r and v == x), sum(1 for (q, u, v) in rels if q == r and u == x),
+    for r in cc_names:                              # with bodies, then with the table (X on a body is not X on the table)
+        f += [sum(1 for (q, u, v) in rels if q == r and v == x),
+              sum(1 for (q, u, v) in rels if q == r and u == x and v != TABLE),
               sum(1 for (q, u, v) in rels if q == r and v == tname) if tname else 0,
-              sum(1 for (q, u, v) in rels if q == r and u == tname) if tname else 0]
+              sum(1 for (q, u, v) in rels if q == r and u == tname and v != TABLE) if tname else 0,
+              float((r, x, TABLE) in rels), float((r, tname, TABLE) in rels) if tname else 0.0]
     for g in hc_names:
         f += [float((g, HAND, x) in rels), float(any(q == g and v != x for (q, u, v) in rels))]
     px = np.asarray(poses[x], float)
@@ -115,6 +144,7 @@ def features(rels: set, poses: dict, x: str, t, cc_names, hc_names, shapes, sc_n
 
 def candidate_instances(objects, cc_names, hc_names, sc_names=(), parts=()):
     out = [(r, u, v) for r in cc_names for u in objects for v in objects if u != v]
+    out += [(r, u, TABLE) for r in cc_names for u in objects]
     out += [(g, HAND, u) for g in hc_names for u in objects]
     out += [(s, u, "") for s in sc_names for u in parts]
     return out
@@ -122,12 +152,19 @@ def candidate_instances(objects, cc_names, hc_names, sc_names=(), parts=()):
 
 # ------------------------------------------------------------------ models
 class Logistic:
-    def __init__(self, l2: float = 1.0):
-        self.l2 = l2
+    """L2-regularised logistic regression.  ``standardize=False``: the inputs are used in their own units, for
+    features that already share one (counts of relations): z-scored, a feature seen once in many records
+    would be worth tens of standard deviations, and one observation would drive its prediction to certainty;
+    in its own units the penalty keeps a rarely seen feature near the base rate."""
+    def __init__(self, l2: float = 1.0, standardize: bool = True):
+        self.l2, self.standardize = l2, standardize
 
     def fit(self, X, y, sw=None):
         sw = np.ones(len(y)) if sw is None else np.asarray(sw, float)
-        self.mu, self.sd = X.mean(0), X.std(0) + 1e-6
+        if self.standardize:
+            self.mu, self.sd = X.mean(0), X.std(0) + 1e-6
+        else:
+            self.mu, self.sd = np.zeros(X.shape[1]), np.ones(X.shape[1])
         Z = np.hstack([(X - self.mu) / self.sd, np.ones((len(X), 1))])
         w = np.zeros(Z.shape[1])
         for _ in range(50):                                   # Newton / IRLS (sample weights sw)
@@ -185,7 +222,8 @@ class EffectModel:
     def fit(self, recs: list[dict]) -> "EffectModel":
         """Success and duration, relation effects and offsets, from executed calls: play's (by the learning's
         body) and, when given, the robot's validation calls (source "robot", each weighted by its "weight")."""
-        recs = ex = [r for r in recs if r.get("source", "executed") in ("executed", "robot")]
+        recs = [r for r in recs if r.get("source", "executed") in ("executed", "robot")]
+        recs = ex = known_under(recs, self.cc + self.hc + self.sc)
         y = np.array([r["success"] for r in ex], float)
         X = np.array([self.phi(r) for r in ex]) if ex else None
         t = np.array([r["time"] for r in ex], float)
@@ -202,12 +240,12 @@ class EffectModel:
             tgt = r["target"]
             for inst in candidate_instances(r["objects"], self.cc, self.hc, self.sc, r.get("parts", [])):
                 q, u, v = inst
-                key = (bool(r["success"]), inst in before, q, role(u, r["x"], tgt), role(v, r["x"], tgt))
+                key = (bool(r["success"]), inst in before, q, *roles_of(inst, r["x"], tgt, before))
                 w = float(r.get("weight", 1.0))
                 tab[key][0] += w * float(inst in after)
                 tab[key][1] += w
             for (q, u, v) in after:
-                if q in self.cc:
+                if q in self.cc and v != TABLE:
                     pu, pv = np.asarray(r["pose_after"][u]), np.asarray(r["pose_after"][v])
                     offs[q].append((pu - pv) / pair_scale(sh[u], sh[v]))
             if r["success"] and tgt is None:            # state / hand-object primitive: X's own displacement
@@ -231,7 +269,7 @@ class EffectModel:
         # Laplace-smoothed base rate: a primitive seen only succeeding (or failing) is not certain of it
         self.p_success_base = float((np.sum(sw * y) + 1.0) / (np.sum(sw) + 2.0)) if len(y) else 0.5
         if len(y) and len(set(y)) == 2:
-            self.success = Logistic().fit(X[:, :self.nrel], y, sw)
+            self.success = Logistic(standardize=False).fit(X[:, :self.nrel], y, sw)
         else:
             self.success = _Constant(self.p_success_base)
 
@@ -243,6 +281,7 @@ class EffectModel:
         self.duration = Ridge(3.0).fit(X[ok], t[ok], sw[ok]) if ok.sum() > 5 else None
         self.t_fail = float(np.average(t[~ok], weights=sw[~ok])) if (~ok).any() else EXEC["timeout_s"]
         self.t_mean = float(np.average(t[ok], weights=sw[ok])) if ok.any() else EXEC["timeout_s"] / 2
+        self.t_range = (float(t[ok].min()), float(t[ok].max())) if ok.any() else (0.0, EXEC["timeout_s"])
 
     def learn(self, rels, poses, x, t, success: bool, duration: float, weight: float = 1.0) -> None:
         """One real call (the model learns from real experience): appended with ``weight`` and the
@@ -272,7 +311,8 @@ class EffectModel:
             i = rng.integers(len(y), size=len(y))
             yi, wi = y[i], sw[i]
             p0 = float((np.sum(wi * yi) + 1.0) / (np.sum(wi) + 2.0))
-            out.append(Logistic().fit(X[i][:, :self.nrel], yi, wi) if len(set(yi)) == 2 else _Constant(p0))
+            out.append(Logistic(standardize=False).fit(X[i][:, :self.nrel], yi, wi) if len(set(yi)) == 2
+                       else _Constant(p0))
         return out
 
     def phi_now(self, rels, poses, x, t) -> np.ndarray:
@@ -289,7 +329,7 @@ class EffectModel:
         """Number of leading relational features (roles of X and the target in the relations): success is
         predicted from these only, which transfer across numbers and layouts of bodies; geometry is left to
         the primitives' own fields (time, coverage)."""
-        return 3 * len(self.sc) + 4 * len(self.cc) + 2 * len(self.hc)
+        return 3 * len(self.sc) + 6 * len(self.cc) + 2 * len(self.hc)
 
     def p_ok(self, rels, poses, x, t) -> float:
         f = features(rels, poses, x, t, self.cc, self.hc, self.shapes, self.sc)
@@ -299,7 +339,7 @@ class EffectModel:
         if not ok or self.duration is None:
             return self.t_fail if not ok else self.t_mean
         return float(np.clip(self.duration.predict(features(rels, poses, x, t, self.cc, self.hc, self.shapes, self.sc))[0],
-                             0.0, EXEC["timeout_s"]))
+                             *self.t_range))
 
     def p_inst(self, ok: bool, held: bool, q, ru, rv) -> float:
         c, n = self.table.get((ok, held, q, ru, rv), (0.0, 0.0))
@@ -311,7 +351,7 @@ class EffectModel:
 
     def predict_relations(self, rels, objects, x, t, ok: bool) -> dict:
         """P(holds after) for every candidate instance, given the outcome."""
-        return {inst: self.p_inst(ok, inst in rels, inst[0], role(inst[1], x, t), role(inst[2], x, t))
+        return {inst: self.p_inst(ok, inst in rels, inst[0], *roles_of(inst, x, t, rels))
                 for inst in candidate_instances(objects, self.cc, self.hc, self.sc, self.parts)}
 
     def most_likely(self, rels, objects, x, t, ok: bool) -> frozenset:
@@ -369,4 +409,21 @@ def record_shapes(r) -> dict:
 
 
 def load(path) -> list[dict]:
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    """The records of a play.jsonl.  A record written before records carried the relations known when it was
+    made ("relations") is given those its file had shown by then: a relation counts as known from the first
+    record whose facts contain it."""
+    recs = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    seen: set = set()
+    for r in recs:
+        seen |= {i[0] for i in r.get("before", []) + r.get("after", [])}
+        r.setdefault("relations", sorted(seen))
+    return recs
+
+
+def known_under(recs: list[dict], names) -> list[dict]:
+    """The records made while every relation in ``names`` was known: in an older record a relation that did
+    not exist yet is absent from the facts, which would read as false.  All records when none qualifies (a
+    relation just discovered: its models start from what was seen before it)."""
+    need = set(names)
+    out = [r for r in recs if need <= set(r.get("relations", need))]
+    return out or recs

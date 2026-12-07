@@ -242,7 +242,7 @@ def run_task(env, R, lib, models, ctl, goal, support, *, max_time, seed, verbose
 
 def main() -> None:
     from ..motor.mppi import MPPIConfig, SpikeMPPI
-    from ..world.scenes import SCENES, build_scene, start_layout
+    from ..world.scenes import MINIMAL, SCENES, build_scene, start_layout
     from .tasks import BUILDERS
 
     tower_max_time = 40.0
@@ -253,6 +253,9 @@ def main() -> None:
     ap.add_argument("--learning", default=None,
                     help="learning directory, or several comma-separated (default: latest saved learning under runs/ "
                          "for each source scene)")
+    ap.add_argument("--learned-from", default=None, choices=sorted(MINIMAL),
+                    help="the learning scene whose latest saved learning is used (default: the scene's own, 3cubes for "
+                         "the cube towers); ignored with --learning")
     ap.add_argument("--episodes", type=int, default=1)
     ap.add_argument("--max-time", type=float, default=None,
                     help=f"simulated seconds per episode (default {tower_max_time:g} s for tower, "
@@ -298,7 +301,7 @@ def main() -> None:
     if param is None:
         ap.error(f"{args.task} requires --param for {args.scene}")
     try:
-        learning = learning_dirs(spec, args.learning)
+        learning = learning_dirs(spec, args.learning, [args.learned_from] if args.learned_from else None)
     except FileNotFoundError as exc:
         ap.error(str(exc))
     from ..world.objects import use_body

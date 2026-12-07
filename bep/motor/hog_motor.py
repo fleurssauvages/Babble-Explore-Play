@@ -24,7 +24,7 @@ from __future__ import annotations
 import mujoco
 import numpy as np
 
-from ..config import CONTROL_DT, EXEC, EXPLORE, GRIP_MAX, HOG, SUBSTEPS
+from ..config import CONTROL_DT, EXEC, EXPLORE, GRIP_MAX, HOG, SUBSTEPS, TABLE
 from ..world.env import yaw_rot
 from ..world.geometry import mat_rotvec, quat_to_mat, rotvec_mat
 from ..world.graph import relation_graph
@@ -84,11 +84,13 @@ def hand_target(prim, env, view, rel, cfg):
     pA, yawA = _frame(view, "A")
     pB, yawB = _frame(view, "B")
     pE, RE = env.hand_pose()
-    keep_xy = prim.kind == HC and not prim.x_is_part             # only X's height matters
+    keep_xy = prim.kind == HC and not prim.x_is_part             # X stays where it is, lifted above its support
     if holding(prim, rel):
         # X carried to its place relative to Y, the hand keeping its current grip on X
-        if keep_xy:
-            pX, yawX = np.array([pA[0], pA[1], pB[2] + cfg.pXY[2]]), yawA
+        if keep_xy:                            # the node's height above the table, above what X stands over
+            from ..world.objects import SPOT
+            top = env.support_top(pA, view[VIEW_S.A_ext])
+            pX, yawX = np.array([pA[0], pA[1], top + cfg.pXY[2] - SPOT.half[2]]), yawA
         else:
             pX, yawX = pB + yaw_rot(yawB) @ np.asarray(cfg.pXY, float), yawB + cfg.yawXY
         Rx_now = quat_to_mat(view[VIEW_S.A_quat])
@@ -261,8 +263,8 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
     until a node of lower cost-to-go is reached; a hop that does not reach one within EXEC['hop_stall'] typical
     edge times ends the recovery, and Phi takes over again."""
     from .costs import PrimitiveCost
-    graph = relation_graph(env, R)
-    watch = [i for i in graph if i.rel in [r.name for r in R.cc] and i.x != x]
+    graph = {i for i in relation_graph(env, R) if i.y != TABLE}      # (the table instances are the brain's: the
+    watch = [i for i in graph if i.rel in [r.name for r in R.cc] and i.x != x]   # executor keeps and watches bodies)
     cost = PrimitiveCost(env, prim, field, x, target, keep=sorted(graph, key=str))
     pair = prim.role_pair(env, x, target)
     g_cmd = float(env.data.ctrl[env.gi] * GRIP_MAX / 255.0)
@@ -382,7 +384,7 @@ def run_primitive_hop(env, R, prim, field, x: str, target, *, timeout: float = E
     ref = prim.reference(env, x, target)
     pair = prim.role_pair(env, x, target)
     view_fn = lambda: env.pair_view(env.sensors(), x, ref)         # noqa: E731
-    graph = relation_graph(env, R)
+    graph = {i for i in relation_graph(env, R) if i.y != TABLE}      # (bodies only, as run_primitive_hog)
     watch = [i for i in graph if i.rel in [r.name for r in R.cc] and i.x != x]
     motor = HandMotor(env)
     dt = motor.dt

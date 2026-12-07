@@ -18,7 +18,7 @@ from collections import Counter
 
 import numpy as np
 
-from ..config import PLAY, task_seed
+from ..config import PLAY, TABLE, task_seed
 from ..babble.events import key_table
 
 CLASSES = ("move-up", "move-down", "move-flat", "move-none", "close", "open", "retract")
@@ -134,7 +134,8 @@ def _choose_goal(brain, s0, poses, R, rng):
     reach = _reachable(brain.model, s0, poses)
     cc, hc = {r.name for r in R.cc}, {r.name for r in R.hc}
     cands = [(abs(p - 0.5), n, s, p) for s, (p, n) in reach.items()
-             if any(i[0] in cc for i in s) and not any(i[0] in hc for i in s)]          # resting arrangements
+             if any(i[0] in cc and i[2] != TABLE for i in s) and not any(i[0] in hc for i in s)]   # resting
+    # arrangements with a relation among the bodies (every body on the table alone is not one)
     if not cands:
         return None
     _, n, goal_s, pred = min(cands, key=lambda c: (c[0], c[1], rng.random()))

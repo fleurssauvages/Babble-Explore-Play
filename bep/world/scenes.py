@@ -4,9 +4,10 @@ Nothing here is used by learning except the list of bodies.  Tasks are physical 
 bodies arranged as they should end up), built by bep.brain.tasks and read through the discovered
 relations at run time.
 
-    pair_cubes  two cubes              (minimal scene: everything is learned here)
-    cubes4      four cubes             tower (any order)       learned from pair_cubes
-    cubes6      six cubes              tower (any order)       learned from pair_cubes
+    2cubes      two cubes              learning scene (babble and explore always run on pairs; play on the scene)
+    3cubes      three cubes            learning scene (play also meets a third body, e.g. on the target)
+    cubes4      four cubes             tower, arrange, restack learned from 3cubes (bep.brain.solve --learned-from)
+    cubes6      six cubes              tower                   learned from 3cubes
 """
 from __future__ import annotations
 
@@ -34,16 +35,23 @@ class SceneSpec:
 
 
 MINIMAL = {
-    "pair_cubes": SceneSpec("pair_cubes", "AB", ["cube"]),
+    "2cubes": SceneSpec("2cubes", "AB", ["cube"]),
+    "3cubes": SceneSpec("3cubes", "ABC", ["cube"]),
 }
+LEGACY = {"pair_cubes": "2cubes"}            # earlier names of the learning scenes (saved learnings name them)
+
+
+def scene_name(name: str) -> str:
+    """A scene's current name (learnings saved under an earlier name still resolve)."""
+    return LEGACY.get(name, name)
 
 SCENES = {
     **MINIMAL,
-    "cubes4": SceneSpec("cubes4", "ABCD", ["cube"], learned_from=["pair_cubes"],
+    "cubes4": SceneSpec("cubes4", "ABCD", ["cube"], learned_from=["3cubes"],
                         tasks={"tower": ("DCBA", "bottom -> top"),
                                "arrange": ("DC/BA", "one bottom-to-top order per group"),
                                "restack": ("DCBA>ABCD", "start tower > goal tower, bottom -> top")}),
-    "cubes6": SceneSpec("cubes6", "ABCDEF", ["cube"], learned_from=["pair_cubes"],
+    "cubes6": SceneSpec("cubes6", "ABCDEF", ["cube"], learned_from=["3cubes"],
                         tasks={"tower": ("FEDCBA", "bottom -> top")}),
 }
 

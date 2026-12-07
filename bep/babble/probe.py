@@ -2,13 +2,17 @@
 
 
 A probe starts from a random relational configuration of two bodies and the hand (``sample_config``: X near
-or apart from Y, the hand near X, in the bodies' own units; the hand in the robot's working posture, pointing down, most of the time: a body schema), or from an archived state where a rare event happened (a novelty archive: rarely seen
-event keys are revisited, as Go-Explore returns to rare cells).  The hand then issues random motor
-commands, each either
+or apart from Y, the hand near X, in the bodies' own units; the hand in the robot's working posture, pointing
+down, most of the time: a body schema), or from an archived state restored as it was: a state of a rarely seen
+or still promising cell (bep.babble.cells, as Go-Explore returns to cells), or a state a schema reached.  The
+hand then issues motor commands, each either
 
-* a straight move of random direction and length (the hand keeps its orientation, with a small random turn
-  about the vertical), or
+* a straight move (the hand keeps its orientation, with a small random turn about the vertical): up, down or
+  flat, of random direction and length within that class, or
 * a finger command (close, or open),
+
+the class chosen from the current cell by the archive's bandit (``choose_class``: the classes that led to new
+cells from there), the rest at random.
 
 and after each command the scene is left to settle with the command held, in a branch that is not followed
 (``settled``): an event is the change between two settled states (bep.babble.events).  At the end the fingers
@@ -25,6 +29,8 @@ import numpy as np
 from ..config import CONTROL_DT, GRIP_MAX, PROBE, SUBSTEPS, BABBLE, task_seed
 from ..world.env import ee_down_rot
 from ..world.geometry import random_rotation, rotvec_mat
+from .cells import choose_class
+from .events import cell_of, command_class
 from ..world.hog import GRIP_CLOSE, GRIP_HOLD, GRIP_OPEN, HAND_MIN_Z, TRAIN_REGION, GConfig, realize
 from ..world.objects import FIXTURES, is_fixture, kind_shape, pair_world
 from ..world.reach import reach_map
@@ -70,24 +76,6 @@ def sample_config(rng, shapes, fixtures, pairs=None) -> GConfig:
     cfg = GConfig(pXY, sx.sample_yaw(rng), pEX, random_rotation(rng),
                   float(rng.uniform(0.0, GRIP_MAX)), grip, pair, _joint_sample(rng), _joint_sample(rng))
     return cfg
-
-
-def perturb_config(cfg: GConfig, rng) -> GConfig:
-    """A copy of an earlier probe's configuration, moved by PROBE['focus_sd'] (object units / radians)."""
-    sd = PROBE["focus_sd"]
-    sx, sy = kind_shape(cfg.pair[0]), kind_shape(cfg.pair[1])
-    unit_xy, unit_ex = to_metric_shapes(np.ones(3), np.ones(3), sx, sy)
-    c = cfg.copy()
-    c.pXY = np.asarray(c.pXY, float) + rng.normal(0, sd, 3) * unit_xy
-    c.pEX = np.asarray(c.pEX, float) + rng.normal(0, sd, 3) * unit_ex
-    c.yawXY = float(c.yawXY + rng.normal(0, sd))
-    c.rEX = rotvec_mat(rng.normal(0, sd, 3)) @ np.asarray(c.rEX, float)
-    c.width = float(np.clip(c.width + rng.normal(0, sd) * 0.25 * GRIP_MAX, 0.0, GRIP_MAX))
-    c.qx = float(np.clip(c.qx + rng.normal(0, sd), 0, 1))
-    c.qy = float(np.clip(c.qy + rng.normal(0, sd), 0, 1))
-    if rng.random() < 0.25:                                              # sometimes another gripper command
-        c.grip = int(rng.choice([GRIP_OPEN, GRIP_CLOSE, GRIP_HOLD]))
-    return c
 
 
 def _joint_sample(rng) -> float:
@@ -151,21 +139,45 @@ def _grip(env, ctrl: float, seconds: float) -> None:
     mujoco.mj_step(env.model, env.data, nstep=_steps(seconds) * SUBSTEPS)
 
 
-def _random_command(rng, env, L: float):
-    """(kind, function) of a random motor command."""
-    if rng.random() < BABBLE["grip_p"]:
-        ctrl = CLOSE if env.data.ctrl[env.gi] > 127 else OPEN        # the other finger command
-        return ("close" if ctrl == CLOSE else "open"), lambda: (_grip(env, ctrl, BABBLE["grip_s"]), True)[1]
-    v = rng.normal(size=3)
-    v[2] = max(v[2], -BABBLE["move_up_bias"] * np.linalg.norm(v[:2]))
+def _grip_class(env) -> str:
+    """The finger command possible now: the other one."""
+    return "close" if env.data.ctrl[env.gi] > 127 else "open"
+
+
+def _command(rng, env, L: float, cls: str):
+    """(kind, function) of a motor command of class ``cls`` (bep.babble.cells.CLASSES): a finger command, or a move
+    of random direction and length whose direction falls in the class (up, down, flat)."""
+    if cls in ("open", "close"):
+        ctrl = CLOSE if cls == "close" else OPEN
+        return cls, lambda: (_grip(env, ctrl, BABBLE["grip_s"]), True)[1]
+    for _ in range(100):                                # rejection: a random direction of the class
+        v = rng.normal(size=3)
+        v[2] = max(v[2], -BABBLE["move_up_bias"] * np.linalg.norm(v[:2]))
+        if command_class("move", v) == cls:
+            break
     v *= rng.uniform(*BABBLE["move_len"]) * L / max(np.linalg.norm(v), 1e-9)
     turn = float(rng.normal(0.0, 0.3))
     return "move", lambda: _move(env, v, turn, BABBLE["move_s"])
 
 
+def _bandit(task) -> dict:
+    """The cell archive's bandit table of this block (written by bep.babble.discovery.babble_block), loaded once
+    per worker and block."""
+    from ..workers import CACHE
+    path = task.get("bandit")
+    if path is None:
+        return {}
+    if CACHE.get("bandit_path") != path:
+        import pickle
+        with open(path, "rb") as f:
+            CACHE["bandit"] = pickle.load(f)
+        CACHE["bandit_path"] = path
+    return CACHE["bandit"]
+
+
 def _start(rng, scene: dict, base):
-    """A settled start: a random configuration (or a perturbed copy of ``base``'s configuration), or an
-    archived physical state restored as it was (``base['state']``)."""
+    """A settled start: a random configuration, or an archived physical state restored as it was
+    (``base['state']``)."""
     if base is not None and base.get("state") is not None:
         env = pair_world(*base["pair"])
         env.set_state(base["state"], base["ctrl"])
@@ -174,9 +186,7 @@ def _start(rng, scene: dict, base):
         return env, tuple(base["pair"])
     for _ in range(50):
         cfg = sample_config(rng, scene["shapes"], scene["fixtures"], scene["pairs"])
-        if base is not None and base.get("cfg") is not None:
-            cfg = perturb_config(base["cfg"], rng)
-        elif rng.random() < BABBLE["down_p"]:            # the robot's working posture, any yaw
+        if rng.random() < BABBLE["down_p"]:            # the robot's working posture, any yaw
             cfg.rEX = ee_down_rot(float(rng.uniform(-np.pi, np.pi)))
         r = realize(cfg, sample_ctx(rng, cfg.pair), settle_s=PROBE["settle_s"], check_speed=False)
         if not isinstance(r, str):
@@ -185,9 +195,11 @@ def _start(rng, scene: dict, base):
 
 
 def probe(task) -> list[dict]:
-    """Probes ``task['ids']`` (each with its own seed); ``task['bases']``: archived states to restart from."""
+    """Probes ``task['ids']`` (each with its own seed); ``task['bases']``: archived states to restart from;
+    ``task['bandit']``: the file of the cell archive's bandit table."""
     from ..workers import CACHE
     scene = CACHE["scene"]
+    table = _bandit(task)
     out = []
     for i, base in zip(task["ids"], task["bases"]):
         rng = np.random.default_rng(task_seed(task["seed"], i))
@@ -196,12 +208,17 @@ def probe(task) -> list[dict]:
             continue
         L = kind_shape(pair[0]).length
         t0 = float(env.data.time)
-        rec = {"id": int(i), "pair": pair, "restart": base is not None, "s_init": _settled(env), "commands": []}
+        rec = {"id": int(i), "pair": pair, "restart": base is not None, "s_init": _settled(env), "commands": [],
+               "origin": None if base is None else base.get("cell")}
+        s_last = rec["s_init"]                          # the latest settled state: the current cell
         plan = [None] * BABBLE["commands"] + ["open", "retract"]
         for which in plan:
             s_start = env.sensors().copy()
+            cls = None
             if which is None:
-                kind, fn = _random_command(rng, env, L)
+                cell = cell_of(env.pair_view(s_last, "A", "B"))[0]
+                cls = choose_class(rng, table.get(cell), [_grip_class(env), "move-up", "move-down", "move-flat"])
+                kind, fn = _command(rng, env, L, cls)
             elif which == "open":
                 kind, fn = "open", lambda: (_grip(env, OPEN, BABBLE["release_s"]), True)[1]
             else:
@@ -209,8 +226,9 @@ def probe(task) -> list[dict]:
                                                    BABBLE["move_s"])
             if not fn():
                 continue
-            rec["commands"].append({"kind": kind, "reset": which is not None, "s_start": s_start,
-                                    "s_end": env.sensors().copy(), "s_set": _settled(env),
+            s_last = _settled(env)
+            rec["commands"].append({"kind": kind, "cls": cls, "reset": which is not None, "s_start": s_start,
+                                    "s_end": env.sensors().copy(), "s_set": s_last,
                                     "state": env.get_state().copy(), "ctrl": env.data.ctrl.copy()})
         mujoco.mj_step(env.model, env.data, nstep=_steps(BABBLE["rest_s"]) * SUBSTEPS)
         rec["s_rest"] = env.sensors().copy()

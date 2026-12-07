@@ -268,7 +268,8 @@ class DiscoveredPrimitive:
 
     def reference(self, env, x="A", target="B"):
         """Y's role: the target body; for a state primitive the virtual spot at X's base; for a hand-object
-        primitive a virtual spot on the table under X (only X's height above it is used)."""
+        primitive a virtual spot on the table under X (only whether X touches its support is used: the pair view
+        reads "touches the table" as "touches the table or another body", ObjWorld.support_spec)."""
         if self.kind == CC:
             if isinstance(target, str) and target not in getattr(env, "cubes", [target]):
                 return getattr(env, "ref", target)      # single-body world: the virtual reference
@@ -299,10 +300,10 @@ class DiscoveredPrimitive:
         features = pair_features(sens, S, body_hand=self.R.body_hand)
         z = relational_z(sens, S, features=features)
         if self.kind == HC and not self.x_is_part:
-            z[..., 0:2] = 0.0                    # only X's height above the table matters
-            z[..., 3:5] = 0.0
+            z[..., 0:3] = 0.0                    # a grasp is the hand relative to X: X's pose relative to the table
+            z[..., 3:5] = 0.0                    # is not part of it (lifted or not is the mode: support contact)
         raw_mode = self.R.mode(sens, S, features=features)
-        on_table = features[0]["c_xt"]
+        on_table = features[0]["c_xt"]           # with a table spot as reference: X touches its support
         pinching = features[1]["c_l"] & features[1]["c_r"]
         mode = np.where(on_table, raw_mode & ~self.goal_mode, raw_mode) if self.goal_requires_lift else raw_mode
         reached = (mode & self.goal_mode) != 0
@@ -381,8 +382,8 @@ class DiscoveredPrimitive:
     def z_of_cfg(self, cfg) -> np.ndarray:
         """The relational state a configuration should produce, as ``rel`` reads it (before settling)."""
         z = z_of(cfg, self.kind)
-        if self.kind == HC and not self.x_is_part:     # only X's height above the table matters (see rel)
-            z[0:2] = 0.0
+        if self.kind == HC and not self.x_is_part:     # the hand relative to X only (see rel)
+            z[0:3] = 0.0
             z[3:5] = 0.0
         return z
 
@@ -421,8 +422,8 @@ class DiscoveredPrimitive:
         g = float(ctrl[-1])
         grip = GRIP_CLOSE if g < 1.0 else (GRIP_OPEN if g > 254.0 else GRIP_HOLD)
         pXY, yawXY = np.array(c["p_m"]), float(c["yaw"])
-        if self.kind == HC and not self.x_is_part:          # only X's height above the table matters
-            pXY[:2], yawXY = 0.0, 0.0
+        if self.kind == HC and not self.x_is_part:          # not part of the state (see rel); the height is kept
+            pXY[:2], yawXY = 0.0, 0.0                       # to realise the node: above X's support (hand_target)
 
         def tilt(quat):
             rotation = quat_to_mat(quat)
@@ -685,6 +686,7 @@ class DiscoveredPrimitive:
         cfg.park = cfg.virtual_y = self.virtual_y
         d = env.data
         env.reset_robot()                                   # the hand (or the arm) at home, fingers open
+        env.turn_home_hand(rng)                             # ... turned by a random yaw (floating hand)
         _place(env, cfg, ctx)
         mujoco.mj_forward(env.model, d)
         rel = self.rel(env, env.sensors())

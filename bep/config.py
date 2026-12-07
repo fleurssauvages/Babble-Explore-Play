@@ -27,6 +27,8 @@ ANGLE_CODE_RANGE = 0.25              # |angle code| <= 1/4 (see relations.sym_co
 AXIS_CODE_RANGE = 0.5                # closing-axis code: a 0.5 change (~30 degrees) counts as one object unit
 
 HAND = "hand"            # name of the robot hand in relation instances (never a body name)
+TABLE = "table"          # name of the table in relation instances (never a body name): (r, X, TABLE) holds when the
+                         # object-object relation r holds between X and the table spot under it (bep.world.graph)
 CONTROL_DT, SUBSTEPS = 0.01, 2       # 100 Hz control, 2 physics steps each (bep.motor.mppi.MPPIConfig defaults)
 
 # ------------------------------------------------------------------ ALGORITHM: babble (probe -> relations)
@@ -46,15 +48,14 @@ PROBE = dict(
     joint_motion_min=0.1,           # minimum movement as a share of joint range
     rest_speed=0.4,                  # characteristic lengths per second below which the body is at rest
     tilt_margin=0.01,                # tolerance in the tilt measure (1 - cos) beyond observed members
-    focus_sd=0.25,                   # a restart from a probe's configuration perturbs it this much (object units,
-                                     # and radians for the yaws)
 )
 
 
 # ------------------------------------------------------------------ ALGORITHM: which relations get a primitive
 PRIMS = dict(
     min_members=100,                 # object-object relations need this much probe support
-    min_lift_precision=0.3,          # hand-object relations must let the hand carry the body
+    min_lift_precision=0.3,          # hand-object relations must let the hand carry the body: share of lifts from
+                                     # the relation's own grasps (within its membership radius) that carry X
 )
 
 # ------------------------------------------------------------------ ALGORITHM: reverse Go-Explore
@@ -174,8 +175,8 @@ PLAY = dict(
 
 # ------------------------------------------------------------------ babble (bep.babble.probe, bep.babble.events)
 # Probes are unscripted: from a random relational configuration (bep.babble.probe.sample_config), the hand
-# issues ``commands`` random motor commands, each a straight move in a random direction or a finger command
-# (close / open).  After every command the scene is left to settle with the command held (a settle branch,
+# issues ``commands`` motor commands, each a straight move (up, down or flat) or a finger command (close / open):
+# the class chosen from the current cell by a bandit (bep.babble.cells), the move's direction and length at random.  After every command the scene is left to settle with the command held (a settle branch,
 # not followed): an event is the change between two settled states.  At the end the hand lets go and
 # withdraws, and the scene rests (what stays after letting go).
 BABBLE = dict(
@@ -185,12 +186,17 @@ BABBLE = dict(
     move_len=(0.4, 1.6),         # a move's length, in characteristic lengths of X
     move_up_bias=10.0,           # moves pointing down are flattened: v_z >= -move_up_bias * |v_xy| (10: barely)
     move_s=0.4,                  # seconds per move (speed = length / move_s)
-    grip_p=0.35,                 # share of finger commands among the motor commands
+    grip_p=0.35,                 # prior share of finger commands among a cell's untried command classes
+    ucb_c=0.5,                   # exploration constant of the command bandit (novelty rewards are in (0, 1])
     grip_s=0.3,                  # seconds a finger command acts
     settle_s=0.3,                # settle branch after each command
     release_s=0.25, retract=1.2, rest_s=0.4,   # end of a probe: open, withdraw (X lengths), rest
-    restart_p=0.5,               # share of probes restarting from an archived state with a rare event key
-    restart_pool=4000,
+    restart_p=0.5,               # share of probes restarting from an archived state: a cell's (rarely seen, or whose
+                                 # returns still lead to new cells) or a schema's
+    cell_states=2,               # physical states kept per cell (reservoir over its visits)
+    cells_max=5000,              # cells holding states at most (the most seen give theirs up): the archive's memory
+    cell_clip=3,                 # cell positions are clipped to +- this many bins
+    cell_open=(0.5, 1.1),        # cell: the gripper's opening relative to X's grasp width is cut here
     schema_p=0.3,                # share of the restarts from states the schemas reached (once there are schemas)
     block=512,                   # probes per babble block
     max_probes=30000,            # the event store keeps the most recent probes (memory over long runs)
@@ -212,7 +218,7 @@ EVENTS = dict(
 
 # ------------------------------------------------------------------ the epoch and its activities
 LOOP = dict(
-    epoch_s=60.0,                # wall-time budget of an epoch's activities (sleep not included)
+    epoch_s=30.0,                # wall-time budget of an epoch's activities (sleep not included)
     explore_rounds=20,           # rounds of reverse Go-Explore per explore block
     exec_tests=16,               # executor tests after an explore block (half from play failures when any)
     ends_per_block=16,           # successful end states kept per explore block (chained schemas start there)
@@ -238,6 +244,7 @@ QMAP = dict(
     traj_w=0.5,                  # weight of the trajectory upper bounds d(s_t, s_t') <= t' - t
     spread_w=0.05,               # weight of pushing unrelated pairs apart (up to the label cap)
     threads=12,                  # torch threads at sleep (the pool's workers are idle then)
+    compile=True,                # torch.compile the training step (falls back to eager when unavailable)
     uncertainty=0.0,             # Phi = mean + uncertainty * std over the ensemble
     holdout=0.15,                # share of each schema's samples held out to judge the map against its field
     max_samples=60000,           # labelled samples per schema used per fit (subsampled: long runs)

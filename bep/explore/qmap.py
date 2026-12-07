@@ -196,6 +196,23 @@ def schema_data(archive, prim, nb: int = 0) -> dict | None:
 
 
 # ------------------------------------------------------------------ training
+def _compiled(fn):
+    """``fn`` through torch.compile, or ``fn`` itself when compiling fails (no C++ compiler, ...: compiling
+    happens at the first call)."""
+    torch = _torch()
+    state = {"fn": torch.compile(fn, dynamic=False)}
+
+    def call(*a):
+        try:
+            return state["fn"](*a)
+        except Exception:                                # noqa: BLE001
+            if state["fn"] is fn:
+                raise
+            state["fn"] = fn
+            return fn(*a)
+    return call
+
+
 class QMap:
     def __init__(self, path: Path | None = None, nb: int = 0, *, inference: bool = False):
         """``inference``: load the trained map for evaluation only (FrozenNet: numpy, no torch; it cannot be fit)."""
@@ -240,42 +257,9 @@ class QMap:
         new_schema = any(n not in self.goals for n in names)     # a schema the map has not learned yet: a full fit
         steps = steps or (QMAP["warm_steps"] if self.fitted and not new_schema else QMAP["steps"])
         opt = torch.optim.Adam(self.net.params(), lr=QMAP["lr"])
-        T = {n: {"X": torch.tensor(feat(data[n]["Z"]), dtype=torch.float32),
-                 "L": torch.tensor(data[n]["L"], dtype=torch.float32),
-                 "G": torch.tensor(feat(data[n]["G"]), dtype=torch.float32),
-                 "P0": torch.tensor(feat(data[n]["P"][:, 0]) if len(data[n]["P"]) else np.zeros((0, FEAT + self.nb)),
-                                    dtype=torch.float32),
-                 "P1": torch.tensor(feat(data[n]["P"][:, 1]) if len(data[n]["P"]) else np.zeros((0, FEAT + self.nb)),
-                                    dtype=torch.float32),
-                 "dP": torch.tensor(data[n]["dP"], dtype=torch.float32)} for n in names}
-        rng = np.random.default_rng(0)
-        B = max(64, QMAP["batch"] // len(names))
-        batch = {n: B for n in names}
-        tau = QMAP["tau"]
-        E = self.net.E
-        hist = []
+        (loss_fn, rng), hist = self._loss(data, names), []
         for step in range(steps):
-            loss = 0.0
-            for n in names:
-                t = T[n]
-                B = batch[n]
-                idx = torch.tensor(rng.integers(len(t["L"]), size=B))
-                es = self.net.embed(t["X"][idx])                                  # (E, B, 2k)
-                eg = self.net.embed(t["G"])                                       # (E, G, 2k)
-                Gn = eg.shape[1]
-                d = self.net.dist(es.unsqueeze(2).expand(-1, -1, Gn, -1).reshape(E, B * Gn, -1),
-                                  eg.unsqueeze(1).expand(-1, B, -1, -1).reshape(E, B * Gn, -1)).reshape(E, B, Gn)
-                phi = -tau * torch.logsumexp(-d / tau, dim=-1)                    # (E, B)
-                loss = loss + torch.nn.functional.huber_loss(phi, t["L"][idx].expand(E, -1), delta=1.0)
-                # triangle lower bound on random pairs of the same schema
-                j = torch.tensor(rng.integers(len(t["L"]), size=B))
-                ej = self.net.embed(t["X"][j])
-                dij = self.net.dist(es, ej)
-                loss = loss + QMAP["spread_w"] * torch.relu(t["L"][idx] - t["L"][j] - dij).pow(2).mean()
-                if len(t["dP"]):
-                    p = torch.tensor(rng.integers(len(t["dP"]), size=B))
-                    dp = self.net.dist(self.net.embed(t["P0"][p]), self.net.embed(t["P1"][p]))
-                    loss = loss + QMAP["traj_w"] * torch.relu(dp - t["dP"][p]).pow(2).mean()
+            loss = loss_fn()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -294,11 +278,80 @@ class QMap:
             if len(Lh) < 20:
                 continue
             sel = rng.choice(len(Lh), size=min(2000, len(Lh)), replace=False)
-            v, _ = np_phi(st, np_embed(st, feat(data[n]["G"])), Zh[sel], tau)
+            v, _ = np_phi(st, np_embed(st, feat(data[n]["G"])), Zh[sel], QMAP["tau"])
             cal[n] = {"spearman": round(float(spearmanr(v, Lh[sel])[0]), 3),
                       "mae_s": round(float(np.mean(np.abs(v - Lh[sel]))), 3)}
         self.calibration = cal
         return {"fitted": True, "steps": steps, "loss": hist, "held_out": cal, "fit_s": round(time.time() - t0, 1)}
+
+    def _loss(self, data: dict, names: list):
+        """The training loss of one step, as a function drawing its own batch: every schema's sampled states,
+        goal states, random partners and trajectory ends embedded in one pass of the network (the per-call
+        overhead of many small passes is what a step costs on a CPU)."""
+        torch = _torch()
+        rng = np.random.default_rng(0)
+        B = max(64, QMAP["batch"] // len(names))
+        tau, sw, tw = QMAP["tau"], QMAP["spread_w"], QMAP["traj_w"]
+        empty = np.zeros((0, FEAT + self.nb))
+        blocks, segs, off = [], [], 0
+        for n in names:                                   # one table of inputs: per schema X, G, P0, P1
+            d = data[n]
+            parts = [feat(d["Z"]), feat(d["G"]),
+                     feat(d["P"][:, 0]) if len(d["P"]) else empty, feat(d["P"][:, 1]) if len(d["P"]) else empty]
+            o = np.cumsum([off] + [len(q) for q in parts])
+            segs.append({"X": o[0], "G": o[1], "P0": o[2], "P1": o[3], "nX": len(parts[0]), "nG": len(parts[1]),
+                         "nP": len(parts[2]), "L": np.asarray(d["L"], np.float32),
+                         "dP": np.asarray(d["dP"], np.float32)})
+            blocks += parts
+            off = int(o[4])
+        table = torch.tensor(np.concatenate(blocks), dtype=torch.float32)
+
+        cuts = [[B, s["nG"], B] + ([B, B] if s["nP"] else []) for s in segs]      # rows of each schema, in order
+        net = self.net
+
+        def core(x, Li, Lj, dP, W):
+            """The loss from the drawn rows (pure tensor code: what torch.compile fuses)."""
+            mu, sd, W1, b1, W2, b2, W3, b3 = W
+            h = (x - mu) / sd
+            h = torch.relu(torch.bmm(h.unsqueeze(0).expand(W1.shape[0], -1, -1), W1) + b1)
+            h = torch.relu(torch.bmm(h, W2) + b2)
+            e = torch.bmm(h, W3) + b3                                                # (E, N, 2k)
+            loss, at, ab, ap = 0.0, 0, 0, 0
+            for c in cuts:
+                pieces = torch.split(e[:, at:at + sum(c)], c, dim=1)
+                at += sum(c)
+                es, eg, ej = pieces[0], pieces[1], pieces[2]
+                li, lj = Li[ab:ab + B], Lj[ab:ab + B]
+                ab += B
+                d = net.dist(es.unsqueeze(2), eg.unsqueeze(1))                       # (E, B, G)
+                phi = -tau * torch.logsumexp(-d / tau, dim=-1)                          # (E, B)
+                loss = loss + torch.nn.functional.huber_loss(phi, li.expand(phi.shape[0], -1), delta=1.0)
+                # triangle lower bound on random pairs of the same schema
+                loss = loss + sw * torch.relu(li - lj - net.dist(es, ej)).pow(2).mean()
+                if len(c) > 3:                            # trajectory upper bounds
+                    dp = net.dist(pieces[3], pieces[4])
+                    loss = loss + tw * torch.relu(dp - dP[ap:ap + B]).pow(2).mean()
+                    ap += B
+            return loss
+        step = _compiled(core) if QMAP["compile"] else core
+
+        def loss_fn():
+            rows, li, lj, dp = [], [], [], []
+            for s in segs:                                # same draws, in the same order, as one schema at a time
+                idx = rng.integers(s["nX"], size=B)
+                j = rng.integers(s["nX"], size=B)
+                p = rng.integers(s["nP"], size=B) if s["nP"] else None
+                rows += [s["X"] + idx, s["G"] + np.arange(s["nG"]), s["X"] + j]
+                if p is not None:
+                    rows += [s["P0"] + p, s["P1"] + p]
+                    dp.append(s["dP"][p])
+                li.append(s["L"][idx])
+                lj.append(s["L"][j])
+            x = table[torch.from_numpy(np.concatenate(rows))]
+            dP = torch.from_numpy(np.concatenate(dp)) if dp else torch.zeros(0)
+            W = (net.mu, net.sd, *net.params())
+            return step(x, torch.from_numpy(np.concatenate(li)), torch.from_numpy(np.concatenate(lj)), dP, W)
+        return loss_fn, rng                               # rng: the calibration draws after the batches
 
     def goal_embed(self, name: str) -> np.ndarray:
         st = self.net.state()

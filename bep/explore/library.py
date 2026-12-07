@@ -25,12 +25,12 @@ from .primitive import DiscoveredPrimitive, load_end_states
 
 def learned_kinds(scene: str | Path) -> set | None:
     """The (X kind, Y kind) pairs a learning directory was probed on (its scene's pairs), None if unknown."""
-    from ..world.scenes import SCENES, scene_pairs
+    from ..world.scenes import SCENES, scene_name, scene_pairs
     path = Path(scene)
     metadata = path / "learning.json"
     if metadata.exists():
         return {tuple(p) for p in json.loads(metadata.read_text())["pairs"]}
-    name = path.name
+    name = scene_name(path.name)
     return set(scene_pairs(SCENES[name])) if name in SCENES else None
 
 
@@ -203,16 +203,19 @@ def _better(a, b) -> bool:
     return a.score is not None and (b.score is None or a.score > b.score)
 
 
-def learning_dirs(spec, given: str | None = None) -> list[Path]:
-    """Resolve explicit paths or find the latest saved learning for each source scene under runs/."""
+def learning_dirs(spec, given: str | None = None, scenes: list[str] | None = None) -> list[Path]:
+    """Resolve explicit paths or find the latest saved learning for each source scene under runs/ (``scenes``:
+    the source scenes, default the scene's own ``learned_from``)."""
     if given:
         return [Path(p) for p in given.split(",")]
+    from ..world.scenes import LEGACY, scene_name
 
     runs = Path("runs")
-    scenes = spec.learned_from or [spec.name]
+    scenes = scenes or spec.learned_from or [spec.name]
     candidates = {metadata.parent for metadata in runs.rglob("learning.json")}
     # Older learnings may only identify their scene through the conventional directory name.
     candidates.update(runs / scene for scene in scenes)
+    candidates.update(runs / old for old, new in LEGACY.items() if new in scenes)
     candidates.update(epoch for root in list(candidates) for epoch in root.glob("epoch_*"))
 
     latest = {scene: {} for scene in scenes}
@@ -227,7 +230,7 @@ def learning_dirs(spec, given: str | None = None) -> list[Path]:
         if not metadata.is_file():
             metadata = root / "learning.json"
         try:
-            scene = json.loads(metadata.read_text()).get("scene") if metadata.is_file() else root.name
+            scene = scene_name(json.loads(metadata.read_text()).get("scene") if metadata.is_file() else root.name)
             if scene not in latest:
                 continue
             if is_snapshot:
@@ -278,7 +281,8 @@ def load_play(scene, R=None) -> list[dict]:
             if key in al and al[key] is None:
                 continue
             out.append(dict(r, primitive=al.get(key, prim) if key in al else prim,
-                            before=ren(r["before"]), after=ren(r["after"])))
+                            before=ren(r["before"]), after=ren(r["after"]),
+                            relations=[name(q) for q in r.get("relations", [])]))
     return out
 
 

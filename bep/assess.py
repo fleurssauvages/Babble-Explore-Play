@@ -1,6 +1,6 @@
 """Assessment of learning directories (epoch snapshots), the same yardstick for every variant.
 
-    python -m bep.assess --runs runs/pair_cubes/epoch_1,runs/pair_cubes/epoch_2 --tasks 3 --task-names tower,restack
+    python -m bep.assess --runs runs/3cubes/epoch_1,runs/3cubes/epoch_2 --tasks 3 --task-names tower,restack
 
 Per learning directory:
 * play: success rate of each schema over the play calls new in that directory (the calls since the previous

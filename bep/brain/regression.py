@@ -2,7 +2,8 @@
 
 The effect models (bep.play.effect) only predict forward.  For a search that also grows back from the goal, each
 schema is read from play's successful calls (play.jsonl) as a lifted operator over role literals (``r0(X,T)``,
-``g0(hand,X)``, ``r0(O,X)``: X the subject, T the target body, O any other body, hand the hand):
+``g0(hand,X)``, ``r0(O,X)``, ``r0(X,table)``: X the subject, T the target body, O any other body, hand the hand,
+table the table):
 
 * positive preconditions: literals present before at least BRAIN['bw_pre'] of its successful calls;
 * negative preconditions: role patterns present before at least BRAIN['bw_min'] of its calls, with which it
@@ -25,7 +26,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from ..config import BRAIN, HAND
+from ..config import BRAIN, HAND, TABLE
 from ..play.effect import role
 
 ROLES_CC = ("X", "T", "O")
@@ -49,7 +50,7 @@ def is_wild(slot) -> bool:
 
 def slot_match(slot, value) -> bool:
     if is_wild(slot):
-        return value not in slot[1] and value not in ("", HAND)
+        return value not in slot[1] and value not in ("", HAND, TABLE)     # a wildcard ranges over the bodies
     return slot == value
 
 
@@ -63,6 +64,7 @@ class Regression:
     def fit(self, recs: list[dict], R) -> "Regression":
         cc, hc, sc = [r.name for r in R.cc], [r.name for r in R.hc], [r.name for r in R.sc]
         patterns = [(q, a, b) for q in cc for a in ROLES_CC for b in ROLES_CC if not (a == b and a != "O")]
+        patterns += [(q, a, "table") for q in cc for a in ROLES_CC]
         patterns += [(q, "hand", a) for q in hc for a in ROLES_CC]
         patterns += [(q, a, "-") for q in sc for a in ROLES_CC]
         self.ops: dict = {}
@@ -119,6 +121,8 @@ class Regression:
                 out.append(HAND)
             elif r == "-":
                 out.append("")
+            elif r == "table":
+                out.append(TABLE)
             else:
                 out.append(wild([x] + ([tb] if tb else [])))
         return tuple(out)

@@ -40,9 +40,13 @@ static std::vector<int> ivec(const IArr& a) { return std::vector<int>(a.data(), 
 struct Pair {                                  // a pair view: constants + sensor -> view copies
   std::vector<double> konst;
   std::vector<int> src, dst;
+  int or_dst = -1;                             // + sensors OR-ed into one slot (ObjWorld.support_spec)
+  std::vector<int> or_src;
   void view(const double* sens, double* v) const {
     std::copy(konst.begin(), konst.end(), v);
     for (size_t i = 0; i < src.size(); ++i) v[dst[i]] = sens[src[i]];
+    if (or_dst >= 0)
+      for (int i : or_src) v[or_dst] = std::max(v[or_dst], sens[i]);
   }
 };
 
@@ -268,7 +272,7 @@ struct Spec {
     z[5] = f.hp[0]; z[6] = f.hp[1]; z[7] = f.hp[2];
     z[8] = f.ax[0]; z[9] = f.ax[1]; z[10] = f.ax[2];
     z[11] = f.width; z[12] = f.qA; z[13] = f.qB;
-    if (hc_zero) { z[0] = z[1] = 0.0; z[3] = z[4] = 0.0; }
+    if (hc_zero) { z[0] = z[1] = z[2] = 0.0; z[3] = z[4] = 0.0; }   // hand-object: no pose of X relative to the table
   }
 
   bool holds(const Relation& r, const Features& f, int role) const {
@@ -558,6 +562,7 @@ static ModeTree make_tree(py::dict d) {
 static Pair make_pair(py::dict d) {
   Pair p;
   p.konst = vec(d["const"].cast<Arr>()); p.src = ivec(d["src"].cast<IArr>()); p.dst = ivec(d["dst"].cast<IArr>());
+  if (d.contains("or_dst")) { p.or_dst = d["or_dst"].cast<int>(); p.or_src = ivec(d["or_src"].cast<IArr>()); }
   return p;
 }
 

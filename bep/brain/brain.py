@@ -100,8 +100,10 @@ class LoopBrain:
     def _search_both(self, s0, poses0, banned: set, *, on_expand=None):
         """Alternate a forward step (as ``_search_forward``) and a backward step (goal regression through the
         schemas' lifted operators, bep.brain.regression).  A forward state that satisfies a backward subgoal is a
-        meeting point: the subgoal's calls are replayed from it with the effect models, and the first plan that
-        reaches the goal that way (or a forward state that satisfies the goal) is returned, priced forward."""
+        meeting point: the subgoal's calls are replayed from it with the effect models; a plan that reaches the goal
+        that way (or through a forward state that satisfies the goal) is priced forward.  The cheapest plan is
+        returned: the search goes on until no forward state left can lead to a cheaper one (its cost so far plus
+        the estimate h is no lower than the best plan's cost) or the state budget is spent."""
         M, B = self.model, self.backward
         limit = BRAIN["max_states"]
         g, back, poses = {s0: 0.0}, {s0: None}, {s0: poses0}
@@ -136,21 +138,22 @@ class LoopBrain:
 
         if on_expand is not None:
             on_expand(0, limit)
-        while (fheap or bheap) and nf + nb < limit and found is None:
+        while (fheap or bheap) and nf + nb < limit:
+            if found is not None and (not fheap or fheap[0][0] >= found[0]):
+                break                                     # no forward state left can lead to a cheaper plan
             while fheap:                                  # ---- one forward step
                 _, _, c, s = heapq.heappop(fheap)
                 if c != g[s]:
                     continue
                 nf += 1
                 if self.satisfied(s):
-                    found = (g[s], path_to(s))
+                    if found is None or g[s] < found[0]:
+                        found = (g[s], path_to(s))
                     break
                 for G in subgoals:
                     r = meet(s, G)
                     if r is not None and (found is None or r[0] < found[0]):
                         found = r
-                if found is not None:
-                    break
                 reached.append(s)
                 for inst in s:
                     by_lit.setdefault(inst, []).append(s)
@@ -166,7 +169,7 @@ class LoopBrain:
                         heapq.heappush(fheap, (c2 + self.h(s2), n, c2, s2))
                         n += 1
                 break
-            if found is not None or not bheap:
+            if not bheap:
                 continue
             _, _, c, G = heapq.heappop(bheap)             # ---- one backward step
             nb += 1
@@ -264,7 +267,10 @@ class LoopBrain:
         prim, field, _ = self.lib[t]
         target = None if tt is None else (Spot(*self.model.spot(poses, x), 0.0) if tt == "spot" else tt)
         rec = context_record(self.env, prim, field, x, target, s0, poses)
-        p_net, _ = self.pre[t].predict(features(self.model.models[t], rec)[None])
+        f = features(self.model.models[t], rec)[None]
+        if not self.pre[t].fits(f):
+            return
+        p_net, _ = self.pre[t].predict(f)
         self.model.p_pre[(s0, key)] = float(p_net[0])
         self.model._cache.pop((s0, key), None)
 

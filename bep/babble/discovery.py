@@ -1,7 +1,7 @@
 """Babble blocks and the relations read from them.
 
-``babble_block`` runs one block of probes on the pool (half of them restarting from the novelty archive
-once it has events) and adds them to the event store.  ``read_vocabulary`` reads the relations from the
+``babble_block`` runs one block of probes on the pool (half of them restarting from babble's cell archive,
+bep.babble.cells, once it has events) and adds them to the event store.  ``read_vocabulary`` reads the relations from the
 store (bep.babble.events), chooses the primitives (bep.babble.select, as the original pipeline) and keeps the
 primitives whose goal can be reproduced; it writes the learning directory files the rest of the pipeline
 reads (relations, relations_all, probes.npz, primitives.json, learning.json).
@@ -20,14 +20,18 @@ from .events import Events, relations_from_events, save_probes
 
 
 def scene_info(scene: str) -> dict:
-    from ..world.scenes import SCENES, scene_kinds, scene_pairs
+    from ..world.scenes import SCENES, scene_kinds, scene_name, scene_pairs
+    scene = scene_name(scene)
     shapes, fixtures = scene_kinds(SCENES[scene])
     return {"name": scene, "shapes": shapes, "fixtures": fixtures, "pairs": scene_pairs(SCENES[scene])}
 
 
-def babble_block(pool, ev: Events, rng, seed: int, n: int | None = None, schema_bases=None) -> dict:
+def babble_block(pool, ev: Events, rng, seed: int, n: int | None = None, schema_bases=None,
+                 table_dir: Path | None = None) -> dict:
     """One block of probes; returns its statistics (novelty: share of its events with rarely seen keys).
-    ``schema_bases(k)``: k states the schemas reached, a share BABBLE['schema_p'] of the restarts start there."""
+    ``schema_bases(k)``: k states the schemas reached, a share BABBLE['schema_p'] of the restarts start there.
+    ``table_dir``: where the cell archive's bandit table is written for the workers (None: commands drawn from
+    the prior only)."""
     n = n or BABBLE["block"]
     start_row, t0 = len(ev), time.time()
     first = len(ev.recs)
@@ -35,18 +39,27 @@ def babble_block(pool, ev: Events, rng, seed: int, n: int | None = None, schema_
     restart = [rng.random() < BABBLE["restart_p"] for _ in ids] if len(ev) else [False] * n
     k = sum(restart)
     from_schemas = schema_bases(int(round(BABBLE["schema_p"] * k))) if schema_bases is not None else []
-    bases = from_schemas + ev.restart_bases(rng, k - len(from_schemas))
+    bases = from_schemas + ev.cells.pick(rng, k - len(from_schemas))
     rng.shuffle(bases)
     it = iter(bases)
+    table = None
+    if table_dir is not None:                        # one file per block: workers reload it when its name changes
+        import pickle
+        for old in Path(table_dir).glob("babble_bandit_*.pkl"):
+            old.unlink()
+        table = str(Path(table_dir) / f"babble_bandit_{seed}_{first}.pkl")
+        with open(table, "wb") as f:
+            pickle.dump(ev.cells.bandit, f, protocol=pickle.HIGHEST_PROTOCOL)
     per = 8
     tasks = []
     for a in range(0, n, per):
         chunk = ids[a:a + per]
-        tasks.append({"seed": seed, "ids": chunk,
+        tasks.append({"seed": seed, "ids": chunk, "bandit": table,
                       "bases": [next(it, None) if r else None for r in restart[a:a + per]]})
     recs = [r for out in pool.map("bep.babble.probe:probe", tasks) for r in out]
     ev.add(recs)
     return {"probes": len(recs), "events": len(ev) - start_row, "novelty": round(ev.novelty(start_row), 4),
+            "cells": len(ev.cells), "cells_kept": len(ev.cells.states),
             "wall_s": round(time.time() - t0, 2), "sim_s": round(sum(r["sim_s"] for r in recs), 1)}
 
 

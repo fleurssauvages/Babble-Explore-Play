@@ -152,6 +152,11 @@ class Precondition:
         p = expit(logits)
         return p.mean(0), p.std(0)
 
+    def fits(self, X: np.ndarray) -> bool:
+        """The network was trained on inputs of this layout (a network saved before the features changed is not
+        used until the next sleep refits it)."""
+        return np.shape(np.atleast_2d(X))[1] == len(self.mu)
+
     def state(self) -> dict:
         return {"mu": self.mu, "sd": self.sd, **self.st}
 

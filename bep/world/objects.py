@@ -400,6 +400,22 @@ class ObjWorld(StackEnv):
         d.ctrl[self.gi] = 255.0
 
     # ------------------------------------------------------------ the floating hand
+    def turn_home_hand(self, rng, tries: int = 10) -> None:
+        """The floating hand at its home position, turned about the vertical by a random yaw within the arm's reach
+        (learning's starts: the home orientation alone would make every grasp begin from the same closing axis, so
+        the executors would always take the faces nearest it).  No-op on the robot."""
+        if not self.floating:
+            return
+        from .env import yaw_rot
+        from .reach import reach_map
+        p, R0 = HAND_HOME
+        for _ in range(tries):
+            R = yaw_rot(float(rng.uniform(-np.pi, np.pi))) @ R0
+            if bool(reach_map().reachable(p, R)):
+                self.set_hand(p, R)
+                mujoco.mj_forward(self.model, self.data)
+                return
+
     def set_hand(self, pos, R, data=None) -> None:
         """Teleport the floating hand: pinch point at pos, rotation R (its mocap target with it)."""
         d = self.data if data is None else data
@@ -476,6 +492,31 @@ class ObjWorld(StackEnv):
         # range for compound bodies, whose graspable sub-parts differ in width
         const[VIEW_SLICES[f"{role}_gw"]] = GRIPPER_MAX_WIDTH if sh.kind == "compound" else sh.grasp_width
 
+    def support_spec(self, x: str, target) -> tuple:
+        """(view slot, sensor indices) that are OR-ed into a pair view after the copies: with a table spot as the
+        reference (X's virtual support), "X touches the table" reads "X touches its support", the table or any
+        other body (a body resting on another touches no table, yet it is supported).  (-1, []) otherwise."""
+        if isinstance(target, str):
+            return -1, np.zeros(0, int)
+        key = ("support", x)
+        if key not in self._pviews:
+            names = [self.pair_contact(x, n) for n in self.cubes if n != x]
+            idx = [int(self.sidx[n][0]) for n in names if n in self.sidx]
+            self._pviews[key] = (int(VIEW_SLICES["A_table"][0]), np.array(idx, int))
+        return self._pviews[key]
+
+    def support_top(self, px, ex, sens=None) -> float:
+        """Height of the top of what a body at ``px`` (half extents ``ex``) stands over: the highest body whose
+        footprint overlaps its own and whose centre lies below its centre, else the table (0)."""
+        s = self.sensors() if sens is None else sens
+        top = 0.0
+        for n in self.cubes:
+            pn, en = s[self.sidx[f"{n}_pos"]], self.shape(n).half
+            r = max(ex[0], ex[1]) + max(en[0], en[1])
+            if abs(px[0] - pn[0]) < r and abs(px[1] - pn[1]) < r and pn[2] < px[2]:
+                top = max(top, float(pn[2] + en[2]))
+        return top
+
     def pview_spec(self, x: str, target) -> tuple:
         """(constants, destination slots, sensor indices) of the pair view of x and target.  Cached per (x,
         body), and per x for table spots, whose pose is written into a copy of the cached constants (a cache
@@ -516,6 +557,9 @@ class ObjWorld(StackEnv):
         out = np.empty(sens.shape[:-1] + (VIEW_DIM,))
         out[...] = const
         out[..., dst] = sens[..., srcc]
+        slot, idx = self.support_spec(x, target)
+        if len(idx):
+            out[..., slot] = np.maximum(out[..., slot], np.asarray(sens)[..., idx].max(axis=-1))
         return out
 
     # ------------------------------------------------------------ yardstick
