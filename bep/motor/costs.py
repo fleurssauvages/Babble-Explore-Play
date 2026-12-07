@@ -121,8 +121,11 @@ class PrimitiveCost:
             flags["A_B"] = [f"dist_{x}_table"]
         self.blend = [(int(VIEW_SLICES[k][0]), np.array([int(env.sidx[n][0]) for n in names], int))
                       for k, names in flags.items() if all(n in env.sidx for n in names)]
-        self.lift_contacts = np.array([int(env.sidx[env.pair_contact(x, n)][0])
-                                       for n in env.cubes if n != x], int) if prim.goal_requires_lift else np.empty(0, int)
+        # lifted: X touches none of the bodies it rested on; the bodies resting on X (a relation (r, B, X) holds at
+        # the start) may stay on it, carried along (grasping a body that supports another)
+        on_x = {k.x for k in keep if k.y == x and k.x != HAND}
+        self.lift_contacts = np.array([int(env.sidx[env.pair_contact(x, n)][0]) for n in env.cubes
+                                       if n != x and n not in on_x], int) if prim.goal_requires_lift else np.empty(0, int)
         self.transport_scale = None
         if prim.kind == CC:
             sx = env.shape(x)

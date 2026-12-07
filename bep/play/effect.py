@@ -222,10 +222,12 @@ class EffectModel:
     def fit(self, recs: list[dict]) -> "EffectModel":
         """Success and duration, relation effects and offsets, from executed calls: play's (by the learning's
         body) and, when given, the robot's validation calls (source "robot", each weighted by its "weight")."""
-        recs = [r for r in recs if r.get("source", "executed") in ("executed", "robot")]
-        recs = ex = known_under(recs, self.cc + self.hc + self.sc)
+        recs = ex = [r for r in recs if r.get("source", "executed") in ("executed", "robot")]
+        # every record counts, for the relations known when it was made: a relation discovered later is absent
+        # from an older record's facts, which would read as false (its success features take the mean of the
+        # records that knew it; its instances are left out of the relation tables)
         y = np.array([r["success"] for r in ex], float)
-        X = np.array([self.phi(r) for r in ex]) if ex else None
+        X = self._impute(np.array([self.phi(r) for r in ex]), ex) if ex else None
         t = np.array([r["time"] for r in ex], float)
         sw = np.array([float(r.get("weight", 1.0)) for r in ex])
         self._data = (X, y, t, sw)                                 # executed calls: refit when reality adds more
@@ -238,8 +240,11 @@ class EffectModel:
             before = {tuple(i) for i in r["before"]}
             after = {tuple(i) for i in r["after"]}
             tgt = r["target"]
+            known = set(r.get("relations", self.cc + self.hc + self.sc))
             for inst in candidate_instances(r["objects"], self.cc, self.hc, self.sc, r.get("parts", [])):
                 q, u, v = inst
+                if q not in known:
+                    continue
                 key = (bool(r["success"]), inst in before, q, *roles_of(inst, r["x"], tgt, before))
                 w = float(r.get("weight", 1.0))
                 tab[key][0] += w * float(inst in after)
@@ -263,6 +268,20 @@ class EffectModel:
                 self.rate[(ok_, held)] = float((tot[0] + 0.5) / (tot[1] + 1.0))
         self.offset = {k: np.median(np.array(v), axis=0) for k, v in offs.items() if len(v)}
         return self
+
+    def _feature_names(self) -> list[str]:
+        """The relation each leading (relational) feature column is about (features(): states, contacts, grasps)."""
+        return [s for s in self.sc for _ in range(3)] + [r for r in self.cc for _ in range(6)] + \
+            [g for g in self.hc for _ in range(2)]
+
+    def _impute(self, X: np.ndarray, recs: list[dict]) -> np.ndarray:
+        """Relational features of relations a record did not know yet: the mean over the records that knew them."""
+        X = np.array(X, float)
+        for j, q in enumerate(self._feature_names()):
+            known = np.array([q in r.get("relations", [q]) for r in recs])
+            if known.any() and not known.all():
+                X[~known, j] = X[known, j].mean()
+        return X
 
     def fit_success(self, X, y, sw) -> None:
         """Fit the success predictor from features, outcome labels and sample weights."""
@@ -345,8 +364,10 @@ class EffectModel:
         c, n = self.table.get((ok, held, q, ru, rv), (0.0, 0.0))
         # prior (frame assumption): without evidence a relation keeps its truth value; observed data for
         # this role combination overrides it.  This is what lets a model learned with two bodies be
-        # used with many (relations among the others, or of the target with a third body).
-        p0 = float(held)
+        # used with many (relations among the others, or of the target with a third body).  Not for a
+        # relation attached to the moved body X (a body resting on X while X is moved): without evidence
+        # whether it holds after the call is unknown (1/2), not kept
+        p0 = 0.5 if "X" in (ru, rv) and held else float(held)
         return float((c + self.prior * p0) / (n + self.prior))
 
     def predict_relations(self, rels, objects, x, t, ok: bool) -> dict:
