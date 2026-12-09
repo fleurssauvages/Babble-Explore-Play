@@ -74,8 +74,9 @@ def _candidates(env, R, bodies) -> list[tuple]:
 
 
 def residuals(env, R, sens, insts) -> dict:
-    """Distance (object units) of each instance's feature to its relation's members in state ``sens``
-    (0: it holds geometrically)."""
+    """How far each instance is from holding in state ``sens`` (Relation.residual_f: object-object, the distance
+    of the contact in units of the distance sensors' cutoff while it approaches the relation's faces, inf
+    otherwise; 0: it holds)."""
     from ..world.geometry import Spot
     from ..world.graph import table_spot
     from ..world.objects import VIEW_S
@@ -84,7 +85,7 @@ def residuals(env, R, sens, insts) -> dict:
     for q, u, v in insts:
         r = R.get(q)
         if v == TABLE:                                  # against the table spot under u (bep.world.graph)
-            view = env.pair_view(sens, u, table_spot(env, sens, u, r))
+            view = env.pair_view(sens, u, table_spot(env, sens, u))
             out[(q, u, v)] = float(np.asarray(r.residual_f(cc_features(view, VIEW_S, "AB"))).reshape(-1)[0])
             continue
         if (u, v) not in feats:

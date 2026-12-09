@@ -1,7 +1,7 @@
 """Cost-to-go field Phi over discovered contact modes, compacted.
 
     Phi_m(z) = softmin_tau_i [ L_i + kappa_m * || z - z_i ||_{W_m, 1} ]     (non-goal modes)
-    Phi_goal = || pXY - centre(target relation) ||_{W_goal, 1}             (goal mode)
+    Phi_goal = 0                                                            (goal mode: any instance of the relation)
 
 * labels L_i: seconds to the goal of every validated node and trajectory sample,
 * metric W_m: the exploration metric of mode m (prim.metric_of: fixed object-unit weights rescaled by the
@@ -262,27 +262,20 @@ class Roadmap:
         key = pair if self.prim.kind == "object-object" else pair[:1]
         return self._by_pair.get(key, self._all)
 
-    def _same_mode(self, modes, mode, carrying):
-        if not carrying:
-            return modes == mode
-        mask = self.prim.carry_mask
-        return ((modes & mask) != 0) & ((modes & ~mask) == (mode & ~mask))
-
-    def entry(self, z, mode: int, exclude=(), *, pair=None, carrying: bool = False) -> int:
-        """The node to start from: low cost-to-go and near the current state (same mode when possible)."""
+    def entry(self, z, mode: int, exclude=(), *, pair=None, held: bool = False) -> int:
+        """The node to start from: low cost-to-go and near the current state (same mode when possible).
+        ``held``: X follows the hand, the grasp is not compared (DiscoveredPrimitive.metric_of)."""
         # enter at a node with a validated path ahead (never straight at a goal node from outside the goal
         # mode: the straight line to it is what the graph's edges avoid, e.g. through the body)
         indices = self.compatible(pair)
         entry_ok = ~self.goal[indices] | (mode == self.prim.goal_mode)
-        sel = indices[self._same_mode(self.M[indices], mode, carrying) & entry_ok]
-        if not len(sel) and carrying:
-            sel = indices[entry_ok & ((self.M[indices] & self.prim.carry_mask) != 0)]
+        sel = indices[(self.M[indices] == mode) & entry_ok]
         if not len(sel):
             sel = indices[entry_ok] if entry_ok.any() else indices
         if exclude:
             rest = np.array([i for i in sel if i not in exclude], int)
             sel = rest if len(rest) else sel           # everything failed: retry the best anyway
-        d = self.prim.distance(z, self.Z[sel], mode, carrying=carrying)
+        d = self.prim.distance(z, self.Z[sel], mode, held=held)
         return int(sel[np.argmin(self.D[sel] + self.edge_s * d / self.hop)])
 
     def near(self, z, mode: int) -> float:
@@ -292,13 +285,13 @@ class Roadmap:
             return np.inf
         return float(self.prim.distance(z, self.Z[sel], mode).min()) / self.hop
 
-    def reached(self, z, mode: int, D_max: float, *, pair=None, carrying: bool = False):
+    def reached(self, z, mode: int, D_max: float, *, pair=None, held: bool = False):
         """A node of cost-to-go <= D_max in the current mode within the exploration's eps of the state."""
         indices = self.compatible(pair)
-        sel = indices[self._same_mode(self.M[indices], mode, carrying) & (self.D[indices] <= D_max + 1e-9)]
+        sel = indices[(self.M[indices] == mode) & (self.D[indices] <= D_max + 1e-9)]
         if not len(sel):
             return None
-        d = self.prim.distance(z, self.Z[sel], mode, carrying=carrying)
+        d = self.prim.distance(z, self.Z[sel], mode, held=held)
         ok = d < self.prim.eps[mode]
         return int(sel[ok][np.argmin(self.D[sel][ok])]) if ok.any() else None
 
@@ -422,12 +415,7 @@ class ModeField:
                     + FIELD["unexplored_s"]
         sel = np.nonzero(mf == self.goal_mode)[0]
         if len(sel):
-            if self.prim.goal_requires_lift:
-                out[sel] = 0.0
-            else:
-                gs = self.prim.goal_slice
-                res = np.abs(zf[sel][:, gs] - self.prim.goal_center) * self.W_goal[gs]
-                out[sel] = res.sum(axis=1)
+            out[sel] = 0.0                       # any instance of the target relation is the goal
         return np.minimum(out, self.cap).reshape(shape)
 
 

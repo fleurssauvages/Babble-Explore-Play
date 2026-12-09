@@ -20,9 +20,15 @@ Relations are read from the kept keys by which pair of roles the change concerns
 
 * X now touches Y (object-object): once the hand can cause that contact (the key is kept), the relation is
   read from every scene at rest after the hand let go and withdrew in which X touches Y (what stays when
-  let go), grouped by the other contact flags at rest (X on the table or not, Y on the table or not);
-* X left its support and followed the hand, held by both fingers (hand-object, carrying): read from the
-  settled states after the event;
+  let go), grouped by the faces of the contact (X's face, Y's face: bep.world.relations.contact faces, up to
+  the bodies' symmetries); the bodies' own supports are not part of the relation (they are each body's
+  relation with the table);
+* X followed the hand (hand-object): the settled states after every event of a kept key in which X followed
+  the hand, grouped by the faces of X its parts touch (left finger, right finger, palm); each relation's
+  persistence is how often it still holds after a move of the hand from a state where it holds (what the
+  hand can carry);
+
+A face entry no relation needs to tell the stored states apart becomes "any" (Occam).
 * a joint moved (object-state): the joint values reached, per direction.
 
 Mirror keys (the same events seen with X and Y exchanged) are merged, keeping the order in which X is the
@@ -40,8 +46,9 @@ from scipy.spatial import cKDTree
 
 from ..config import BABBLE, EVENTS, PROBE
 from ..world.geometry import characteristic_length, quat_to_mat
-from ..world.objects import TYPES, VIEW_DIM, VIEW_S, pair_world
-from ..world.relations import CC, HC, SC, Relation, RelationSet, cc_features, hc_features, member_vector, tilt_of
+from ..world.objects import TYPES, VIEW_DIM, VIEW_S, at_rest, pair_world
+from ..world.relations import (CC, CC_FLAGS, FACE_ANY, HC, SC, Relation, RelationSet, canonical_faces, cc_features,
+                               hc_features, tilt_of)
 from .cells import Cells
 
 FLAGS = ("fingers", "hand", "xy", "xt", "yt", "hy")
@@ -154,6 +161,50 @@ def cell_of(v: np.ndarray) -> list[str]:
             for i in range(len(v))]
 
 
+def body_views(env, sens) -> dict:
+    """Each body's pair view (X = the body, Y = any other: only X's fields are read) of sensors (..., S)."""
+    names = env.cubes
+    return {n: env.pair_view(sens, n, names[1] if n == names[0] else names[0]) for n in names}
+
+
+def focus_pair(env, sens) -> tuple[str, str]:
+    """The pair the hand acts on in a scene state: X the body the hand touches (else the nearest to the pinch
+    point, in X's sizes), Y the body nearest X (in their joint sizes)."""
+    S = VIEW_S
+    bv = body_views(env, sens)
+    def size(v):
+        return float(characteristic_length(v[S.A_ext]))
+    touch = {n: bool(v[S.lf_A] > 0 or v[S.rf_A] > 0 or v[S.hand_A] > 0) for n, v in bv.items()}
+    d_hand = {n: float(np.linalg.norm(v[S.A_pos] - v[S.ee_pos])) / size(v) for n, v in bv.items()}
+    x = min(bv, key=lambda n: (not touch[n], d_hand[n]))
+    px, lx = bv[x][S.A_pos], size(bv[x])
+    y = min((n for n in bv if n != x), key=lambda n: float(np.linalg.norm(bv[n][S.A_pos] - px)) / (lx + size(bv[n])))
+    return x, y
+
+
+def scene_cell(env, sens) -> str:
+    """The cell of a scene state: the cell of its focus pair (cell_of) and how many bodies are off the table."""
+    x, y = focus_pair(env, sens)
+    up = sum(int(v[VIEW_S.A_table] <= 0) for v in body_views(env, sens).values())
+    return f"{cell_of(env.pair_view(sens, x, y))[0]}:{up}"
+
+
+def involved(env, sets, starts, ends) -> list[str]:
+    """The bodies the probe's hand concerned: touched by the hand, or moved (by more than EVENTS['moved'] of
+    their size) between its settled states."""
+    S = VIEW_S
+    out = []
+    for n in env.cubes:
+        other = env.cubes[1] if n == env.cubes[0] else env.cubes[0]
+        vs = env.pair_view(np.concatenate([sets, starts, ends]), n, other)
+        touch = ((vs[:, S.lf_A] > 0) | (vs[:, S.rf_A] > 0) | (vs[:, S.hand_A] > 0)).any()
+        p = vs[:len(sets), S.A_pos]
+        moved = np.linalg.norm(p - p[0], axis=1).max() > EVENTS["moved"] * characteristic_length(vs[0, S.A_ext])
+        if touch or moved:
+            out.append(n)
+    return out
+
+
 def command_class(kind: str, dE) -> str:
     """A discrete class of the motor command (the action half of a precondition context)."""
     if kind != "move":
@@ -201,7 +252,7 @@ class Rows(dict):
 
 
 class Events:
-    """Every probe's commands, read as events for both role orders (rows)."""
+    """Every probe's commands, read as events for each ordered pair of the bodies it concerned (rows)."""
 
     def __init__(self):
         self.recs: list[dict] = []
@@ -215,7 +266,7 @@ class Events:
         self.recs += recs
         for r, cells in zip(recs, self._rows(recs)):
             if cells is not None:
-                self.cells.visit(cells, r["commands"], r["pair"], r.get("origin"))
+                self.cells.visit(cells, r["commands"], None if "world" in r else r["pair"], r.get("origin"))
         self.cells.forget()
         for r in recs:
             _compact(r)
@@ -237,13 +288,15 @@ class Events:
             _compact(r)
 
     def _rows(self, recs) -> list:
-        """Per command and role order: views, flags, motion, key (appended to self.rows).  Returns, per probe,
-        the cells of its settled states in role order (X, Y) = its pair (None: a probe without commands)."""
+        """Per command and ordered pair: views, flags, motion, key (appended to self.rows).  A probe of a scene
+        (``world``) is read for every ordered pair with a body the hand concerned (``involved``) or whose bodies
+        touch in one of its settled states or at its rest, the orders of a pair next to each other (order o and o ^ 1 are mirrors); a probe of a two-body world for (A, B) and
+        (B, A).  Returns, per probe, the cells of its settled states (None: a probe without commands)."""
+        from ..world.scenes import scene_world
         new = defaultdict(list)
         views, n_views = [], len(self.rows.views)
         cells_out = []
         for r in recs:
-            env = pair_world(*r["pair"])
             cmds = r["commands"]
             if not cmds:
                 cells_out.append(None)
@@ -252,16 +305,27 @@ class Events:
             st = np.array([c["s_start"] for c in cmds])
             en = np.array([c["s_end"] for c in cmds])
             rest = r["s_rest"]
-            for o, (x, y) in enumerate(ORDERS):
+            if "world" in r:
+                env = scene_world(r["world"])
+                cells_out.append([scene_cell(env, s) for s in sets])
+                bodies = involved(env, sets, st, en)
+                states = np.concatenate([sets, rest[None]])
+                orders = [o for i, a in enumerate(env.cubes) for b in env.cubes[i + 1:]
+                          if a in bodies or b in bodies or (env.pair_view(states, a, b)[:, VIEW_S.A_B] > 0).any()
+                          for o in ((a, b), (b, a))]
+            else:
+                env = pair_world(*r["pair"])
+                cells_out.append(cell_of(env.pair_view(sets, "A", "B")))
+                orders = ORDERS
+            for o, (x, y) in enumerate(orders):
                 vs = env.pair_view(sets, x, y)
-                if o == 0:
-                    cells_out.append(cell_of(vs))
                 v0, v1 = env.pair_view(st, x, y), env.pair_view(en, x, y)
                 vr = env.pair_view(rest, x, y)
                 f = flags(vs).astype(np.int8)
                 mo = motion(v0, v1, vs[:-1], vs[1:])
                 jd = joint_dir(vs[:-1], vs[1:])
-                pair = tuple(r["pair"]) if o == 0 else tuple(r["pair"][::-1])
+                pair = (env.kinds[x], env.kinds[y]) if "world" in r else \
+                    (tuple(r["pair"]) if o == 0 else tuple(r["pair"][::-1]))
                 base = n_views                                  # vs[0..n], then the rest view
                 views += [vs, vr[None]]
                 n_views += len(vs) + 1
@@ -283,7 +347,7 @@ class Events:
                     new["i_rest"].append(base + len(vs))
                     # the command's start / end view, only where probes.npz writes it (save_probes)
                     kind, start, end = cmds[j]["kind"] == "move", -1, -1
-                    if kind and mo[j] == 3 and f[j][3] == 1 and f[j + 1][3] == 0:
+                    if kind and mo[j] == 3:                     # X followed the hand
                         views.append(v0[j][None]); start = n_views; n_views += 1
                     elif kind and (f[j][1] or f[j + 1][1]):
                         views.append(v1[j][None]); end = n_views; n_views += 1
@@ -392,11 +456,10 @@ def _repack_views(rows: Rows) -> None:
 def _slim_rows(rows: Rows) -> Rows:
     """Rows of the layout with a start and an end view per row (v_start, v_end) -> the slim layout: touch_end,
     and those views only where probes.npz writes them (i_start, i_end); compact column types."""
-    S = VIEW_S
     v0, v1 = dict.pop(rows, "v_start"), dict.pop(rows, "v_end")
     f0, f1 = np.asarray(rows["f0"]), np.asarray(rows["f1"])
     move = rows["kind"] == "move"
-    want_start = move & (rows["mo"] == 3) & (f0[:, 3] == 1) & (f1[:, 3] == 0)
+    want_start = move & (rows["mo"] == 3)
     want_end = move & ~want_start & ((f0[:, 1] != 0) | (f1[:, 1] != 0))
     n0, i_start, i_end = len(rows.views), np.full(len(v0), -1), np.full(len(v1), -1)
     i_start[want_start] = n0 + np.arange(want_start.sum())
@@ -438,33 +501,59 @@ def actor_involved(rows) -> np.ndarray:
     return touch[rows["i_pre"]] | rows["touch_end"] | touch[rows["i_set"]]
 
 
+def place_bin(v: np.ndarray) -> np.ndarray:
+    """(N, 3) X's coarse place relative to Y in views v: |x|, |y| in contact units (Y's half size + X's radius),
+    rounded and clipped to BABBLE['cell_clip'] (as the cells, bep.babble.events.cell_of), and whether X is
+    above Y, level with it or below it (1, 0, -1: beyond half a contact unit)."""
+    p = cc_features(v, VIEW_S, "AB")["p"]
+    c = BABBLE["cell_clip"]
+    h = np.clip(np.round(np.abs(p[:, :2])), 0, c)
+    z = np.where(p[:, 2] > 0.5, 1, np.where(p[:, 2] < -0.5, -1, 0))
+    return np.concatenate([h, z[:, None]], axis=1).astype(int)
+
+
 def key_table(ev: Events) -> list[dict]:
-    """Every key: its count, its best precondition context and rate there, and whether it is kept."""
+    """Every key: its count, its best precondition context and rate there, and whether it is kept.  A
+    precondition context is the settled flags before the command and the command's class, alone or with X's
+    coarse place relative to Y (place_bin): whether lowering a held X makes it touch Y depends on where X is."""
     R = ev.rows
     if not len(ev):
         return []
-    ctx = [(*map(int, f), c) for f, c in zip(R["f0"], R["cmdc"])]
+    base_ctx = [(*map(int, f), c) for f, c in zip(R["f0"], R["cmdc"])]
+    pb = place_bin(R["v_pre"])
+    levels = [base_ctx, [b + (tuple(int(u) for u in q),) for b, q in zip(base_ctx, pb)]]
     actor = actor_involved(R)
-    n_ctx = Counter(ctx)
-    n_key, n_kc = Counter(), Counter()
-    for fk, c, a in zip(R["factors"], ctx, actor):
+    n_key = Counter()
+    for fk, a in zip(R["factors"], actor):
         if a:
             for k in fk:
                 n_key[k] += 1
-                n_kc[(k, c)] += 1
-    total = len(ctx)
+    n_ctx, n_kc = Counter(), Counter()
+    for ctx in levels:
+        n_ctx.update(ctx)
+        for fk, c, a in zip(R["factors"], ctx, actor):
+            if a:
+                for k in fk:
+                    n_kc[(k, c)] += 1
+    by_key = defaultdict(list)
+    for (k, c), n in n_kc.items():
+        if n_ctx[c] >= EVENTS["min_context"] and n >= EVENTS["min_in_context"]:
+            by_key[k].append((n / n_ctx[c], c))
+    total = len(base_ctx)
     out = []
     for k, n in n_key.most_common():
         base = n / total
-        # contingency: some context (flags before + command) raises the effect's rate well above its base rate,
-        # on enough events there to tell
-        rates = [(n_kc[(k, c)] / n_ctx[c], c) for c in n_ctx
-                 if n_ctx[c] >= EVENTS["min_context"] and n_kc[(k, c)] >= EVENTS["min_in_context"]]
-        best = max(rates) if rates else (0.0, None)
+        # contingency: some context (flags before + command, with or without X's place) raises the effect's rate
+        # well above its base rate, on enough events there to tell
+        best = max(by_key[k]) if by_key[k] else (0.0, None)
         lift = best[0] / base if base > 0 else 0.0
+        ctx = None
+        if best[1]:
+            ctx = {**dict(zip(FLAGS, best[1][:len(FLAGS)])), "command": best[1][len(FLAGS)]}
+            if len(best[1]) > len(FLAGS) + 1:
+                ctx["place"] = list(best[1][-1])
         out.append({"key": k, "n": n, "base_rate": round(base, 4), "best_rate": round(best[0], 3),
-                    "lift": round(lift, 2),
-                    "best_context": ({**dict(zip(FLAGS, best[1][:-1])), "command": best[1][-1]} if best[1] else None),
+                    "lift": round(lift, 2), "best_context": ctx,
                     "kept": n >= EVENTS["min_members"] and lift >= EVENTS["lift"] and best[0] >= EVENTS["precision"]})
     return out
 
@@ -488,27 +577,13 @@ def chunks(ev: Events, kept: set) -> list[dict]:
 
 
 # ------------------------------------------------------------------ relations from the kept keys
-def _signature(f: dict, keys) -> dict:
-    sig = {}
-    for k in keys:
-        v = np.asarray(f[k], bool)
-        share = float(v.mean()) if len(v) else 0.0
-        if share >= EVENTS["constant"] or share <= 1 - EVENTS["constant"]:
-            sig[k] = share >= EVENTS["constant"]
-    return sig
-
-
 def _hand_free_at_rest(v) -> np.ndarray:
     S = VIEW_S
     return (v[:, S.lf_A] <= 0) & (v[:, S.rf_A] <= 0) & (v[:, S.hand_A] <= 0) & (v[:, S.hand_B] <= 0)
 
 
 def _at_rest(v) -> np.ndarray:
-    S = VIEW_S
-    L = characteristic_length(v[:, S.A_ext])
-    LB = characteristic_length(v[:, S.B_ext])
-    return (np.linalg.norm(v[:, S.A_vel], axis=1) < PROBE["rest_speed"] * L) & \
-           (np.linalg.norm(v[:, S.B_vel], axis=1) < PROBE["rest_speed"] * LB)
+    return at_rest(v)
 
 
 def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[RelationSet, dict]:
@@ -520,22 +595,21 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
     keys = R["key"]
     has = lambda k: np.array([k in fk for fk in R["factors"]], bool) if len(keys) else np.zeros(0, bool)   # noqa: E731
     rels, report = [], {"keys": table, "chunks": chunks(ev, kept), "relations": []}
-    # ---------- object-object: X now touches Y, read at rest after letting go (both role orders)
-    cc_groups = defaultdict(set)                         # signature -> {(uid, order)}
+    # ---------- object-object: X now touches Y, read at rest after letting go (both role orders), grouped by the
+    # faces of the contact
+    groups = defaultdict(set)                            # faces -> {(uid, order)}
     rest = R["v_rest"]
     fr = cc_features(rest, VIEW_S, "AB")
-    stable = fr["c_xy"] & _hand_free_at_rest(rest) & _at_rest(rest)
+    canon = canonical_faces(fr["c_face"], CC, fr["symA"], fr["symB"])
+    stable = (canon >= 0).all(-1) & _hand_free_at_rest(rest) & _at_rest(rest)
     if "xy=1" in kept:              # the hand can make X touch Y: the contact's states, wherever it holds at rest
         for i in np.flatnonzero(stable):
-            sig = (bool(fr["c_xt"][i]), bool(fr["c_yt"][i]))
-            cc_groups[sig].add((int(R["uid"][i]), int(R["order"][i])))
+            groups[tuple(int(f) for f in canon[i])].add((int(R["uid"][i]), int(R["order"][i])))
     first_row = {}
     for i, (u, o) in enumerate(zip(R["uid"], R["order"])):
         first_row.setdefault((int(u), int(o)), i)
-    clusters = []
-    for sig, members in cc_groups.items():
-        if len(members) >= EVENTS["min_members"]:
-            clusters.append({"sig": sig, "members": members})
+    clusters = [{"faces": k, "members": m} for k, m in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+                if len(m) >= EVENTS["min_members"]]
     # mirrors: the same probes with X and Y exchanged; keep the order in which X moved more
     def mobility(c):
         d = [float(np.linalg.norm(R.view("v_rest", first_row[m])[VIEW_S.A_pos] - R.view("v_pre", first_row[m])[VIEW_S.A_pos]))
@@ -544,52 +618,37 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
     keep = []
     for ci, c in enumerate(clusters):
         mirror = next((cj for cj, c2 in enumerate(clusters) if cj != ci and
-                       len({(u, 1 - o) for u, o in c["members"]} & c2["members"]) > EVENTS["mirror"] * len(c["members"])),
+                       len({(u, o ^ 1) for u, o in c["members"]} & c2["members"]) > EVENTS["mirror"] * len(c["members"])),
                       None)
         if mirror is not None and (mobility(clusters[mirror]), mirror) > (mobility(c), ci):
             continue
         keep.append(c)
     for c in keep:
         idx = np.array([first_row[m] for m in sorted(c["members"])])
-        V = rest[idx]
-        f = cc_features(V, VIEW_S, "AB")
-        X = f["p"]
-        tilt = float(np.maximum(f["tilt_x"], f["tilt_y"]).max())
-        sig = {"c_xy": True, **_signature({"c_xt": f["c_xt"], "c_yt": f["c_yt"]}, ("c_xt", "c_yt"))}
-        rels.append(Relation("r?", CC, sig, X, membership_radius(X), tilt_max=tilt + PROBE["tilt_margin"],
-                             stats={"members": len(X), "probes": len({m[0] for m in c["members"]}),
-                                    "from": "X touches Y, kept at rest after letting go",
-                                    "p_median": np.round(np.median(X, 0), 3).tolist()}))
-    # ---------- hand-object: X left its support and follows the hand, held by both fingers
-    held = has("xt=0|follows") if "xt=0|follows" in kept else np.zeros(len(keys), bool)
-    if len(keys):
-        held &= np.asarray(R["f1"])[:, 0] == 2
-    sel = np.flatnonzero(held)
-    if len(sel) >= EVENTS["min_members"]:
-        V = R["v_set"][sel]
-        fh = hc_features(V, VIEW_S, rotation=False, body=True)
-        g = Relation("g?", HC, {"c_l": True, "c_r": True}, member_vector(HC, fh), membership_radius(fh["body"]),
-                     body_members=fh["body"], stats={"contact_only": True})
-        # the affordance's precision: how often moving up from one of the relation's own grasps (a state on the
-        # table whose grasp features lie within the membership radius of its members) carries X.  Every state
-        # with both fingers on X would also count fingertips closed past an edge, which never carry: the ratio
-        # would then measure how often babble reaches those, not the relation
-        f0 = np.array(list(R["f0"]))
-        L = characteristic_length(R.views[:, VIEW_S.A_ext][R["i_pre"]])     # X's size (the same in every view)
-        lifting = (f0[:, 0] == 2) & (f0[:, 3] == 1) & (R["dEz"] > EVENTS["moved"] * L) & (R["kind"] == "move")
-        li = np.flatnonzero(lifting)
-        from_g = np.zeros(len(li), bool)
-        if len(li):
-            d, _ = g._tree.query(hc_features(R.view("v_pre", li), VIEW_S, rotation=False, body=True)["body"], k=1)
-            from_g = d <= g.delta
-        prec = float(held[li[from_g]].mean()) if from_g.any() else 0.0
-        prec_any = float(held[li].mean()) if len(li) else 0.0
-        g.stats.update(members=int(len(sel)), verified_carry=True, lift_precision=round(prec, 3),
-                       precision_on_events=round(prec, 3), lifts_from_members=int(from_g.sum()),
-                       lift_precision_any=round(prec_any, 3), dynamic=False,
-                       lift_subjects=dict(Counter(R["pair"][i][0] for i in sel)),
-                       **{"from": "X left its support and follows the hand, both fingers on X"})
-        rels.append(g)
+        flags = {}                                       # the hand's contacts on X and Y, where constant at rest
+        for k in CC_FLAGS:
+            share = float(np.asarray(fr[k], bool)[idx].mean())
+            if share >= EVENTS["constant"] or share <= 1 - EVENTS["constant"]:
+                flags[k] = share >= EVENTS["constant"]
+        rels.append(Relation("r?", CC, c["faces"], flags=flags,
+                             stats={"members": len(c["members"]), "probes": len({m[0] for m in c["members"]}),
+                                    "from": "X touches Y, kept at rest after letting go"}))
+    # ---------- hand-object: X followed the hand, read from the settled states after the events of the kept keys
+    # in which it did, grouped by the faces of X its parts touch (left finger, right finger, palm)
+    follow_keys = {k for k in kept if MOTION[3] in k.replace(":", "|").split("|")}
+    if len(keys) and follow_keys:
+        followed = np.array([any(k in follow_keys for k in fk) for fk in R["factors"]], bool)
+        idx = np.flatnonzero(followed)
+        fh = hc_features(R.view("v_set", idx), VIEW_S, rotation=False)
+        hcanon = canonical_faces(fh["h_face"], HC, fh["symA"], fh["symB"])
+        hgroups = defaultdict(list)
+        for j, i in enumerate(idx):
+            if (hcanon[j] >= 0).any():                   # X followed the hand without touching it: not the hand's
+                hgroups[tuple(int(f) for f in hcanon[j])].append(i)
+        for faces, members in sorted(hgroups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(members) >= EVENTS["min_members"]:
+                rels.append(Relation("g?", HC, faces, stats={"members": int(len(members)), "from": "X followed the hand",
+                                                             "subjects": dict(Counter(R["pair"][i][0] for i in members))}))
     # ---------- object-state: a joint moved, per direction
     for direction in (-1, 1):
         sel = np.flatnonzero(has(f"joint{'+' if direction > 0 else '-'}")) \
@@ -597,21 +656,57 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
         if len(sel) >= EVENTS["min_members"]:
             from ..world.relations import joint_norm
             q = joint_norm(R["v_set"][sel], VIEW_S, "A")[:, None]
-            rels.append(Relation("s?", SC, {"art": True}, q, membership_radius(q),
+            rels.append(Relation("s?", SC, members=q, delta=membership_radius(q),
                                  stats={"members": int(len(q)), "joint_direction": direction}))
-    # ---------- Occam: drop contact flags of object-object signatures not needed to tell them apart
-    rest_ok = stable | (~fr["c_xy"] & _hand_free_at_rest(rest) & _at_rest(rest))
-    fc = [cc_features(rest[rest_ok], VIEW_S, "AB")]
-    for rel in (r for r in rels if r.kind == CC):
+    # ---------- Occam: a face entry becomes "any", and an object-object contact flag is dropped, where the relation
+    # holds on the same stored states without it (at rest, where object-object relations were read, and every
+    # stored state: a relation only ever seen with the hand away keeps "hand away" if it would otherwise claim
+    # states babble saw with the hand on X or Y); relations that then coincide merge
+    f_rest = cc_features(rest[_hand_free_at_rest(rest) & _at_rest(rest)], VIEW_S, "AB")
+    f_all = cc_features(R.views, VIEW_S, "AB")
+    fv = hc_features(R.views, VIEW_S, rotation=False)
+    for rel in (r for r in rels if r.kind in (CC, HC)):
+        fc = [f_rest, f_all] if rel.kind == CC else [fv]
         base = [rel.holds_f(f) for f in fc]
         dropped = []
-        for flag in [k for k in rel.signature if k != "c_xy"]:
-            val = rel.signature.pop(flag)
+        for j in range(len(rel.faces)):
+            if rel.faces[j] == FACE_ANY:
+                continue
+            old_faces = rel.faces
+            rel.faces = old_faces[:j] + (FACE_ANY,) + old_faces[j + 1:]
             if all(np.array_equal(rel.holds_f(f), b) for f, b in zip(fc, base)):
-                dropped.append(flag)
+                dropped.append(j)
             else:
-                rel.signature[flag] = val
-        rel.stats["dropped_flags"] = dropped
+                rel.faces = old_faces
+        rel.stats["any"] = dropped
+        dropped_flags = []
+        for k in list(rel.flags):
+            v = rel.flags.pop(k)
+            if all(np.array_equal(rel.holds_f(f), b) for f, b in zip(fc, base)):
+                dropped_flags.append(k)
+            else:
+                rel.flags[k] = v
+        rel.stats["dropped_flags"] = dropped_flags
+    seen, merged = {}, []
+    for rel in rels:
+        key = (rel.kind, rel.faces, tuple(sorted(rel.flags.items()))) if rel.kind != SC else id(rel)
+        if key in seen:
+            seen[key].stats["members"] += rel.stats.get("members", 0)
+        else:
+            seen[key] = rel
+            merged.append(rel)
+    rels[:] = merged
+    # ---------- hand-object persistence: the share of babble's moves, from a state where the relation holds, after
+    # which it still holds and X changed (moved, tipped or followed the hand): what the hand can carry.  A relation
+    # that merely survives the hand moving (the hand away from X) changes nothing and does not count
+    moves = (R["kind"] == "move") & ~np.asarray(R["reset"], bool) if len(keys) else np.zeros(0, bool)
+    changed = np.asarray(R["mo"]) != 0 if len(keys) else np.zeros(0, bool)
+    for rel in (r for r in rels if r.kind == HC):
+        h = rel.holds_f(fv)
+        before = moves & h[R["i_pre"]]
+        n = int(before.sum())
+        rel.stats.update(persistence_n=n, persistence=round(float((h[R["i_set"]] & changed)[before].mean()), 3)
+                         if n >= EVENTS["min_members"] else 0.0)
     _name(rels, old, ev)
     # ---------- resting tilt: bodies at rest touching nothing but the table
     alone = ~fr["c_xy"] & _hand_free_at_rest(rest) & _at_rest(rest)
@@ -634,7 +729,7 @@ def _name(rels, old, ev) -> None:
     used = set()
     if old is not None and len(ev):
         views = {CC: cc_features(ev.rows["v_rest"], VIEW_S, "AB"),
-                 HC: hc_features(ev.rows["v_set"], VIEW_S, rotation=False, body=True),
+                 HC: hc_features(ev.rows["v_set"], VIEW_S, rotation=False),
                  SC: None}
         for r in rels:
             if r.kind == SC:
@@ -665,8 +760,8 @@ def _name(rels, old, ev) -> None:
 # ------------------------------------------------------------------ bep.babble.probe's file format
 def save_probes(ev: Events, path) -> None:
     """probes.npz in bep.babble.probe's format, one record per probe and role order: s1 the settled start, s2
-    the rest after letting go; events: the carrying events (kind 0 before, kind 2 settled after, followed =
-    both fingers still on X) and the other moves touching X (kind 1, followed = X followed the hand)."""
+    the rest after letting go; events: the moves X followed (kind 0 before, kind 2 settled after) and the other
+    moves touching X (kind 1, followed = X followed the hand)."""
     R = ev.rows
     recs = {}
     for i, (u, o) in enumerate(zip(R["uid"], R["order"])):
@@ -678,10 +773,10 @@ def save_probes(ev: Events, path) -> None:
         if R["kind"][i] != "move":
             continue
         f0, f1 = R["f0"][i], R["f1"][i]
-        if R["mo"][i] == 3 and f0[3] == 1 and f1[3] == 0:        # X left its support following the hand
+        if R["mo"][i] == 3 and R["i_start"][i] >= 0:              # X followed the hand
             recs[key]["events"].append((R.views[R["i_start"][i]], True, 0))
-            recs[key]["events"].append((R.view("v_set", i), bool(f1[0] == 2), 2))
-        elif f0[1] or f1[1]:
+            recs[key]["events"].append((R.view("v_set", i), True, 2))
+        elif (f0[1] or f1[1]) and R["i_end"][i] >= 0:
             recs[key]["events"].append((R.views[R["i_end"][i]], bool(R["mo"][i] == 3), 1))
     order = sorted(recs)
     rr = [recs[k] for k in order]

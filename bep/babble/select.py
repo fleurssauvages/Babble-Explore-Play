@@ -17,7 +17,7 @@ def worthy(r) -> bool:
         return True
     if r.kind == HC:
         return r.carries
-    return len(r.members) >= PRIMS["min_members"]
+    return r.n_members >= PRIMS["min_members"]
 
 
 def primitive_relations(R: RelationSet, target: str) -> RelationSet:

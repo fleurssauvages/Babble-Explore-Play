@@ -10,14 +10,15 @@ from __future__ import annotations
 import numpy as np
 
 from ..config import EXEC
-from ..world.graph import relation_graph
+from ..world.graph import BreakWatch, relation_graph
 
 
 def execute_call(env, R, prim, field, ctl, x: str, target, *, timeout: float = EXEC["timeout_s"], on_step=None,
                  stop=None, learning: bool = False) -> dict:
     """One primitive call in a world with N bodies, the same in play and in tasks: the primitive's cost on
     these roles (X, target), keeping every relation that holds and does not involve X as subject, and
-    stopping as "broken" as soon as one of them breaks (e.g. grasping a body that supports another).  On the
+    stopping as "broken" once one of them has stayed broken for EXEC['hold_s'] (e.g. grasping a body that
+    supports another).  On the
     floating hand in learning (play), the Hand-of-God motor's straight hops along the validated graph (fast);
     in tasks, Spike-MPPI on either body (the floating hand's planner, or ``ctl`` for the arm) with the same
     cost and loop (bep.motor.hog_motor.run_primitive_hog)."""
@@ -93,6 +94,7 @@ class _Navigator:
 
 
 def _run(env, ctl, cost, roll, dt, steps, stall, watch, R, on_step, stop):
+    watch = BreakWatch(watch or [])                     # (a break counts once it lasted EXEC['hold_s'])
     hold, best, since = 0, np.inf, 0
     nav = getattr(getattr(cost, "field", None), "roadmap", None)
     nav = _Navigator(cost, roll, nav) if EXEC["roadmap"] and nav is not None and len(nav.D) \
@@ -126,8 +128,7 @@ def _run(env, ctl, cost, roll, dt, steps, stall, watch, R, on_step, stop):
             best, since = np.inf, 0                  # on the graph: hop timeouts decide (_Navigator)
         every = max(1, int(round(EXEC["watch_s"] / dt)))
         if watch and R is not None and k % every == every - 1:
-            g = relation_graph(env, R, s)
-            broken = [w for w in watch if w not in g]
+            broken = watch.broken(relation_graph(env, R, s), (k + 1) * dt)
             if broken:
                 return {"result": "broken", "time": (k + 1) * dt, "broken": [str(b) for b in broken]}
     return {"result": "timeout", "time": steps * dt}

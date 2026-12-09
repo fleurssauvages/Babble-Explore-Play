@@ -29,7 +29,8 @@ using IArr = py::array_t<int, py::array::c_style | py::array::forcecast>;
 // view field order shared with native.py (VIEW_FIELDS)
 enum F { EE_POS, EE_QUAT, A_POS, A_QUAT, B_POS, B_QUAT, FING1, FING2, LF_A, RF_A, A_B, A_TABLE, B_TABLE, HAND_B,
          HAND_TABLE, A_VEL, B_VEL, A_EXT, B_EXT, A_SYM, B_SYM, HAND_A, A_Q, B_Q, A_QRANGE, B_QRANGE, A_ART, B_ART,
-         A_GW, B_GW, NF };
+         A_GW, B_GW, PALM_A, LFN_A, RFN_A, PN_A, LFD_A, RFD_A, PD_A, LFDN_A, RFDN_A, PDN_A, ABN, ABD, ABDN, AB_SIGN,
+         NF };
 enum Kind { CC = 0, HC = 1, SC = 2 };
 static const double PI = 3.14159265358979323846;
 static const int ZD = 14;                      // relational state size (relations.ZDIM)
@@ -51,17 +52,85 @@ struct Pair {                                  // a pair view: constants + senso
 };
 
 struct Relation {
-  int kind, dim;
-  bool body_hand;
-  bool contact_only;
-  bool held = false;                           // carrying grasp: both fingers on X, the line between them crosses X
-  bool motion = false;                         // channel: (horizontal distance, height) of the hand (relations.motion_offset)
-  double delta, tilt_max;
-  std::vector<int> sig_flag;                   // flag index (per kind) and required value
-  std::vector<int> sig_val;
-  std::vector<double> members;                 // M x dim
-  std::vector<double> center;
+  int kind;
+  double delta;                                // object-state: k-NN radius of the joint values
+  std::vector<int> faces;                      // CC (X, Y), HC (left, right, palm): face 0-5, -1 none, -2 any
+  std::vector<double> members;                 // object-state: joint values
+  std::vector<int> flag_idx, flag_val;         // CC: contact flags (relations.CC_FLAGS: 0 hand on X, 1 hand on Y)
 };
+
+// ---- contact faces (relations.contact_faces / match_faces / approach_residual)
+static const int FACE_NONE = -1, FACE_ANY = -2;
+static const int F_ID[6] = {0, 1, 2, 3, 4, 5}, F_R90[6] = {2, 3, 1, 0, 4, 5}, F_ROUND[6] = {0, 0, 0, 0, 4, 5};
+struct FaceMaps { int n; int m[4][6]; };
+static FaceMaps face_maps(double sym) {         // a body's symmetry about its vertical axis (relations.face_maps)
+  FaceMaps g;
+  if (sym <= 0) { g.n = 1; std::copy(F_ROUND, F_ROUND + 6, g.m[0]); return g; }
+  int k = std::fabs(sym - PI / 2) < 1e-6 ? 4 : (std::fabs(sym - PI) < 1e-6 ? 2 : 1);
+  g.n = k;
+  std::copy(F_ID, F_ID + 6, g.m[0]);
+  for (int i = 1; i < 4; ++i)
+    for (int j = 0; j < 6; ++j) g.m[i][j] = F_R90[g.m[i - 1][j]];
+  if (k == 2) std::copy(g.m[2], g.m[2] + 6, g.m[1]);              // the half turn
+  return g;
+}
+// a body's upright frame (relations.upright): its rotation re-labelled by one of its own symmetries so that the
+// body axis nearest the world's up is its z (boxes only; a side only if its extent equals the height)
+static const double F_UP[6][9] = {{1, 0, 0, 0, 1, 0, 0, 0, 1}, {1, 0, 0, 0, -1, 0, 0, 0, -1},
+                                  {0, 0, 1, 1, 0, 0, 0, 1, 0}, {0, 0, -1, 1, 0, 0, 0, -1, 0},
+                                  {0, 1, 0, 0, 0, 1, 1, 0, 0}, {0, -1, 0, 0, 0, -1, 1, 0, 0}};
+static void upright(const double* R, const double* ext, double sym, bool art, double* U) {
+  bool box = (std::fabs(sym - PI / 2) < 1e-6 || std::fabs(sym - PI) < 1e-6) && !art;
+  auto eq = [&](int i) { return std::fabs(ext[i] - ext[2]) <= 1e-6 * std::max(ext[i], ext[2]); };
+  const bool ok[6] = {true, box, box && eq(0), box && eq(0), box && eq(1), box && eq(1)};
+  int best = 0; double hi = -1e300;
+  for (int k = 0; k < 6; ++k) {
+    if (!ok[k]) continue;
+    double h = R[6] * F_UP[k][2] + R[7] * F_UP[k][5] + R[8] * F_UP[k][8];   // world height of candidate z
+    if (h > hi) { hi = h; best = k; }
+  }
+  const double* G = F_UP[best];
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) U[3 * i + j] = R[3 * i] * G[j] + R[3 * i + 1] * G[3 + j] + R[3 * i + 2] * G[6 + j];
+}
+// face of a world direction d in the frame of a body with rotation R (row-major): the dominant signed axis
+static int face_of(const double* R, const double* d) {
+  double b[3];
+  for (int i = 0; i < 3; ++i) b[i] = R[i] * d[0] + R[3 + i] * d[1] + R[6 + i] * d[2];
+  if (std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) <= 0.5) return FACE_NONE;
+  int k = 0;
+  for (int i = 1; i < 3; ++i) if (std::fabs(b[i]) > std::fabs(b[k])) k = i;   // (argmax: the first largest)
+  return 2 * k + (b[k] < 0 ? 1 : 0);
+}
+static double norm3(const double* a) { return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); }
+// (touching, direction from the first body to the second, distance >= 0) (relations._approach)
+static void approach(const double* n, bool found, double dist, const double* dn, double sign, double cutoff,
+                     bool& touch, double* d, double& out_dist) {
+  double nn[3] = {n[0] * sign, n[1] * sign, n[2] * sign}, dd[3] = {dn[0] * sign, dn[1] * sign, dn[2] * sign};
+  bool t = norm3(nn) > 0.5, near = dist < cutoff && norm3(dd) > 0.5;
+  for (int i = 0; i < 3; ++i) d[i] = t ? nn[i] : (near ? (dist >= 0 ? dd[i] : -dd[i]) : 0.0);
+  touch = t && found;
+  out_dist = t ? 0.0 : std::min(std::max(dist, 0.0), cutoff);
+}
+// apply one symmetry element (map of X's faces a, of Y's b, entry order) to a face tuple
+static void apply_el(const int* t, int k, int kind, const int* a, const int* b, bool swap, int* out) {
+  int u[3];
+  for (int j = 0; j < k; ++j) {
+    const int* m = (kind == 1 || j == 0) ? a : b;
+    u[j] = t[j] >= 0 ? m[t[j]] : t[j];
+  }
+  for (int j = 0; j < k; ++j) out[j] = u[j];
+  if (swap) { out[0] = u[1]; out[1] = u[0]; }
+}
+// over the symmetry elements of a pair (relations._elements): fn(map of X's faces, of Y's, swapped) -> stop?
+template <class Fn> static void for_elements(int kind, double symA, double symB, Fn fn) {
+  FaceMaps ga = face_maps(symA), gb = kind == 0 ? face_maps(symB) : FaceMaps{1, {{0, 1, 2, 3, 4, 5}}};
+  int nsw = kind == 1 ? 2 : 1;
+  for (int i = 0; i < ga.n; ++i)
+    for (int j = 0; j < gb.n; ++j)
+      for (int sw = 0; sw < nsw; ++sw)
+        if (fn(ga.m[i], gb.m[j], sw == 1)) return;
+}
 
 struct ModeTree {                              // compacted field samples of one mode
   std::vector<double> W, Zw, Laug;             // Zw: n x ZD (already weighted), Laug: (L - Lmin) / kappa
@@ -128,11 +197,13 @@ struct NetPhi {
 
 struct Features {
   double p[3], yaw, sym, tilt_x, tilt_y;       // object-object (A relative to B)
-  bool c_xy, c_xt, c_yt;
+  bool c_xy, c_xt, c_yt, c_hx, c_hy;            // + the hand touches X / Y (relations.cc_features)
   double hp[3], ax[3], width;                  // hand relative to A: pinch point, closing-axis code, opening
-  double body_hp[3], body_ax[3];               // grasp recognition in A's full frame
   bool c_l, c_r, c_h;
-  double mo[2];                                // hand relative to A folded over the direction of motion
+  int hf[3], hn[3];                            // faces of A under the left finger, right finger, palm (touching,
+  double hd[3];                                // approached) and their distances (relations.hand_faces)
+  int cf[2], cn[2];                            // A's and B's faces of their contact (relations.pair_faces)
+  double cd, symB;
   double qA, qB;
   bool artA, artB;
   double speedB;
@@ -168,7 +239,7 @@ struct Spec {
   int view_dim;
   Pair main;
   bool hc_zero;
-  bool body_hand = false;
+  double cutoff = 0.06;                        // the distance sensors' cutoff (objects.DIST_CUTOFF)
   std::vector<Relation> rels;
   std::vector<int> bit_rel, bit_role;          // mode bits: relation index, role (0 = A, 1 = B)
   std::map<int64_t, ModeTree> trees;
@@ -180,16 +251,11 @@ struct Spec {
   bool has_support_pooled = false;
   Box support_pooled;
   int64_t goal_mode;
-  int64_t carry_mask, carry_mode;
-  bool release_goal, lift_goal;
-  std::vector<int> lift_contacts;
-  std::vector<double> transport_scale;
   std::vector<int> goal_slice;
-  std::vector<double> goal_center, W_goal;
   double tau, cap, unexplored;
   int k;
   int cost_type;                               // 0 field, 1 distance to a target state
-  int wp_resid = 0;                            // cost_type 1: goal residual instead of the full distance
+  int wp_resid = 0;                            // cost_type 1: the target's relation coordinates instead of the full distance
   int progress_final = 0;                      // progress counted on the final step only (execution costs)
   std::vector<double> z_target, W_dist;
   int64_t m_target;
@@ -201,13 +267,20 @@ struct Spec {
   std::vector<int> barrier_d;                  // signed distances of the barrier pairs (sensordata indices)
   std::vector<int> barrier_t;                  // heights of the moving body's parts above the table
   double barrier_sigma_table = 1;
-  std::vector<int> blend_off, blend_len, blend_idx;   // Phi's blending: view offset of each contact flag, the
-  double blend_eps = 0;                               // number of its distance sensors, their indices (flattened)
   double barrier_sigma = 1;                    // the barrier: barrier_w * exp(-distance / sigma) per pair
-  double barrier_w = 0, goal_reward = 0, typ_sigma = 1;
-  std::vector<double> typ_W, typ_center;       // goal typicality: exploration's metric on the goal slice, centre
+  double barrier_w = 0, goal_reward = 0;
+  double rest_speed = 0;                       // the goal is rewarded where what the hand leaves alone is at rest
 
   double at(const double* v, F f, int i = 0) const { return v[off[f] + i]; }
+
+  // both bodies at rest, a body the hand touches counting as settled (objects.at_rest(in_hand=True))
+  bool settled(const double* v) const {
+    auto L = [](const double* e) { return 2.0 * std::cbrt(e[0] * e[1] * e[2]); };
+    bool a = norm3(v + off[A_VEL]) < rest_speed * L(v + off[A_EXT]) || at(v, LF_A) > 0 || at(v, RF_A) > 0 ||
+             at(v, HAND_A) > 0;
+    bool b = norm3(v + off[B_VEL]) < rest_speed * L(v + off[B_EXT]) || at(v, HAND_B) > 0;
+    return a && b;
+  }
 
   void features(const double* v, Features& f) const {
     double RA[9], RB[9], RE[9];
@@ -225,6 +298,7 @@ struct Spec {
     f.sym = at(v, A_SYM);
     f.yaw = wrap_sym(yawA - yawB, f.sym);
     f.c_xy = at(v, A_B) > 0; f.c_xt = at(v, A_TABLE) > 0; f.c_yt = at(v, B_TABLE) > 0;
+    f.c_hx = at(v, LF_A) > 0 || at(v, RF_A) > 0 || at(v, HAND_A) > 0; f.c_hy = at(v, HAND_B) > 0;
     f.tilt_x = tiltA; f.tilt_y = tiltB;
     double ex = pE[0] - pA[0], ey = pE[1] - pA[1], ez = pE[2] - pA[2];
     double ca = std::cos(yawA), sa = std::sin(yawA);
@@ -233,26 +307,28 @@ struct Spec {
     f.hp[2] = ez / eA[2];
     // closing axis = column 1 of the hand rotation (row-major RE[1], RE[4], RE[7]), in A's yaw frame
     axis_code(ca * RE[1] + sa * RE[4], -sa * RE[1] + ca * RE[4], RE[7], f.sym, f.ax);
-    if (body_hand) {
-      for (int j = 0; j < 3; ++j)
-        f.body_hp[j] = (RA[j] * ex + RA[j + 3] * ey + RA[j + 6] * ez) / eA[j];
-      const double px = std::fabs(f.body_hp[0]), py = std::fabs(f.body_hp[1]);
-      if (f.sym <= 0) {
-        f.body_hp[0] = std::hypot(px, py); f.body_hp[1] = 0.0;
-      } else if (std::fabs(f.sym - PI / 2) < 1e-6) {
-        f.body_hp[0] = std::max(px, py); f.body_hp[1] = std::min(px, py);
-      } else if (std::fabs(f.sym - PI) < 1e-6) {
-        f.body_hp[0] = px; f.body_hp[1] = py;
-      }
-      double a[3];
-      for (int j = 0; j < 3; ++j) a[j] = RA[j] * RE[1] + RA[j + 3] * RE[4] + RA[j + 6] * RE[7];
-      axis_code(a[0], a[1], a[2], f.sym, f.body_ax);
-    }
     f.width = (at(v, FING1) + at(v, FING2)) / at(v, A_GW);
     f.c_l = at(v, LF_A) > 0; f.c_r = at(v, RF_A) > 0; f.c_h = at(v, HAND_A) > 0;
-    {
-      const double L = 2.0 * std::cbrt(eA[0] * eA[1] * eA[2]);    // geometry.characteristic_length
-      f.mo[0] = std::hypot(ex, ey) / L; f.mo[1] = ez / L;
+    {                                          // contact faces, read in the bodies' upright frames
+      double UA[9], UB[9];
+      upright(RA, eA, at(v, A_SYM), at(v, A_ART) > 0, UA);
+      upright(RB, eB, at(v, B_SYM), at(v, B_ART) > 0, UB);
+      const F nf[3] = {LFN_A, RFN_A, PN_A}, df[3] = {LFD_A, RFD_A, PD_A}, dnf[3] = {LFDN_A, RFDN_A, PDN_A};
+      const bool found[3] = {f.c_l, f.c_r, at(v, PALM_A) > 0};
+      for (int i = 0; i < 3; ++i) {
+        bool touch; double d[3], dist;
+        approach(v + off[nf[i]], found[i], at(v, df[i]), v + off[dnf[i]], 1.0, cutoff, touch, d, dist);
+        double back[3] = {-d[0], -d[1], -d[2]};          // A's outward normal points back at the part
+        f.hn[i] = face_of(UA, back);
+        f.hf[i] = touch ? f.hn[i] : FACE_NONE;
+        f.hd[i] = dist;
+      }
+      bool touch; double d[3];
+      approach(v + off[ABN], f.c_xy, at(v, ABD), v + off[ABDN], at(v, AB_SIGN), cutoff, touch, d, f.cd);
+      double back[3] = {-d[0], -d[1], -d[2]};
+      f.cn[0] = face_of(UA, d); f.cn[1] = face_of(UB, back);
+      f.cf[0] = touch ? f.cn[0] : FACE_NONE; f.cf[1] = touch ? f.cn[1] : FACE_NONE;
+      f.symB = at(v, B_SYM);
     }
     f.artA = at(v, A_ART) > 0; f.artB = at(v, B_ART) > 0;
     f.qA = f.artA ? (at(v, A_Q) - at(v, A_QRANGE, 0)) / std::max(at(v, A_QRANGE, 1) - at(v, A_QRANGE, 0), 1e-9) : 0.0;
@@ -276,73 +352,71 @@ struct Spec {
   }
 
   bool holds(const Relation& r, const Features& f, int role) const {
-    double x[7];
-    if (r.kind == CC) {
-      bool fl[3] = {f.c_xy, f.c_xt, f.c_yt};
-      for (size_t i = 0; i < r.sig_flag.size(); ++i) if (fl[r.sig_flag[i]] != (r.sig_val[i] != 0)) return false;
-      if (f.tilt_x > r.tilt_max || f.tilt_y > r.tilt_max) return false;
-      x[0] = f.p[0]; x[1] = f.p[1]; x[2] = f.p[2];
-    } else if (r.kind == HC) {
-      bool fl[5] = {f.c_l, f.c_r, f.c_h, f.c_l && f.c_r, f.c_l || f.c_r || f.c_h};
-      for (size_t i = 0; i < r.sig_flag.size(); ++i) if (fl[r.sig_flag[i]] != (r.sig_val[i] != 0)) return false;
-      if (r.contact_only) return true;
-      if (r.motion) { x[0] = f.mo[0]; x[1] = f.mo[1]; }
-      else if (r.held)                                // relations.pinch_outside == 0
-        return std::max({std::fabs(f.body_hp[0]), std::fabs(f.body_hp[1]), std::fabs(f.body_hp[2])}) <= 1.0;
-      else {
-        const double* p = r.body_hand ? f.body_hp : f.hp;
-        const double* a = r.body_hand ? f.body_ax : f.ax;
-        std::copy(p, p + 3, x); std::copy(a, a + 3, x + 3); x[6] = f.width;
-      }
-    } else {
+    if (r.kind == SC) {
       bool art = role == 0 ? f.artA : f.artB;
-      for (size_t i = 0; i < r.sig_flag.size(); ++i) if (art != (r.sig_val[i] != 0)) return false;
-      x[0] = role == 0 ? f.qA : f.qB;
+      if (!art) return false;
+      double q = role == 0 ? f.qA : f.qB;
+      for (double y : r.members) if (std::fabs(q - y) <= r.delta) return true;
+      return false;
     }
-    double d2 = r.delta * r.delta;
-    size_t M = r.members.size() / r.dim;
-    for (size_t m = 0; m < M; ++m) {
-      const double* y = r.members.data() + m * r.dim;
-      double s = 0;
-      for (int j = 0; j < r.dim; ++j) { double d = x[j] - y[j]; s += d * d; if (s > d2) break; }
-      if (s <= d2) return true;
-    }
-    return false;
+    if (!flags_hold(r, f)) return false;
+    const int k = r.kind == CC ? 2 : 3;
+    const int* t = r.kind == CC ? f.cf : f.hf;
+    bool ok = false;
+    for_elements(r.kind, f.sym, f.symB, [&](const int* a, const int* b, bool sw) {
+      int im[3];
+      apply_el(t, k, r.kind, a, b, sw, im);
+      for (int j = 0; j < k; ++j) if (r.faces[j] != FACE_ANY && im[j] != r.faces[j]) return false;
+      return ok = true;
+    });
+    return ok;
   }
 
-  // how far a relation's feature lies beyond its member set (0: holds); -1 when its contacts (or tilts) do not
-  // hold or it is binary (no edge to blend across)
-  double residual(const Relation& r, const Features& f, int role) const {
-    double x[7];
-    if (r.kind == CC) {
-      bool fl[3] = {f.c_xy, f.c_xt, f.c_yt};
-      for (size_t i = 0; i < r.sig_flag.size(); ++i) if (fl[r.sig_flag[i]] != (r.sig_val[i] != 0)) return -1;
-      if (f.tilt_x > r.tilt_max || f.tilt_y > r.tilt_max) return -1;
-      x[0] = f.p[0]; x[1] = f.p[1]; x[2] = f.p[2];
-    } else if (r.kind == HC) {
-      bool fl[5] = {f.c_l, f.c_r, f.c_h, f.c_l && f.c_r, f.c_l || f.c_r || f.c_h};
-      for (size_t i = 0; i < r.sig_flag.size(); ++i) if (fl[r.sig_flag[i]] != (r.sig_val[i] != 0)) return -1;
-      if (r.contact_only) return -1;
-      if (r.motion) { x[0] = f.mo[0]; x[1] = f.mo[1]; }
-      else if (r.held)
-        return std::max(std::max({std::fabs(f.body_hp[0]), std::fabs(f.body_hp[1]), std::fabs(f.body_hp[2])}) - 1.0, 0.0);
-      else {
-        const double* p = r.body_hand ? f.body_hp : f.hp;
-        const double* a = r.body_hand ? f.body_ax : f.ax;
-        std::copy(p, p + 3, x); std::copy(a, a + 3, x + 3); x[6] = f.width;
-      }
-    } else {
-      return -1;
-    }
+  // how far the state is from the relation's contacts, in units of the distance sensors' cutoff (0: they touch),
+  // over the images in which every required face is approached and no "none" part touches; -1 when there is
+  // none (relations.approach_residual)
+  static bool flags_hold(const Relation& r, const Features& f) {
+    for (size_t i = 0; i < r.flag_idx.size(); ++i)
+      if ((r.flag_idx[i] == 0 ? f.c_hx : f.c_hy) != (r.flag_val[i] != 0)) return false;
+    return true;
+  }
+
+  double residual(const Relation& r, const Features& f, int) const {
+    if (r.kind == SC || !flags_hold(r, f)) return -1;
+    const int k = r.kind == CC ? 2 : 3;
+    const int* tn = r.kind == CC ? f.cn : f.hn;
+    const int* tf = r.kind == CC ? f.cf : f.hf;
+    double dist[3] = {f.cd, f.cd, f.cd};
+    if (r.kind == HC) std::copy(f.hd, f.hd + 3, dist);
+    bool any_req = false;
+    for (int j = 0; j < k; ++j) any_req = any_req || r.faces[j] >= 0;
     double best = INFINITY;
-    size_t M = r.members.size() / r.dim;
-    for (size_t m = 0; m < M; ++m) {
-      const double* y = r.members.data() + m * r.dim;
-      double s = 0;
-      for (int j = 0; j < r.dim; ++j) { double d = x[j] - y[j]; s += d * d; if (s > best) break; }
-      if (s < best) best = s;
+    for_elements(r.kind, f.sym, f.symB, [&](const int* a, const int* b, bool sw) {
+      int in[3], it[3];
+      apply_el(tn, k, r.kind, a, b, sw, in);
+      apply_el(tf, k, r.kind, a, b, sw, it);
+      double res = 0;
+      for (int j = 0; j < k; ++j) {
+        if (r.faces[j] >= 0 && in[j] != r.faces[j]) return false;
+        if (r.faces[j] == FACE_NONE && it[j] != FACE_NONE) return false;
+        if (r.faces[j] >= 0) res = std::max(res, dist[(sw && j < 2) ? 1 - j : j]);
+      }
+      best = std::min(best, any_req ? res / cutoff : 0.0);
+      return false;
+    });
+    return std::isfinite(best) ? best : -1;
+  }
+
+  // the keep term's pull back into a relation that should persist (costs: min(residual, 1); 0 when it holds)
+  double residual_any(const Relation& r, const Features& f) const {
+    if (r.kind == SC) {
+      double best = INFINITY;
+      for (double y : r.members) best = std::min(best, std::fabs(f.qA - y));
+      return std::max(best - r.delta, 0.0);
     }
-    return std::max(std::sqrt(best) - r.delta, 0.0);
+    if (holds(r, f, 0)) return 0.0;
+    double res = residual(r, f, 0);
+    return res < 0 ? 1.0 : std::min(res, 1.0);
   }
 
   int64_t mode(const Features& f) const {
@@ -390,10 +464,7 @@ struct Spec {
   double phi(const double* z, int64_t m) const {
     double out = cap;
     if (m == goal_mode) {
-      if (lift_goal) return 0.0;
-      double r = 0;
-      for (size_t i = 0; i < goal_slice.size(); ++i) r += std::fabs(z[goal_slice[i]] - goal_center[i]) * W_goal[i];
-      out = r;
+      out = 0.0;                                   // any instance of the target relation is the goal
     } else if (has_net) {
       double zc[ZD];
       double pen = clip(z, m, zc);
@@ -406,16 +477,9 @@ struct Spec {
     return std::min(out, cap);
   }
 
-  // the mode the cost uses (PrimitiveCost: prim.rel, transport_mode, _progress_mode)
-  int64_t cost_mode(const Features& f, int64_t m) const {
-    const bool pinching = f.c_l && f.c_r;
-    if (lift_goal && f.c_xt) m &= ~goal_mode;
-    if ((m & goal_mode) && (!release_goal || (!(m & carry_mask) && !pinching))) m = goal_mode;
-    if (carry_mode) {
-      if (m & goal_mode) m = goal_mode;
-      else if (pinching && !(m & carry_mask)) m |= carry_mode;
-    }
-    return m;
+  // the mode the cost uses (PrimitiveCost._cost_mode): the goal relation holding is the goal mode
+  int64_t cost_mode(const Features&, int64_t m) const {
+    return (m & goal_mode) ? goal_mode : m;
   }
 
   // value + the blending across the edges of relations' member sets (PrimitiveCost._edges)
@@ -423,35 +487,13 @@ struct Spec {
     double out = value;
     for (size_t b = 0; b < bit_rel.size(); ++b) {
       const Relation& r = rels[bit_rel[b]];
-      if (((raw >> b) & 1) || r.kind == SC || r.delta <= 0) continue;
+      if (((raw >> b) & 1) || r.kind == SC) continue;
       double res = residual(r, f, bit_role[b]);
       if (res <= 0) continue;
-      double w = std::min(std::max(1.0 - res / r.delta, 0.0), 1.0);
+      double w = std::min(std::max(1.0 - res, 0.0), 1.0);
       if (w <= 0) continue;
       int64_t m2 = cost_mode(f, raw | (int64_t(1) << b));
       if (m2 != m) out += w * (phi(z, m2) - value);
-    }
-    return out;
-  }
-
-  // Phi continuous across the discrete edges of the modes (PrimitiveCost._blend)
-  double blended(const double* sens, const double* v, const Features& f, const double* z, int64_t m,
-                 double ph) const {
-    const double p0 = edges(f, mode(f), m, z, ph);
-    double out = p0;
-    std::vector<double> v2;
-    for (size_t k = 0, at_i = 0; k < blend_off.size(); at_i += blend_len[k], ++k) {
-      if (v[blend_off[k]] > 0) continue;
-      double d = INFINITY;
-      for (int i = 0; i < blend_len[k]; ++i) d = std::min(d, sens[blend_idx[at_i + i]]);
-      double w = std::min(std::max(1.0 - d / blend_eps, 0.0), 1.0);
-      if (w <= 0) continue;
-      v2.assign(v, v + view_dim);
-      v2[blend_off[k]] = 1.0;
-      Features g;
-      features(v2.data(), g);
-      int64_t raw2 = mode(g), m2 = cost_mode(g, raw2);
-      out += w * (edges(g, raw2, m2, z, phi(z, m2)) - p0);
     }
     return out;
   }
@@ -462,39 +504,24 @@ struct Spec {
     main.view(sens, v.data());
     features(v.data(), f);
     const bool progress = !progress_final || final_step;
-    int64_t m = progress || goal_reward > 0 || carry_mode ? mode(f) : 0;
-    const bool pinching = f.c_l && f.c_r;
+    int64_t m = progress || goal_reward > 0 ? mode(f) : 0;
     m = cost_mode(f, m);
-    bool reward_goal = goal_reward > 0 && m == goal_mode && (carry_mode || !release_goal || !pinching);
-    if (reward_goal)
-      for (int i : lift_contacts) if (sens[i] > 0) { reward_goal = false; break; }
+    bool reward_goal = goal_reward > 0 && m == goal_mode && settled(v.data());   // the goal, staying
     double z[ZD];
-    if (progress || reward_goal) zvec(f, z);
-    if (reward_goal) {                              // reward typical goal instances throughout the rollout
-      double r = 0;
-      for (size_t i = 0; i < goal_slice.size(); ++i) r += std::fabs(z[goal_slice[i]] - typ_center[i]) * typ_W[i];
-      goal_acc += lift_goal ? 1.0 : std::exp(-r / typ_sigma);
-    }
+    if (progress) zvec(f, z);
+    if (reward_goal) goal_acc += 1.0;               // reward the goal throughout the rollout, wherever it holds
     double safety = safety_w * (f.tilt_y / rest_tilt + f.speedB / speed_scale);
     double c = safety;
     if (progress && cost_type == 0) {
       double ph = phi(z, m);
-      if (blend_eps > 0 && !blend_off.empty()) ph = blended(sens, v.data(), f, z, m, ph);
-      if (carry_mode) {
-        double d2 = 0.0;
-        for (size_t i = 0; i < goal_slice.size(); ++i) {
-          double error = (z[goal_slice[i]] - goal_center[i]) * transport_scale[i];
-          d2 += error * error;
-        }
-        ph += std::sqrt(d2);
-      }
+      ph = edges(f, mode(f), m, z, ph);            // Phi continuous across the modes' edges (PrimitiveCost._blend)
       last_phi = ph;
       if (!progress_final) c = ph * phi_w + safety;
     } else if (progress) {
       double d = 0;
-      if (wp_resid) {          // 1: relation residual (exploration's goal targets); 2: + the hand's opening
-        for (size_t i = 0; i < goal_slice.size(); ++i) d += std::fabs(z[goal_slice[i]] - goal_center[i]);
-        if (wp_resid == 2 && !carry_mode) d += W_dist[11] * std::fabs(z[11] - z_target[11]);
+      if (wp_resid) {          // 1: the target's relation coordinates (goal nodes); 2: + the hand's opening
+        for (size_t i = 0; i < goal_slice.size(); ++i) d += std::fabs(z[goal_slice[i]] - z_target[goal_slice[i]]);
+        if (wp_resid == 2) d += W_dist[11] * std::fabs(z[11] - z_target[11]);
       } else {
         double s2 = 0;
         for (int j = 0; j < ZD; ++j) { double e = (z[j] - z_target[j]) * W_dist[j]; s2 += e * e; }
@@ -510,9 +537,7 @@ struct Spec {
       keep_pair[i].view(sens, v.data());
       features(v.data(), g);
       bool h = holds(r, g, 0);
-      double res = 0;
-      if (r.kind == SC) res = std::fabs(g.qA - r.center[0]);
-      else for (int j = 0; j < 3; ++j) res += std::fabs(g.p[j] - r.center[j]);
+      double res = h ? 0.0 : std::max(residual_any(r, g), 0.0);   // distance to its member set (0 inside)
       c += w_break * (h ? 0.0 : 1.0) + w_step * res;
     }
     for (size_t i = 0; i < leave_quat.size(); ++i) {  // leave every other body alone
@@ -525,7 +550,6 @@ struct Spec {
     }
     for (int b : barrier_d) c += barrier_w * std::exp(-std::max(sens[b], 0.0) / barrier_sigma);   // the barrier
     for (int b : barrier_t) c += barrier_w * std::exp(-std::max(sens[b], 0.0) / barrier_sigma_table);   // the table
-    if (carry_mode && !pinching && m != goal_mode) c += w_break;
     return c;
   }
 };
@@ -533,17 +557,11 @@ struct Spec {
 static Relation make_rel(py::dict d) {
   Relation r;
   r.kind = d["kind"].cast<int>();
-  r.dim = d["dim"].cast<int>();
-  r.body_hand = d["body_hand"].cast<bool>();
-  r.contact_only = d["contact_only"].cast<bool>();
-  r.held = d["held"].cast<bool>();
-  r.motion = d.contains("motion") && d["motion"].cast<bool>();
   r.delta = d["delta"].cast<double>();
-  r.tilt_max = d["tilt_max"].cast<double>();
-  r.sig_flag = ivec(d["sig_flag"].cast<IArr>());
-  r.sig_val = ivec(d["sig_val"].cast<IArr>());
+  r.faces = ivec(d["faces"].cast<IArr>());
   r.members = vec(d["members"].cast<Arr>());
-  r.center = vec(d["center"].cast<Arr>());
+  r.flag_idx = ivec(d["flag_idx"].cast<IArr>());
+  r.flag_val = ivec(d["flag_val"].cast<IArr>());
   return r;
 }
 static Box make_box(py::dict d) {
@@ -740,7 +758,6 @@ class Fused {
     s.hc_zero = d["hc_zero"].cast<bool>();
     for (auto r : d["rels"].cast<py::list>()) {
       s.rels.push_back(make_rel(r.cast<py::dict>()));
-      s.body_hand = s.body_hand || s.rels.back().body_hand;
     }
     s.bit_rel = ivec(d["bit_rel"].cast<IArr>()); s.bit_role = ivec(d["bit_role"].cast<IArr>());
     for (auto item : d["trees"].cast<py::dict>()) s.trees[item.first.cast<int64_t>()] = make_tree(item.second.cast<py::dict>());
@@ -765,14 +782,7 @@ class Fused {
       }
     }
     s.goal_mode = d["goal_mode"].cast<int64_t>();
-    s.carry_mask = d["carry_mask"].cast<int64_t>();
-    s.carry_mode = d["carry_mode"].cast<int64_t>();
-    s.release_goal = d["release_goal"].cast<bool>();
-    s.lift_goal = d["lift_goal"].cast<bool>();
-    s.lift_contacts = ivec(d["lift_contacts"].cast<IArr>());
-    s.transport_scale = vec(d["transport_scale"].cast<Arr>());
     s.goal_slice = ivec(d["goal_slice"].cast<IArr>());
-    s.goal_center = vec(d["goal_center"].cast<Arr>()); s.W_goal = vec(d["W_goal"].cast<Arr>());
     s.unexplored = d["unexplored"].cast<double>();
     s.tau = d["tau"].cast<double>(); s.cap = d["cap"].cast<double>(); s.k = d["k"].cast<int>();
     s.cost_type = d["cost_type"].cast<int>();
@@ -790,16 +800,13 @@ class Fused {
     s.leave_quat = ivec(d["leave_quat"].cast<IArr>()); s.leave_vel = ivec(d["leave_vel"].cast<IArr>());
     s.leave_length = vec(d["leave_length"].cast<Arr>());
     s.barrier_d = ivec(d["barrier_d"].cast<IArr>()); s.barrier_w = d["barrier_w"].cast<double>();
-    if (d.contains("blend_off")) {
-      s.blend_off = ivec(d["blend_off"].cast<IArr>()); s.blend_len = ivec(d["blend_len"].cast<IArr>());
-      s.blend_idx = ivec(d["blend_idx"].cast<IArr>()); s.blend_eps = d["blend_eps"].cast<double>();
-    }
+    if (d.contains("cutoff")) s.cutoff = d["cutoff"].cast<double>();
     if (d.contains("barrier_sigma")) s.barrier_sigma = d["barrier_sigma"].cast<double>();
     if (d.contains("barrier_t")) {
       s.barrier_t = ivec(d["barrier_t"].cast<IArr>()); s.barrier_sigma_table = d["barrier_sigma_table"].cast<double>();
     }
-    s.goal_reward = d["goal_reward"].cast<double>(); s.typ_sigma = d["typ_sigma"].cast<double>();
-    s.typ_W = vec(d["typ_W"].cast<Arr>()); s.typ_center = vec(d["typ_center"].cast<Arr>());
+    s.goal_reward = d["goal_reward"].cast<double>();
+    if (d.contains("rest_speed")) s.rest_speed = d["rest_speed"].cast<double>();
     spec_ = std::move(s);
   }
 

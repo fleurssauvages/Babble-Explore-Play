@@ -53,9 +53,10 @@ PROBE = dict(
 
 # ------------------------------------------------------------------ ALGORITHM: which relations get a primitive
 PRIMS = dict(
-    min_members=100,                 # object-object relations need this much probe support
-    min_lift_precision=0.3,          # hand-object relations must let the hand carry the body: share of lifts from
-                                     # the relation's own grasps (within its membership radius) that carry X
+    min_members=15,                  # object-object relations need this much probe support (contact-face patterns at
+                                     # rest are discrete, not noisy clusters: the events' own minimum, EVENTS)
+    min_persistence=0.3,             # hand-object relations must persist while the hand moves X: share of babble's
+                                     # moves, from states where the relation holds, after which it still holds and X changed
 )
 
 # ------------------------------------------------------------------ ALGORITHM: reverse Go-Explore
@@ -79,6 +80,11 @@ EXPLORE = dict(
     goal_hold_s=0.2,                 # goal must hold this long
     goal_select_weight=0.1,          # goal nodes need little expansion
     n_goal_seeds=6, directed_top=5,
+    # a goal state is kept only if it stays: gravity tilted by robust_tilt (rad) toward robust_trials directions
+    # (the table tilted a little), the scene left to settle with the commands held; the goal must still hold
+    # with what the hand leaves alone at rest in every trial (a body balanced near an edge tips over; bodies
+    # resting flat or side by side, and a firm grip, stay)
+    robust_trials=4, robust_tilt=0.15, robust_settle_s=0.5,
     chain_p=1.0,                     # a chained primitive starts where the earlier ones end (composition)
     exec_timeout_s=12.0,             # simulated seconds per executor test
     goal_share=0.33,                 # new goal states are added only while goals are < this share of the rest
@@ -97,7 +103,6 @@ EXPLORE = dict(
                                      # mode, by sqrt(nodes / node_cap) (0: no cap)
     node_budget=1500,                # most nodes a schema's graph keeps: beyond it, after each explore block, the most
                                      # redundant nodes no shortest path runs through are removed (0: no budget)
-    typical_seeds=True,              # goal seeds: the most typical observed goal states first (else at random)
 )
 
 # ------------------------------------------------------------------ ALGORITHM: field Phi
@@ -119,7 +124,9 @@ EXEC = dict(
     phi_weight=10.0, terminal_weight=5.0,     # same cost shape as the baseline field cost
     side_effect_weight=1.0,                   # weight of every "leave the rest of the world alone" term
     timeout_s=15.0, hold_s=0.2, watch_s=0.1,     # done once the goal held 0.2 s (still controlled: a confirmation, not a wait)
-    contact_grace_s=0.15,           # tolerate intermittent fingertip contact during an established transfer
+                                     # (persistence: a watched relation is broken once it stayed broken hold_s, and
+                                     # after a call the graph is read once it stayed the same hold_s ...)
+    settle_max_s=1.0,                # ... or after this long at most (the commands held while the world settles)
     recoveries=2,                    # floating hand: re-entries into the primitive's graph after a stall
     stall_s=1.5, stall_rel=0.02,     # abort a call whose field value has not improved for stall_s seconds
     roadmap=True,                    # execute by hops along the validated graph (else: descend the field)
@@ -132,12 +139,17 @@ EXEC = dict(
                                      # support has the fingers ~2 cm from it
     barrier_sigma_table=0.002,       # the table's barrier: barrier_weight * exp(-height / sigma) per part of the moving
                                      # body and step, its height above the table (short: grasps go near the table)
-    mode_blend=0.01,                 # Phi across contacts: a contact absent but nearer than this (m) blends Phi toward
-                                     # the mode with the contact, in proportion (1 at contact): continuous (0: off)
-    side_effects=False,              # task execution: Y's tilt and speed, kept relations, leave-alone, carry drop
-    transport=False,                 # task execution: add the carried body's distance to its destination to Phi
+    side_effects=False,              # task execution: Y's tilt and speed, kept relations, leave-alone
     arm_horizon=50,                  # the arm's Spike-MPPI horizon in tasks (control steps; the floating hand's: HOG)
-    goal_reward=50.0,                # reward scaled by the share of rollout steps in the primitive's goal state
+    arm_replan=10,                   # the arm's Spike-MPPI updates at most this many control steps apart (between them it
+                                     # follows its plan) ...
+    arm_drift=0.005,                 # ... and as soon as the pinch point or a body is this far (m) from what the plan
+                                     # predicted (bep.motor.mppi.PlanWatch)
+    arm_substeps=1,                  # the arm's rollouts: physics steps per 10 ms control step (the real simulation: 2)
+    arm_rollouts=128,                # the arm's Spike-MPPI rollouts per control step in tasks: with 32 only a few carry
+                                     # weight and the averaged command mostly cancels (transport ~0.06 m/s; 128: ~0.18 m/s)
+    goal_reward=20.0,                # reward scaled by the share of rollout steps in the primitive's goal state, at rest
+                                     # (50 made letting go above the goal pay: tested 50 / 20 / 10, 20 keeps grasps closing)
 )
 
 # ------------------------------------------------------------------ the Hand-of-God motor (learning's body)
@@ -149,8 +161,21 @@ HOG = dict(
                                      # does not matter it is kept, not switched at random; the goal reward outweighs it)
     max_reentries=4,                 # a call stalls after this many failed graph entries (a failed node also excludes
                                      # the nodes sharing its successor: retries try another way to the same place)
-    regrip_aims=2,                   # execution: re-aims of a hop whose fingers would close off the node's place on X
     horizon=50,                      # the floating hand's planner (bep.motor.hand_mppi): control steps ahead
+    replan=10,                       # ... updated at most this many control steps apart (following its plan in between)
+    drift=0.005,                     # ... and as soon as the hand or a body is this far (m) from what its plan predicted
+    substeps=1,                      # ... physics steps per control step in its rollouts (the real simulation keeps 2)
+)
+
+# the Hand-of-God motor's graph entries: a path around the bodies (bep.motor.transit)
+TRANSIT = dict(
+    tol=0.002,            # m: penetration allowed between bodies not touching at the start (contact solver slack)
+    clear=0.01,           # m: clearance kept from them away from the target (narrowing to tol at the target)
+    step=0.005,           # m: spacing of the poses checked along a segment (well below a body's size)
+    rot_step=0.05,        # rad: ... and of the rotations
+    margin=0.15,          # m: the sampling box around the start and the target
+    iters=600,            # RRT-Connect extensions before giving up (then the straight hop)
+    extend=0.05,          # m: longest extension of a tree toward a sample
 )
 
 # ------------------------------------------------------------------ ALGORITHM: play (executed calls only)
@@ -186,7 +211,6 @@ BABBLE = dict(
     move_len=(0.4, 1.6),         # a move's length, in characteristic lengths of X
     move_up_bias=10.0,           # moves pointing down are flattened: v_z >= -move_up_bias * |v_xy| (10: barely)
     move_s=0.4,                  # seconds per move (speed = length / move_s)
-    grip_p=0.35,                 # prior share of finger commands among a cell's untried command classes
     ucb_c=0.5,                   # exploration constant of the command bandit (novelty rewards are in (0, 1])
     grip_s=0.3,                  # seconds a finger command acts
     settle_s=0.3,                # settle branch after each command
@@ -210,7 +234,7 @@ EVENTS = dict(
     min_context=20,              # minimum events of a precondition context to measure a rate in it
     min_in_context=5,            # ... and at least this many events of the key in that context
     lift=3.0,                    # contingent: some context raises the key's rate this many times above its base rate
-    precision=0.05,              # ... to at least this rate
+    precision=0.01,              # ... to at least this rate
     constant=0.95,               # a contact flag enters a signature when this share of the states agree
     mirror=0.5,                  # two keys are mirrors when this share of one's events are the other's swapped
     chunk_p=0.6,                 # a pair of consecutive keys is a chunk when the second follows the first this often
@@ -295,7 +319,8 @@ GOAL = dict(
     tries=10,                    # resamples of a jitter that interpenetrates
     settle_s=0.3,
     robust=0.75,                 # a literal is required when it holds in this share of the samples
-    near=0.5,                    # an absent literal within this residual (object units) of holding is forbidden
+    near=0.5,                    # an absent literal within this residual (units of the distance sensors' cutoff, its
+                                 # contacts approaching their faces) of holding is forbidden
     seed=0,
 )
 

@@ -128,6 +128,32 @@ def rest(env, ctl, seconds: float = 0.5) -> float:
     return seconds
 
 
+def settled_graph(env, R, ctl, *, rec=None) -> tuple[frozenset, float]:
+    """The relation graph once the world has settled after a call: the commands are held (the arm or hand stays
+    where the call left it, the gripper as it was) and the graph is read every EXEC['watch_s'] until it has
+    stayed the same for EXEC['hold_s'], or EXEC['settle_max_s'] at most (persistence: a body still landing or
+    rocking is not the state the next decision starts from).  Returns (graph, seconds spent)."""
+    import mujoco
+    n_watch = max(1, int(round(EXEC["watch_s"] / CONTROL_DT)))
+    nstep = max(1, int(round(CONTROL_DT / env.model.opt.timestep)))
+    g = as_tuples(relation_graph(env, R))
+    stable = t = 0.0
+    k = 0
+    while stable < EXEC["hold_s"] - 1e-9 and t < EXEC["settle_max_s"] - 1e-9:
+        mujoco.mj_step(env.model, env.data, nstep=nstep)
+        t += CONTROL_DT
+        k += 1
+        if rec:
+            rec.frame()
+        if k % n_watch == 0:
+            g2 = as_tuples(relation_graph(env, R))
+            stable = stable + n_watch * CONTROL_DT if g2 == g else 0.0
+            g = g2
+    if ctl is not None and t > 0:
+        ctl.reset(q_cmd=env.arm_q(), g_cmd=env.gripper_width())
+    return g, t
+
+
 def planning_progress(bar, elapsed):
     if bar is None or not bar.enabled:
         return None
@@ -163,7 +189,8 @@ def run_plan_once(env, R, lib, models, ctl, goal, support, *, max_time, seed, ve
         out = execute_brain_call(env, R, lib, ctl, key, spot, timeout=min(EXEC["timeout_s"], max_time - t),
                                  rec=rec, bar=bar, elapsed=t)
         t += out["time"]
-        rels2 = as_tuples(relation_graph(env, R))
+        rels2, ts = settled_graph(env, R, ctl, rec=rec)
+        t += ts
         ok = agent.observe(rels, key, out["time"], rels2, poses, out["result"])["ok"]
         entry = {"t0": round(t - out["time"], 2), "action": name(key), **out, "unmet_after": goal.unmet(rels2),
                  "learn": {"ok": ok}}
@@ -228,8 +255,10 @@ def run_task(env, R, lib, models, ctl, goal, support, *, max_time, seed, verbose
         out = execute_brain_call(env, R, lib, ctl, key, spot, timeout=min(EXEC["timeout_s"], max_time - t),
                                  rec=rec, bar=bar, elapsed=t)
         t += out["time"]
-        rels2 = as_tuples(relation_graph(env, R))
-        entry = {"t0": round(t - out["time"], 2), "action": name(key), **out, "plan": info["plan"],
+        rels2, ts = settled_graph(env, R, ctl, rec=rec)
+        t += ts
+        entry = {"t0": round(t - out["time"] - ts, 2), "action": name(key), **out, "settle_s": round(ts, 2),
+                 "plan": info["plan"],
                  "plan_s": info.get("plan_s"), "unmet_before": goal.unmet(rels), "unmet_after": goal.unmet(rels2),
                  "learn": agent.observe(rels, key, out["time"], rels2, poses, out["result"])}
         log.append(entry)
@@ -242,7 +271,7 @@ def run_task(env, R, lib, models, ctl, goal, support, *, max_time, seed, verbose
 
 def main() -> None:
     from ..motor.mppi import MPPIConfig, SpikeMPPI
-    from ..world.scenes import MINIMAL, SCENES, build_scene, start_layout
+    from ..world.scenes import LEARNING, SCENES, build_scene, start_layout
     from .tasks import BUILDERS
 
     tower_max_time = 40.0
@@ -253,9 +282,9 @@ def main() -> None:
     ap.add_argument("--learning", default=None,
                     help="learning directory, or several comma-separated (default: latest saved learning under runs/ "
                          "for each source scene)")
-    ap.add_argument("--learned-from", default=None, choices=sorted(MINIMAL),
-                    help="the learning scene whose latest saved learning is used (default: the scene's own, 3cubes for "
-                         "the cube towers); ignored with --learning")
+    ap.add_argument("--learned-from", default=None, choices=LEARNING,
+                    help="the learning scene whose latest saved learning is used (default: the scene's own, cubes4 for "
+                         "cubes6); ignored with --learning")
     ap.add_argument("--episodes", type=int, default=1)
     ap.add_argument("--max-time", type=float, default=None,
                     help=f"simulated seconds per episode (default {tower_max_time:g} s for tower, "
@@ -284,9 +313,17 @@ def main() -> None:
                     help="plan once from the start and execute the plan, replanning only after a failed call")
     ap.add_argument("--vertical-hand", action="store_true",
                     help="keep the gripper pointing down (default: 6-DoF hand motions)")
-    ap.add_argument("--substeps", type=int, default=2,
+    ap.add_argument("--replan", type=int, default=EXEC["arm_replan"],
+                    help="the arm's Spike-MPPI updates at most this many control steps apart, following its plan in "
+                         f"between (default {EXEC['arm_replan']})")
+    ap.add_argument("--drift", type=float, default=EXEC["arm_drift"],
+                    help="... and updates as soon as the pinch point or a body is this far (m) from what the plan predicted "
+                         f"(default {EXEC['arm_drift']}; inf: never)")
+    ap.add_argument("--substeps", type=int, default=EXEC["arm_substeps"],
                     help="physics steps per 10 ms control step in Spike-MPPI's rollouts (the real simulation keeps 2): "
-                         "2 (default) matches the real physics, 1 is about 1.6x faster but plans worse")
+                         f"1 (default {EXEC['arm_substeps']}) is about 1.6x faster than 2, which matches the real physics")
+    ap.add_argument("--rollouts", type=int, default=EXEC["arm_rollouts"],
+                    help=f"the arm's Spike-MPPI rollouts per control step (default {EXEC['arm_rollouts']})")
     ap.add_argument("--horizon", type=int, default=None,
                     help=f"Spike-MPPI horizon in control steps (default: {EXEC['arm_horizon']} on the arm, "
                          f"{HOG['horizon']} on the floating hand)")
@@ -320,7 +357,8 @@ def main() -> None:
         backward = Regression().fit(play, R)
     ctl = None if args.motor == "hog" else \
         SpikeMPPI(env, MPPIConfig(threads=args.threads, seed=args.seed, free_tilt=not args.vertical_hand,
-                                  horizon=EXEC["arm_horizon"], rollout_substeps=args.substeps))
+                                  horizon=EXEC["arm_horizon"], num_rollouts=args.rollouts, replan_max=args.replan,
+                                  replan_drift=args.drift, rollout_substeps=args.substeps))
     rng = np.random.default_rng(args.seed)
     results = []
     for ep in range(args.episodes):

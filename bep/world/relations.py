@@ -13,22 +13,28 @@ between objects of different shapes:
   divided by X's half extents, the closing axis (the line the fingers move along)
   in X's frame, without sign (the gripper is symmetric under a half turn) and
   folded by X's own symmetry (a cube grasped along x or along y is one grasp),
-  and the finger opening divided by X's graspable width; contacts of each finger
-  and of the hand body (so grasping and pushing are different signatures).  The
-  rotation of the hand about its closing axis (approaching from above or from the
-  side) leaves the contact points unchanged and is not part of the state: the
-  controller chooses it.
+  and the finger opening divided by X's graspable width; contacts of each finger,
+  of the hand body, and of X with its support (so grasping, pushing and carrying
+  can be different signatures).  The rotation of the hand about its closing axis
+  (approaching from above or from the side) leaves the contact points unchanged
+  and is not part of the state: the controller chooses it.
 * object state (X): the joint value of a moving part (drawer, door), normalised
   by its range; 0 for free bodies.
 * yaw codes use each shape's own symmetry (none for a cylinder).
 
-A relation is not a hand-written predicate: it is a cluster found by the probe,
-a contact signature plus member feature vectors; ``holds`` = signature matches
-AND the feature lies within ``delta`` of some member AND tilts are no larger
-than observed.  A carrying grasp (a hand-object relation the probe verified by
-lifting) is binary: it holds when its contact signature (both fingers) holds and
-the line between the fingers (through the pinch point, along the closing axis)
-crosses X; where on X the fingers touch does not matter.
+The features above are the state the motor and exploration work in.  A relation (what an action makes)
+is described by contact faces only (``contact_faces``): which face of a body each contact touches, the
+dominant signed axis (+x, -x, +y, -y, +z, -z) of the contact normal in the body's own frame:
+
+* hand-object: the faces of X touched by the left finger, the right finger and the palm (none when the part
+  does not touch X);
+* object-object: the face of X and the face of Y of their contact (none when they do not touch), and
+  whether the hand touches X, and Y (``flags``: c_hx, c_hy; those the probe needs to tell its states apart).
+
+A relation is a pattern of faces found by the probe (an entry may be "any"); it holds when some symmetry of
+the bodies maps the state's faces onto the pattern (X's, and Y's, own symmetry about its vertical axis, and
+for the hand the exchange of its two fingers) and its contact flags hold.  Object-state relations stay a
+cluster of joint values.
 """
 from __future__ import annotations
 
@@ -42,6 +48,7 @@ from scipy.spatial import cKDTree
 from .geometry import quat_to_mat, rotate_into_yaw_frame
 
 CC, HC, SC = "object-object", "hand-object", "object-state"
+CC_FLAGS = ("c_hx", "c_hy")                  # object-object contact flags: the hand touches X, the hand touches Y
 
 
 # --------------------------------------------------------------- features
@@ -86,10 +93,16 @@ def cc_features(sens: np.ndarray, S, order: str = "AB") -> dict:
     rX = np.maximum(eX[..., 0], eX[..., 1])
     scale = np.stack([eY[..., 0] + rX, eY[..., 1] + rX, eX[..., 2] + eY[..., 2]], axis=-1)
     tX, tY = sens[..., S.A_table] > 0, sens[..., S.B_table] > 0
+    hX = (sens[..., S.lf_A] > 0) | (sens[..., S.rf_A] > 0) | (sens[..., S.hand_A] > 0)     # the hand touches X / Y
+    hY = sens[..., S.hand_B] > 0
+    faces = pair_faces(sens, S)
     if order == "BA":
-        tX, tY = tY, tX
+        tX, tY, hX, hY = tY, tX, hY, hX
+        faces = {"c_face": faces["c_face"][..., ::-1], "c_near": faces["c_near"][..., ::-1],
+                 "c_dist": faces["c_dist"], "symA": faces["symB"], "symB": faces["symA"]}
     return {"p": d / scale, "p_m": d, "yaw": wrap_sym(yawX - yawY, symX), "sym": symX,
-            "c_xy": sens[..., S.A_B] > 0, "c_xt": tX, "c_yt": tY, "tilt_x": tiltX, "tilt_y": tiltY}
+            "c_xy": sens[..., S.A_B] > 0, "c_xt": tX, "c_yt": tY, "c_hx": hX, "c_hy": hY,
+            "tilt_x": tiltX, "tilt_y": tiltY, **faces}
 
 
 CLOSING = 1                  # the fingers slide along the hand frame's y axis (column 1 of its rotation)
@@ -123,7 +136,9 @@ def hc_features(sens: np.ndarray, S, *, rotation: bool = True, body: bool = Fals
     out = {"p": d / eA, "p_m": d, "axis": axis_code(axis, symA),
            "width": width / sens[..., S.A_gw], "width_m": width, "c_l": c_l, "c_r": c_r, "c_h": c_h,
            # contacts folded by the gripper's half-turn symmetry (it swaps the fingers): both fingers, any contact
-           "c_2": c_l & c_r, "c_any": c_l | c_r | c_h}
+           "c_2": c_l & c_r, "c_any": c_l | c_r | c_h,
+           # X on its support (the table; with a table spot as reference, any body under it: ObjWorld.support_spec)
+           "c_xt": sens[..., S.A_table] > 0, **hand_faces(sens, S)}
     if rotation:                                     # full hand rotation used to reconstruct configurations
         c, s_ = np.cos(yawA), np.sin(yawA)
         Ry = np.zeros(np.shape(yawA) + (3, 3))
@@ -145,13 +160,6 @@ def hc_features(sens: np.ndarray, S, *, rotation: bool = True, body: bool = Fals
     return out
 
 
-def pinch_outside(body) -> np.ndarray:
-    """How far the line between the fingers misses X, in X's half extents (0: it crosses X): the pinch point
-    (midway between the finger pads) against X's box, from the ``body`` grasp features (the pinch point in X's
-    full frame, folded by X's symmetry: radial distance for a round section)."""
-    return np.maximum(np.max(np.abs(np.asarray(body)[..., :3]), axis=-1) - 1.0, 0.0)
-
-
 def joint_norm(sens, S, role: str = "A"):
     """Joint value of role A (or B) normalised by its range; 0 for bodies without a joint."""
     q, rng, art = sens[..., getattr(S, f"{role}_q")], sens[..., getattr(S, f"{role}_qrange")], \
@@ -161,6 +169,188 @@ def joint_norm(sens, S, role: str = "A"):
 
 def sc_features(sens: np.ndarray, S, role: str = "A") -> dict:
     return {"q": joint_norm(sens, S, role), "art": sens[..., getattr(S, f"{role}_art")] > 0}
+
+
+# --------------------------------------------------------------- contact faces
+FACE_NONE, FACE_ANY = -1, -2                   # no contact; a pattern entry that accepts anything
+FACE_NAMES = ("+x", "-x", "+y", "-y", "+z", "-z")
+_ID = np.arange(6)
+_R90 = np.array([2, 3, 1, 0, 4, 5])            # a quarter turn about the body's vertical axis: +x -> +y -> -x -> -y
+_ROUND = np.array([0, 0, 0, 0, 4, 5])          # a round section: every side face is one face
+
+
+def face_maps(sym: float) -> list[np.ndarray]:
+    """The face permutations of a body's symmetry about its vertical axis (period ``sym``; 0: round)."""
+    if sym <= 0:
+        return [_ROUND]
+    if abs(sym - np.pi / 2) < 1e-6:
+        return [_ID, _R90, _R90[_R90], _R90[_R90[_R90]]]
+    if abs(sym - np.pi) < 1e-6:
+        return [_ID, _R90[_R90]]
+    return [_ID]
+
+
+def face_name(f: int) -> str:
+    return {FACE_NONE: "none", FACE_ANY: "any"}.get(int(f), FACE_NAMES[int(f)] if 0 <= f < 6 else "?")
+
+
+def face_of(d) -> np.ndarray:
+    """Face index of directions ``d`` (..., 3) in a body's frame: the dominant signed axis; none for ~0."""
+    d = np.asarray(d, float)
+    k = np.argmax(np.abs(d), axis=-1)
+    v = np.take_along_axis(d, k[..., None], axis=-1)[..., 0]
+    return np.where(np.linalg.norm(d, axis=-1) > 0.5, 2 * k + (v < 0), FACE_NONE).astype(np.int64)
+
+
+# the box's own rotations that put a body axis up: column 2 is the new z, the frame stays right-handed
+_UP = np.array([np.eye(3), np.diag([1.0, -1.0, -1.0]),                                  # +z, -z
+                [[0, 0, 1], [1, 0, 0], [0, 1, 0]], [[0, 0, -1], [1, 0, 0], [0, -1, 0]],   # +x, -x
+                [[0, 1, 0], [0, 0, 1], [1, 0, 0]], [[0, -1, 0], [0, 0, -1], [1, 0, 0]]], float)  # +y, -y
+
+
+def upright(q, ext, sym, art) -> np.ndarray:
+    """A body's upright frame: its rotation re-labelled by one of its own symmetries so that the body axis
+    nearest the world's up is its z.  A box may turn upside down, and lie on a side whose extent equals its
+    height (a cube lying on any face is the same cube standing); round bodies, compounds and articulated
+    fixtures keep their frame.  Faces are read in it: the contact's direction with respect to gravity stays
+    in the faces (on top / beside), the face of the body that makes it does not."""
+    R = quat_to_mat(q)
+    ext, sym = np.asarray(ext, float), np.asarray(sym, float)
+    box = ((np.abs(sym - np.pi / 2) < 1e-6) | (np.abs(sym - np.pi) < 1e-6)) & ~(np.asarray(art) > 0)
+    eq = lambda i: np.abs(ext[..., i] - ext[..., 2]) <= 1e-6 * np.maximum(ext[..., i], ext[..., 2])  # noqa: E731
+    up = np.einsum("...j,kj->...k", R[..., 2, :], _UP[:, :, 2])              # world height of each candidate z
+    ok = np.stack([np.ones_like(box), box, box & eq(0), box & eq(0), box & eq(1), box & eq(1)], -1)
+    k = np.argmax(np.where(ok, up, -np.inf), axis=-1)
+    return R @ _UP[k]
+
+
+def _in_frame(R, d) -> np.ndarray:
+    """World directions d (..., 3) in a body's frame (rotation R)."""
+    return np.einsum("...ji,...j->...i", R, d)
+
+
+def _approach(n, found, dist, dn) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(touching, the direction from the first body to the second, distance >= 0): the contact normal while
+    touching, else the direction of the nearest points within the distance sensors' cutoff (reversed when the
+    bodies interpenetrate without a contact)."""
+    from .objects import DIST_CUTOFF
+    touch = np.linalg.norm(n, axis=-1) > 0.5
+    near = (dist < DIST_CUTOFF) & (np.linalg.norm(dn, axis=-1) > 0.5)
+    d = np.where(touch[..., None], n, np.where(dist[..., None] >= 0, dn, -dn) * near[..., None])
+    return touch & found, d, np.where(touch, 0.0, np.clip(dist, 0.0, DIST_CUTOFF))
+
+
+def hand_faces(sens: np.ndarray, S) -> dict:
+    """Contact faces of the hand on X in a pair view (see the module docstring): ``h_face`` (..., 3) the faces of
+    X under the left finger, the right finger and the palm; ``h_near`` the faces the parts approach (touching,
+    or within the distance sensors' cutoff), at distances ``h_dist`` (0 touching)."""
+    g = lambda k: sens[..., getattr(S, k)]  # noqa: E731
+    RA = upright(g("A_quat"), g("A_ext"), g("A_sym"), g("A_art"))
+    hf, hn, hd = [], [], []
+    for pre, flag in (("lf", "lf_A"), ("rf", "rf_A"), ("p", "palm_A")):
+        touch, d, dist = _approach(g(f"{pre}n_A"), g(flag) > 0, g(f"{pre}d_A"), g(f"{pre}dn_A"))
+        face = face_of(_in_frame(RA, -d))                  # X's outward normal points back at the part
+        hf.append(np.where(touch, face, FACE_NONE))
+        hn.append(face)
+        hd.append(dist)
+    return {"h_face": np.stack(hf, -1), "h_near": np.stack(hn, -1), "h_dist": np.stack(hd, -1),
+            "symA": g("A_sym"),
+            "symB": g("B_sym")}
+
+
+def pair_faces(sens: np.ndarray, S) -> dict:
+    """Contact faces of X and Y in a pair view: ``c_face`` (..., 2) X's and Y's faces of their contact; ``c_near``
+    the faces they approach, at distance ``c_dist`` (0 touching)."""
+    g = lambda k: sens[..., getattr(S, k)]  # noqa: E731
+    RA = upright(g("A_quat"), g("A_ext"), g("A_sym"), g("A_art"))
+    RB = upright(g("B_quat"), g("B_ext"), g("B_sym"), g("B_art"))
+    sign = g("AB_sign")[..., None]
+    touch, d, dist = _approach(g("ABn") * sign, g("A_B") > 0, g("ABd"), g("ABdn") * sign)
+    fx, fy = face_of(_in_frame(RA, d)), face_of(_in_frame(RB, -d))
+    return {"c_face": np.where(touch[..., None], np.stack([fx, fy], -1), FACE_NONE),
+            "c_near": np.stack([fx, fy], -1), "c_dist": dist,
+            "symA": g("A_sym"),
+            "symB": g("B_sym")}
+
+
+def _elements(kind, sym_a, sym_b):
+    """The symmetry elements of a pair of bodies: (map of X's faces, map of Y's faces, order of the entries)."""
+    my = face_maps(sym_b) if kind == CC else [_ID]
+    orders = ([0, 1, 2], [1, 0, 2]) if kind == HC else ([0, 1],)
+    return [(a, b, o) for a in face_maps(sym_a) for b in my for o in orders]
+
+
+def _apply(t, kind, a, b, o) -> np.ndarray:
+    """One symmetry element applied to face tuples t (n, k)."""
+    t = t.copy()
+    maps = [a, a, a] if kind == HC else [a, b]
+    for j, m in enumerate(maps):
+        t[:, j] = np.where(t[:, j] >= 0, m[np.maximum(t[:, j], 0)], t[:, j])
+    return t[:, o]
+
+
+def _by_symmetry(shape, sym_a, sym_b, kind, fn):
+    """fn(index, symA, symB) for the (flattened) states grouped by their bodies' symmetry periods."""
+    sa = np.round(np.broadcast_to(np.asarray(sym_a, float), shape).reshape(-1), 6)
+    sb = np.round(np.broadcast_to(np.asarray(sym_b, float), shape).reshape(-1), 6)
+    keys = np.stack([sa, sb if kind == CC else np.zeros_like(sb)], -1)
+    for key in np.unique(keys, axis=0):
+        fn(np.flatnonzero((keys == key).all(-1)), float(key[0]), float(key[1]))
+
+
+def canonical_faces(faces, kind, sym_a, sym_b) -> np.ndarray:
+    """The representative of each face tuple under the symmetries: its smallest image (lexicographic)."""
+    faces = np.asarray(faces, np.int64)
+    flat = faces.reshape(-1, faces.shape[-1])
+    out = np.empty_like(flat)
+    k = flat.shape[-1]
+
+    def fn(idx, sa, sb):
+        im = np.stack([_apply(flat[idx], kind, *e) for e in _elements(kind, sa, sb)])
+        code = sum((im[..., j] + 2) * 8 ** (k - 1 - j) for j in range(k))
+        out[idx] = im[np.argmin(code, axis=0), np.arange(len(idx))]
+    _by_symmetry(faces.shape[:-1], sym_a, sym_b, kind, fn)
+    return out.reshape(faces.shape)
+
+
+def match_faces(faces, pattern, kind, sym_a, sym_b) -> np.ndarray:
+    """Whether some symmetry image of each face tuple matches ``pattern`` (any: anything; none: no contact)."""
+    faces = np.asarray(faces, np.int64)
+    flat = faces.reshape(-1, faces.shape[-1])
+    pat = np.asarray(pattern, np.int64)
+    res = np.zeros(len(flat), bool)
+
+    def fn(idx, sa, sb):
+        for e in _elements(kind, sa, sb):
+            res[idx] |= np.all((pat == FACE_ANY) | (_apply(flat[idx], kind, *e) == pat), axis=-1)
+    _by_symmetry(faces.shape[:-1], sym_a, sym_b, kind, fn)
+    return res.reshape(faces.shape[:-1])
+
+
+def approach_residual(faces, near, dist, pattern, kind, sym_a, sym_b) -> np.ndarray:
+    """How far the state is from the pattern's contacts, in units of the distance sensors' cutoff: over the
+    symmetry images in which every required face is the one approached and no "none" part touches, the
+    smallest of the largest distances of the required parts; inf when there is no such image (0: they touch)."""
+    from .objects import DIST_CUTOFF
+    faces = np.asarray(faces, np.int64)
+    flat = faces.reshape(-1, faces.shape[-1])
+    nflat = np.asarray(near, np.int64).reshape(flat.shape)
+    k = flat.shape[-1]
+    dflat = np.asarray(dist, float).reshape(len(flat), -1)
+    dflat = np.broadcast_to(dflat, (len(flat), k)) if dflat.shape[1] == 1 else dflat
+    pat = np.asarray(pattern, np.int64)
+    req = pat >= 0
+    res = np.full(len(flat), np.inf)
+
+    def fn(idx, sa, sb):
+        for e in _elements(kind, sa, sb):
+            nf, tf = _apply(nflat[idx], kind, *e), _apply(flat[idx], kind, *e)
+            ok = np.all(~req | (nf == pat), -1) & np.all((pat != FACE_NONE) | (tf == FACE_NONE), -1)
+            d = dflat[idx][:, e[2]]
+            r = np.where(req, d, 0.0).max(-1) / DIST_CUTOFF if req.any() else np.zeros(len(idx))
+            res[idx] = np.where(ok, np.minimum(res[idx], r), res[idx])
+    _by_symmetry(faces.shape[:-1], sym_a, sym_b, kind, fn)
+    return res.reshape(faces.shape[:-1])
 
 
 # layout of the relational state z
@@ -177,8 +367,8 @@ def to_metric_shapes(pn, pen, sx, sy):
             np.asarray(pen, float) * ex)
 
 
-def pair_features(sens: np.ndarray, S, *, body_hand: bool = False) -> tuple[dict, dict, dict, dict]:
-    return (cc_features(sens, S), hc_features(sens, S, rotation=False, body=body_hand),
+def pair_features(sens: np.ndarray, S) -> tuple[dict, dict, dict, dict]:
+    return (cc_features(sens, S), hc_features(sens, S, rotation=False),
             sc_features(sens, S, "A"), sc_features(sens, S, "B"))
 
 
@@ -191,55 +381,50 @@ def relational_z(sens: np.ndarray, S, *, features=None) -> np.ndarray:
 
 
 # --------------------------------------------------------------- relations
-SIG_KEYS = {CC: ("c_xy", "c_xt", "c_yt"), HC: ("c_l", "c_r", "c_h", "c_2", "c_any"), SC: ("art",)}
-
-
-def member_vector(kind: str, f: dict) -> np.ndarray:
-    if kind == CC:
-        return f["p"]
-    if kind == SC:
-        return f["q"][..., None]
-    return np.concatenate([f["p"], f["axis"], f["width"][..., None]], axis=-1)     # the contact points
-
-
 @dataclass
 class Relation:
     name: str                       # r0, r1, ... (no semantics)
-    kind: str                       # CC or HC
-    signature: dict                 # contact flag -> bool
-    members: np.ndarray             # (M, d) member feature vectors
-    delta: float                    # k-NN membership radius
-    tilt_max: float = 1.0
+    kind: str                       # CC, HC or SC
+    faces: tuple = ()               # CC: (X's face, Y's face); HC: (left finger, right finger, palm); FACE_* or 0-5
+    members: np.ndarray | None = None   # SC: joint values (M, 1)
+    delta: float = 0.0              # SC: k-NN membership radius
     stats: dict = field(default_factory=dict)
-    body_members: np.ndarray | None = None
+    flags: dict = field(default_factory=dict)  # CC: contact flag (CC_FLAGS) -> required value
 
     def __post_init__(self):
-        self.members = np.asarray(self.members, float)
-        if self.body_members is not None:
-            self.body_members = np.asarray(self.body_members, float)
-        self._tree = cKDTree(self.members if self.body_members is None else self.body_members)
-        self.center = np.median(self.members, axis=0)
+        self.faces = tuple(int(f) for f in self.faces)
+        self.flags = {k: bool(v) for k, v in self.flags.items()}
+        if self.kind == SC:
+            self.members = np.asarray(self.members, float).reshape(-1, 1)
+            self._tree = cKDTree(self.members)
 
     kinds = None                    # (X kind, Y kind) pairs of the learning it comes from (None: any)
     covered = frozenset()           # pairs any merged learning saw (bep.explore.library.load_library)
 
     @property
     def carries(self) -> bool:
+        """A hand-object relation that persists while the hand moves X (bep.babble.events: the share of the hand's
+        moves, from states where it holds, after which it still holds and X changed)."""
         from ..config import PRIMS
-        return (self.kind == HC and self.stats.get("verified_carry", True)
-                and self.stats.get("lift_precision", 0.0) >= PRIMS["min_lift_precision"])
+        return self.kind == HC and self.stats.get("persistence", 0.0) >= PRIMS["min_persistence"]
 
     @property
-    def contact_only(self) -> bool:
-        return bool(self.stats.get("contact_only", False))
+    def n_members(self) -> int:
+        return int(self.stats.get("members", 0 if self.members is None else len(self.members)))
 
-    @property
-    def held(self) -> bool:
-        """A carrying grasp: binary, both fingers on X and the line between them crossing X."""
-        return self.kind == HC and self.body_members is not None
+    def describe(self) -> str:
+        if self.kind == SC:
+            return "joint"
+        parts = ("X", "Y") if self.kind == CC else ("left", "right", "palm")
+        out = ", ".join(f"{p} {face_name(f)}" for p, f in zip(parts, self.faces))
+        names = {"c_hx": "hand on X", "c_hy": "hand on Y"}
+        return out + "".join(f", {'' if v else 'no '}{names[k]}" for k, v in self.flags.items())
 
-    def _membership_vector(self, f: dict) -> np.ndarray:
-        return f["body"] if self.body_members is not None else member_vector(self.kind, f)
+    def _flags_hold(self, f: dict) -> np.ndarray:
+        ok = np.ones(np.shape(f["c_face"])[:-1], bool)
+        for k, v in self.flags.items():
+            ok &= np.asarray(f[k], bool) == v
+        return ok
 
     def applies(self, kx: str, ky: str | None = None) -> bool:
         """Is the relation read on bodies of these kinds?  Yes on kinds its learning saw, and on kinds no
@@ -252,62 +437,43 @@ class Relation:
         return kx in {p[0] for p in self.kinds} or kx not in {p[0] for p in self.covered}
 
     def holds_f(self, f: dict) -> np.ndarray:
-        if np.ndim(f[SIG_KEYS[self.kind][0]]) == 0:
-            return self._holds_one(f)
-        ok = np.ones(np.shape(f[SIG_KEYS[self.kind][0]]), dtype=bool)
-        for k, v in self.signature.items():
-            ok &= (np.asarray(f[k]) > 0) == bool(v)
-        if self.contact_only:
-            return ok
+        """Whether the relation holds in features f (cc_features for CC, hc_features for HC, sc_features)."""
+        if self.kind == SC:
+            art = np.asarray(f["art"], bool)
+            d, _ = self._tree.query(np.asarray(f["q"], float).reshape(-1, 1), k=1)
+            return art & (d.reshape(art.shape) <= self.delta)
         if self.kind == CC:
-            ok &= (f["tilt_x"] <= self.tilt_max) & (f["tilt_y"] <= self.tilt_max)
-        if self.held:
-            return ok & (pinch_outside(f["body"]) <= 0.0)
-        out = np.zeros(ok.size, dtype=bool)
-        sel = np.nonzero(ok.reshape(-1))[0]
-        if len(sel):
-            x = self._membership_vector(f)
-            flat = x.reshape(-1, x.shape[-1])
-            d, _ = self._tree.query(flat[sel], k=1)
-            out[sel] = d <= self.delta
-        return out.reshape(ok.shape)
+            return match_faces(f["c_face"], self.faces, CC, f["symA"], f["symB"]) & self._flags_hold(f)
+        return match_faces(f["h_face"], self.faces, HC, f["symA"], f["symB"])
 
-    def _holds_one(self, f: dict) -> np.ndarray:
-        """holds_f for one state (every control step): the same tests on scalars."""
-        for k, v in self.signature.items():
-            if (np.asarray(f[k]) > 0) != bool(v):
-                return np.array(False)
-        if self.contact_only:
-            return np.array(True)
-        if self.kind == CC and not (f["tilt_x"] <= self.tilt_max and f["tilt_y"] <= self.tilt_max):
-            return np.array(False)
-        if self.held:
-            return np.array(bool(pinch_outside(f["body"]) <= 0.0))
-        d, _ = self._tree.query(np.asarray(self._membership_vector(f)).reshape(-1), k=1)
-        return np.array(bool(d <= self.delta))
+    grips_f = holds_f               # (a hand-object relation is only the hand's contacts on X)
 
     def residual_f(self, f: dict) -> np.ndarray:
-        """Distance (object units) of the relation's feature to its member set (0 inside)."""
-        if self.contact_only:
-            return (~self.holds_f(f)).astype(float)
-        if self.held:
-            return pinch_outside(f["body"])
-        x = self._membership_vector(f)
-        flat = x.reshape(-1, x.shape[-1])
-        d, _ = self._tree.query(flat, k=1)
-        return np.maximum(d - self.delta, 0.0).reshape(x.shape[:-1])
+        """How far the state is from the relation (0: holds): object-object and hand-object, the largest
+        distance of the required contacts in units of the distance sensors' cutoff while every one approaches
+        its face (inf otherwise, bep.world.relations.approach_residual); object-state, the joint value's
+        distance to the members beyond the radius."""
+        if self.kind == SC:
+            d, _ = self._tree.query(np.asarray(f["q"], float).reshape(-1, 1), k=1)
+            return np.maximum(d - self.delta, 0.0).reshape(np.shape(f["q"]))
+        if self.kind == CC:                    # (its contact flags must hold: no edge to cross otherwise)
+            r = approach_residual(f["c_face"], f["c_near"], np.asarray(f["c_dist"])[..., None], self.faces, CC,
+                                  f["symA"], f["symB"])
+            r = np.where(self._flags_hold(f), r, np.inf)
+        else:
+            r = approach_residual(f["h_face"], f["h_near"], f["h_dist"], self.faces, HC, f["symA"], f["symB"])
+        return np.where(self.holds_f(f), 0.0, r)
 
     def to_json(self) -> dict:
-        return {"name": self.name, "kind": self.kind, "signature": {k: bool(v) for k, v in self.signature.items()},
-                "delta": self.delta, "tilt_max": self.tilt_max, "n_members": int(len(self.members)),
-                "center": np.round(self.center, 4).tolist(), "stats": self.stats}
+        return {"name": self.name, "kind": self.kind, "faces": list(self.faces), "flags": self.flags,
+                "describe": self.describe(),
+                "delta": self.delta, "n_members": self.n_members, "stats": self.stats}
 
 
 class RelationSet:
     def __init__(self, relations: list[Relation], rest_tilt: float | None = None) -> None:
         self.relations = list(relations)
         self._rest_tilt = rest_tilt
-        self.body_hand = any(r.body_members is not None for r in self.relations)
 
     def __iter__(self):
         return iter(self.relations)
@@ -334,9 +500,7 @@ class RelationSet:
     def rest_tilt(self) -> float:
         """Tilt of an undisturbed resting object (learned from the probe); beyond it an object
         counts as knocked over / not settled."""
-        if self._rest_tilt is not None:
-            return self._rest_tilt
-        return min([r.tilt_max for r in self.cc], default=0.05)
+        return self._rest_tilt if self._rest_tilt is not None else 0.05
 
     def bit_names(self) -> list[str]:
         """Bit order of mode masks: object-object r(X,Y), hand-object g(E,X), state s(X), state s(Y)
@@ -352,7 +516,7 @@ class RelationSet:
             for r in cc:
                 out[r.name] = r.holds_f(fc)
         if hc:
-            fh = hc_features(sens, S, rotation=False, body=self.body_hand) if features is None else features[1]
+            fh = hc_features(sens, S, rotation=False) if features is None else features[1]
             for r in hc:
                 out[r.name] = r.holds_f(fh)
         if sc:
@@ -375,8 +539,7 @@ class RelationSet:
     # ------------------------------------------------------------- I/O
     def save(self, path: str | Path) -> None:
         path = Path(path)
-        arrays = {f"members_{r.name}": r.members for r in self.relations}
-        arrays.update({f"body_{r.name}": r.body_members for r in self.relations if r.body_members is not None})
+        arrays = {f"members_{r.name}": r.members for r in self.relations if r.members is not None}
         np.savez_compressed(path.with_suffix(".npz"), **arrays)
         path.with_suffix(".json").write_text(json.dumps({"rest_tilt": self._rest_tilt,
                                                          "relations": [r.to_json() for r in self.relations]},
@@ -389,6 +552,7 @@ class RelationSet:
         rest = meta.get("rest_tilt") if isinstance(meta, dict) else None
         meta = meta["relations"] if isinstance(meta, dict) else meta
         with np.load(path.with_suffix(".npz")) as arr:
-            rels = [Relation(m["name"], m["kind"], m["signature"], arr[f"members_{m['name']}"], m["delta"],
-                             m["tilt_max"], m.get("stats", {}), arr.get(f"body_{m['name']}")) for m in meta]
+            rels = [Relation(m["name"], m["kind"], tuple(m.get("faces", ())),
+                             arr[f"members_{m['name']}"] if f"members_{m['name']}" in arr else None,
+                             m.get("delta", 0.0), m.get("stats", {}), m.get("flags", {})) for m in meta]
         return RelationSet(rels, rest)

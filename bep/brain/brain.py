@@ -13,7 +13,9 @@
 * Planning is symbolic: the search runs on the schemas' effect models only, nothing is simulated before
   acting; a call that fails in reality is learned from (``observe``) and the brain plans again.
 * Habits: a decision (abstract state, goal) -> call that succeeded BRAIN['habit_trust'] times in a row is
-  taken without search; a failure sends it back to deliberation.  Habits persist across the episodes of a
+  taken without search; a failure sends it back to deliberation.  A call counts as a success for its habit only
+  when it leads to a state the episode has not been in: a call that closes a cycle (e.g. grasp X, put it back,
+  grasp X again) made its relation but no progress, and is deliberated again.  Habits persist across the episodes of a
   process (arbitration by certainty: Daw, Niv & Dayan 2005).
 """
 from __future__ import annotations
@@ -25,7 +27,7 @@ from functools import partial
 import numpy as np
 
 from ..brain.model import WorldModel, name
-from ..config import BRAIN
+from ..config import BRAIN, HAND
 
 HABITS: dict = {}
 
@@ -52,10 +54,10 @@ class LoopWorldModel(WorldModel):
         n_ok, n = self.real.get(ck, (0, 0))
         p = (p * B["real_prior"] + n_ok) / (B["real_prior"] + n)
         out = []
-        if p >= B["min_p"]:
-            s_ok = self.abstract(m.most_likely(s, self.objects, x, tgt, True))
+        if p >= B["min_p"] and not self.holds(s, key):
+            s_ok = self.next_state(s, key, True, self.abstract(m.most_likely(s, self.objects, x, tgt, True)))
             if s_ok != s:
-                s_fail = self.abstract(m.most_likely(s, self.objects, x, tgt, False))
+                s_fail = self.next_state(s, key, False, self.abstract(m.most_likely(s, self.objects, x, tgt, False)))
                 out = [(p, s_ok, m.time(s, poses, x, tgt, True), m.update_poses(s, s_ok, poses, x, tgt, True)),
                        (1.0 - p, s_fail, m.time(s, poses, x, tgt, False), m.update_poses(s, s_fail, poses, x, tgt, False))]
         self._cache[ck] = out
@@ -71,6 +73,7 @@ class LoopBrain:
         self.heuristic = heuristic          # learned cost of the unmet literals (bep.brain.heuristic), else a count
         self.backward = backward            # the schemas as lifted operators (bep.brain.regression): bidirectional
         self.plans, self.trace = 0, []
+        self.visited: set = set()           # abstract states this episode has been in (habits: no cycles)
 
     def set_goal(self, goal) -> None:
         self.goal = goal
@@ -96,6 +99,19 @@ class LoopBrain:
         if self.backward is not None:
             return self._search_both(s0, poses0, banned, on_expand=on_expand)
         return self._search_forward(s0, poses0, banned, on_expand=on_expand)
+
+    def _banned(self, i: int, s, s0, banned: set) -> bool:
+        """Call i is not available in the planned state s: it is not covered now (``banned``: no validated
+        experience from the current state, bep.brain.solve.covered_calls) and s is the current state as far as
+        its subject and target go (the instances they are the subject of, or the hand holds them by, unchanged):
+        only a change of X or its target themselves (X grasped, X or the target moved) can bring a call within its
+        experience, not a detour through other bodies (one grasped, or put on X)."""
+        if i not in banned:
+            return False
+        _, x, tt = self.model.keys[i]
+        bodies = {x, tt} if isinstance(tt, str) and tt != "spot" else {x}
+        mine = lambda st: frozenset(q for q in st if q[1] in bodies or (q[1] == HAND and q[2] in bodies))  # noqa: E731
+        return s is s0 or mine(s) == mine(s0)
 
     def _search_both(self, s0, poses0, banned: set, *, on_expand=None):
         """Alternate a forward step (as ``_search_forward``) and a backward step (goal regression through the
@@ -126,8 +142,8 @@ class LoopBrain:
             if not B.satisfies(s, G):
                 return None
             st, ps, c = s, poses[s], g[s]
-            for j, i in enumerate(calls[G]):
-                if j == 0 and st == s0 and i in banned:
+            for i in calls[G]:
+                if self._banned(i, st, s0, banned):
                     return None
                 o = M.outcomes(st, ps, M.keys[i])
                 if not o:
@@ -158,7 +174,7 @@ class LoopBrain:
                 for inst in s:
                     by_lit.setdefault(inst, []).append(s)
                 for i, k in enumerate(M.keys):
-                    if s == s0 and i in banned:
+                    if self._banned(i, s, s0, banned):
                         continue
                     o = M.outcomes(s, poses[s], k)
                     if not o:
@@ -215,7 +231,7 @@ class LoopBrain:
                 goal_state = s
                 break
             for i, k in enumerate(M.keys):
-                if s == s0 and i in banned:
+                if self._banned(i, s, s0, banned):
                     continue
                 o = M.outcomes(s, poses[s], k)
                 if not o:
@@ -279,6 +295,7 @@ class LoopBrain:
         t0 = time.time()
         M = self.model
         s0 = M.abstract(rels)
+        self.visited.add(s0)
         hkey = (s0, self._goal_key())
         habit = HABITS.get(hkey)
         if habit is not None and habit[1] >= BRAIN["habit_trust"] and habit[0] in M.keys:
@@ -310,9 +327,12 @@ class LoopBrain:
 
     def observe(self, rels, key: tuple, dur: float, rels2, poses=None, result: str = "done") -> dict:
         ok = self.model.observe(rels, key, dur, rels2, poses, result, getattr(self, "last_spot", None))
+        s1 = self.model.abstract(rels2)
+        progress = ok and s1 not in self.visited        # not back in a state of this episode: no cycle
+        self.visited.add(s1)
         hkey = (self.model.abstract(rels), self._goal_key())
         h = HABITS.get(hkey)
-        HABITS[hkey] = (key, (h[1] + 1 if h is not None and h[0] == key else 1)) if ok else (key, 0)
+        HABITS[hkey] = (key, (h[1] + 1 if h is not None and h[0] == key else 1)) if progress else (key, 0)
         out = {"ok": ok, "habit": bool(getattr(self, "last_habit", False))}
         self.trace.append(out)
         return out

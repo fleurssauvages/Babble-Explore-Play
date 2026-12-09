@@ -64,12 +64,15 @@ def call_succeeded(result: str, made, before, after) -> bool:
 
 # ------------------------------------------------------------------ helpers
 def role(o: str, x: str, t) -> str:
+    """The role of body o in a call on subject x with target t (a body, a table spot: its coordinates or "spot",
+    or None).  With a table spot as the target the table is the target: placing on a spot and placing on a
+    body are told apart (X ends on the table only in the first)."""
     if o == "":
         return "-"                                  # second slot of a state relation
     if o == HAND:
         return "hand"
     if o == TABLE:
-        return "table"
+        return "T" if t is not None and (not isinstance(t, str) or t == "spot") else "table"
     if o == x:
         return "X"
     if isinstance(t, str) and o == t:

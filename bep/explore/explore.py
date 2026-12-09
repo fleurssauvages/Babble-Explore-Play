@@ -95,7 +95,10 @@ def _test(task: dict) -> dict:
         return out
     out.update(state=state, ctrl=ctrl)
     if prim.is_goal(rel0):
-        out.update(status="goal", z0=rel0["z"], m0=m0)
+        if not prim.robust(state, ctrl, task["ctx"], np.random.default_rng(int(task.get("seed", 0)))):
+            out["status"] = "invalid:fragile"                # a goal that a nudge undoes is not one to aim at
+            return out
+        out.update(status="goal", z0=rel0["z"], m0=m0, raw0=int(rel0["raw_mode"]))
         return out
     env = pair_world(*pair)
     env.set_state(state, ctrl)
@@ -124,7 +127,7 @@ class NoGoalSeed(ValueError):
 
 def seed_goals(archive: Archive, prim, rng, *, limit: int = EXPLORE["n_goal_seeds"]) -> None:
     """Reproduce observed goal configurations in the exploration world."""
-    from ..world.hog import GRIP_CLOSE, GRIP_HOLD
+    from ..world.hog import GRIP_CLOSE, GRIP_OPEN
     from ..world.geometry import quat_to_mat
     from ..world.objects import SPOT, VIEW_S
     if prim.kind == HC:                    # hand-object targets: the probe events in which they held
@@ -133,14 +136,10 @@ def seed_goals(archive: Archive, prim, rng, *, limit: int = EXPLORE["n_goal_seed
     else:
         s2, pairs = prim.oriented()
     holds = prim.R.holds_all(s2, VIEW_S)[prim.goal_rel]
-    if prim.goal_requires_lift:
-        holds &= (prim.probes["ev_kind"] == 2) & prim.probes["ev_follow"]
     if prim.kind == "object-state":
         holds = holds & (s2[:, VIEW_S.A_art] > 0)
     cand = np.nonzero(holds)[0]
     rng.shuffle(cand)
-    if EXPLORE["typical_seeds"] and len(cand):       # the most typical goal states first (prototypes)
-        cand = cand[np.argsort(_atypicality(prim, s2[cand]), kind="stable")]
     ctrl0 = np.zeros(pair_world(*prim.kinds).model.nu)
     ctrl0[-1] = 255.0                                  # the gripper open
     per_pair = Counter()
@@ -162,42 +161,38 @@ def seed_goals(archive: Archive, prim, rng, *, limit: int = EXPLORE["n_goal_seed
         cfg = prim.retarget(prim.cfg_from_view(s2[i], ctrl0, source), pair)
         if prim.kind == HC and not prim.x_is_part:         # X held where it was, above the virtual reference
             cfg.pXY, cfg.yawXY = np.array([0.0, 0.0, float(s2[i][VIEW_S.A_pos][2]) + SPOT.half[2]]), 0.0
-        cfg.grip = GRIP_CLOSE if prim.goal_requires_lift else GRIP_HOLD
         ctx = prim.sample_ctx(rng, pair)
-        r = prim.realize(None, cfg, ctx)
-        if prim.goal_requires_lift and (isinstance(r, str) or not prim.is_goal(r[2])):
-            # A grasp whose approach is only reachable at its observed workspace pose
-            # can still seed the graph there.
+        ctxs = [ctx]
+        if prim.kind == HC and not prim.x_is_part:
+            # a hand pose only reachable at X's observed workspace pose can still seed the graph there
             rotation = quat_to_mat(s2[i][VIEW_S.A_quat])
-            ctx[:2] = s2[i][VIEW_S.A_pos][:2]
-            ctx[2] = np.arctan2(rotation[1, 0], rotation[0, 0])
-            r = prim.realize(None, cfg, ctx)
+            seen = ctx.copy()
+            seen[:2] = s2[i][VIEW_S.A_pos][:2]
+            seen[2] = np.arctan2(rotation[1, 0], rotation[0, 0])
+            ctxs.append(seen)
+        # the view does not record the finger command: the commands babble issues (open, close), the first that
+        # reproduces the goal
+        r = "unreproduced"
+        for ctx in ctxs:
+            for grip in (GRIP_OPEN, GRIP_CLOSE):
+                cfg.grip = grip
+                r = prim.realize(None, cfg, ctx)
+                if not isinstance(r, str) and bool(prim.is_goal(r[2])):
+                    break
+            else:
+                continue
+            break
         if isinstance(r, str) or not bool(prim.is_goal(r[2])):
             continue
         state, ctrl, rel = r
-        archive.add_node(Node(rel["z"], int(rel["mode"]), state, ctrl, ctx, "goal", -1, goal=True, D=0.0))
+        if not prim.robust(state, ctrl, ctx, rng):          # a goal that a nudge undoes is not one to aim at
+            continue
+        archive.add_node(Node(rel["z"], int(rel["mode"]), state, ctrl, ctx, "goal", -1, goal=True, D=0.0,
+                              raw=int(rel["raw_mode"])))
         per_pair[pair] += 1
     if not any(nd.goal for nd in archive.nodes):
         raise NoGoalSeed(f"{prim.target} has no reproducible goal state in the probe data")
     archive.dijkstra()
-
-
-def _atypicality(prim, views) -> np.ndarray:
-    """How far each observed goal state is from the median of them, in the relation's own features (the
-    grasp's contact points for a hand-object relation, X's place relative to Y otherwise), each feature in units
-    of its spread."""
-    from ..world.objects import VIEW_S
-    from ..world.relations import cc_features, hc_features, member_vector
-    if prim.kind == HC:
-        f = hc_features(views, VIEW_S, rotation=False, body=True)
-        X = f["body"] if prim.rel_target.body_members is not None else member_vector(HC, f)
-    elif prim.kind == "object-object":
-        X = cc_features(views, VIEW_S, "AB")["p"]
-    else:
-        return np.zeros(len(views))
-    med = np.median(X, axis=0)
-    spread = np.median(np.abs(X - med), axis=0) + 1e-6
-    return np.abs((X - med) / spread).sum(1)
 
 
 def directed(archive: Archive, prim, rng):
@@ -421,6 +416,10 @@ class Explorer:
         path = self.folder / "archive.npz"
         if path.exists():
             self.archive = Archive.load(path)
+            if (self.folder / "remode").exists():
+                self._remode()
+                self.archive.save(path)
+                (self.folder / "remode").unlink()
             mt = self.folder / "metric.json"
             if mt.exists():
                 self.metric = {int(m): w for m, w in json.loads(mt.read_text()).items()}
@@ -436,6 +435,25 @@ class Explorer:
         ex = self.folder / "executor.json"
         if ex.exists():
             self.history = json.loads(ex.read_text()).get("history", [])
+
+    def _remode(self) -> None:
+        """The vocabulary changed (bep.learn: a relation kept or dropped): every node's mode is read again from its
+        stored physical state with the new relations, not only renumbered: a relation new to the vocabulary may
+        hold at nodes found before it was kept (e.g. a pinch on the table read as its own relation), and a graph
+        without nodes in its mode could not be entered from there.  The field's samples (no stored state) keep
+        their renumbered modes until exploration replaces them."""
+        changed = 0
+        for nd in self.archive.nodes:
+            try:
+                env = pair_world(*ctx_pair(nd.B_pose))
+                restore(env, nd.state, nd.ctrl, nd.B_pose)
+                rel = self.prim.rel(env, env.sensors())
+                m = int(rel["mode"])
+            except Exception:                            # (a state that no longer restores keeps its mode)
+                continue
+            changed += m != int(nd.mode)
+            nd.mode, nd.raw = m, int(rel["raw_mode"])
+        self.remoded = changed
 
     def _wrap_starts(self) -> None:
         """Directed proposals aim at a failed call's start configuration LOOP['fail_p'] of the time."""
@@ -530,10 +548,14 @@ class Explorer:
             del w[:-EXPLORE["window"]]                # adapt_steps reads only the last window
         gain = 0.0
         if st == "goal":
+            # new goal states while goals are few, and any goal state in a contact mode no goal node has (the goal
+            # relation with other relations holding, e.g. X gripped where it was placed): the goal's contexts are
+            # where the backward search leaves the goal from
             n_goal = sum(nd.goal for nd in archive.nodes)
-            if n_goal < max(EXPLORE["n_goal_seeds"], EXPLORE["goal_share"] * (len(archive.nodes) - n_goal)):
+            new_raw = res.get("raw0", -1) >= 0 and all(nd.raw != res["raw0"] for nd in archive.nodes if nd.goal)
+            if new_raw or n_goal < max(EXPLORE["n_goal_seeds"], EXPLORE["goal_share"] * (len(archive.nodes) - n_goal)):
                 archive.add_node(Node(res["z0"], int(res["m0"]), res["state"], res["ctrl"], res["B_pose"], res["op"],
-                                      res["parent"], goal=True, D=0.0))
+                                      res["parent"], goal=True, D=0.0, raw=int(res.get("raw0", -1))))
                 gain = 1.0
         elif st == "success":
             reached = res["reached"]
@@ -634,7 +656,8 @@ class Explorer:
         # meanwhile (the main process waits for the workers): the tasks' field of the new archive, compacted once
         # here for play, imagine and the solver (field_for writes it next to the archive)
         field_for(self.folder / "archive.npz", self.prim, learning=False, archive=self.archive)
-        res = [r for r in pending.get() if r["exec"] is not None]
+        res = pending.get()
+        res = [r for r in res if r["exec"] is not None]
         rate = float(np.mean([r["exec"] for r in res])) if res else 0.0
         return rate, [r for r in res if r["exec"]]
 

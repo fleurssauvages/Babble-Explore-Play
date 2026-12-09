@@ -137,9 +137,33 @@ LEGACY_TYPES = ("brick", "can", "cube", "slab", "tall", "spot")
 
 VIEW_ORDER = CUBE_VIEW_ORDER + [("A_ext", 3), ("B_ext", 3), ("A_sym", 1), ("B_sym", 1), ("hand_A", 1),
                                 ("A_q", 1), ("B_q", 1), ("A_qrange", 2), ("B_qrange", 2), ("A_art", 1),
-                                ("B_art", 1), ("A_gw", 1), ("B_gw", 1)]
+                                ("B_art", 1), ("A_gw", 1), ("B_gw", 1),
+                                # contact faces (bep.world.relations.contact_faces): for each part of the hand
+                                # touching A (left finger, right finger, palm) the contact normal (from the part to
+                                # A, world frame), the part's distance to A and the direction of the nearest points
+                                # (before contact); the same for A and B (from A to B, times AB_sign: the sensors
+                                # of a pair are recorded in one order of its bodies)
+                                ("palm_A", 1), ("lfn_A", 3), ("rfn_A", 3), ("pn_A", 3), ("lfd_A", 1), ("rfd_A", 1),
+                                ("pd_A", 1), ("lfdn_A", 3), ("rfdn_A", 3), ("pdn_A", 3),
+                                ("ABn", 3), ("ABd", 1), ("ABdn", 3), ("AB_sign", 1)]
+HAND_FACE_PARTS = (("lf", "left_finger"), ("rf", "right_finger"), ("palm", "hand"))   # (view prefix, body part)
 _kw, VIEW_SLICES, VIEW_DIM = layout_of(VIEW_ORDER)
 VIEW_S = SimpleNamespace(**_kw)
+
+
+def at_rest(v, *, in_hand: bool = False) -> np.ndarray:
+    """Both bodies of pair views ``v`` (..., VIEW_DIM) at rest: slower than PROBE['rest_speed'] characteristic
+    lengths per second (the states relations are learned from: bep.babble.events).  ``in_hand``: a body the
+    hand touches counts as settled (it moves with the hand: what is left alone must stay)."""
+    from ..config import PROBE
+    v = np.asarray(v, float)
+    S = VIEW_S
+    a = np.linalg.norm(v[..., S.A_vel], axis=-1) < PROBE["rest_speed"] * characteristic_length(v[..., S.A_ext])
+    b = np.linalg.norm(v[..., S.B_vel], axis=-1) < PROBE["rest_speed"] * characteristic_length(v[..., S.B_ext])
+    if in_hand:
+        a = a | (v[..., S.lf_A] > 0) | (v[..., S.rf_A] > 0) | (v[..., S.hand_A] > 0)
+        b = b | (v[..., S.hand_B] > 0)
+    return a & b
 
 
 # ------------------------------------------------------------------ bodies: the robot or the floating hand
@@ -256,6 +280,22 @@ def scene_xml(shapes: dict[str, Shape], fixtures: dict[str, Fixture], body: str 
         for y in movable[i + 1:]:
             a, b = sorted((x, y))
             sensors.append(f'<contact name="{a}_{b}" body1="cube{a}" body2="cube{b}" data="found" reduce="mindist"/>')
+    # contact faces (bep.world.relations.contact_faces): the contact normal while touching, the direction of the
+    # nearest points before contact (it reverses once the bodies interpenetrate: the contact normal is read then)
+    face_geom = {part: COLLISION_GEOM.get(part, f"{part}_collision") for _, part in HAND_FACE_PARTS}
+    for n in movable:
+        for pre, part in HAND_FACE_PARTS:
+            sensors += [f'<contact name="cn_{pre}_{n}" geom1="{face_geom[part]}" body2="cube{n}" data="found normal" '
+                        'reduce="mindist"/>',
+                        f'<normal name="dn_{pre}_{n}" geom1="{face_geom[part]}" body2="cube{n}" cutoff="{DIST_CUTOFF}"/>']
+        sensors += [f'<contact name="cn_{n}_table" body1="cube{n}" geom2="table" data="found normal" reduce="mindist"/>',
+                    f'<normal name="dn_{n}_table" body1="cube{n}" geom2="table" cutoff="{DIST_CUTOFF}"/>']
+    for i, x in enumerate(movable):
+        for y in movable[i + 1:]:
+            a, b = sorted((x, y))
+            sensors += [f'<contact name="cn_{a}_{b}" body1="cube{a}" body2="cube{b}" data="found normal" '
+                        'reduce="mindist"/>',
+                        f'<normal name="dn_{a}_{b}" body1="cube{a}" body2="cube{b}" cutoff="{DIST_CUTOFF}"/>']
     # signed distances of the barrier pairs (the continuous barrier, EXEC['barrier_sigma']): every part of the moving
     # body that can collide with every movable body, and every pair of movable bodies
     parts = ("hand", "left_finger", "right_finger") if body == "float" else ("link6", "link7", "hand", "left_finger",
@@ -314,6 +354,9 @@ class ObjWorld(StackEnv):
         for s in range(m.nsensor):
             name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_SENSOR, s)
             self.sidx[name] = np.arange(m.sensor_adr[s], m.sensor_adr[s] + m.sensor_dim[s])
+            if name.startswith("cn_"):                       # contact faces: (found, normal)
+                self.sidx[name + "#f"] = self.sidx[name][:1]
+                self.sidx[name + "#n"] = self.sidx[name][1:4]
         self._views: dict = {}
         self._pviews: dict = {}
         from ..config import CONTROL_DT, SUBSTEPS
@@ -529,17 +572,26 @@ class ObjWorld(StackEnv):
                    "hand_table": "hand_table", "A_vel": f"{x}_vel", "hand_A": f"hand_{x}", "A_table": f"{x}_table"}
             if x in self.fixtures:
                 src["A_q"] = f"{x}_q"
+            for pre, part in HAND_FACE_PARTS:          # contact faces of the hand's parts on x
+                v = "p" if pre == "palm" else pre      # view prefix: lf, rf, p
+                src.update({f"{v}n_A": f"cn_{pre}_{x}#n", f"{v}d_A": f"dist_{part}_{x}", f"{v}dn_A": f"dn_{pre}_{x}"})
+            src["palm_A"] = f"cn_palm_{x}#f"
             const = np.zeros(VIEW_DIM)
             self._consts(const, "A", x)
             if not spot:
                 src.update({"B_pos": f"{target}_pos", "B_quat": f"{target}_quat", "A_B": self.pair_contact(x, target),
                             "B_table": f"{target}_table", "hand_B": f"hand_{target}", "B_vel": f"{target}_vel"})
+                pc = self.pair_contact(x, target)
+                src.update({"ABn": f"cn_{pc}#n", "ABd": f"dist_{pc}", "ABdn": f"dn_{pc}"})
+                const[VIEW_SLICES["AB_sign"]] = 1.0 if pc.startswith(f"{x}_") else -1.0   # recorded from x to target?
                 if target in self.fixtures:
                     src["B_q"] = f"{target}_q"
                 self._consts(const, "B", target)
             else:
                 const[VIEW_SLICES["B_table"]] = 1.0
                 src["A_B"] = f"{x}_table"              # touching the virtual support = touching the table
+                src.update({"ABn": f"cn_{x}_table#n", "ABd": f"dist_{x}_table", "ABdn": f"dn_{x}_table"})
+                const[VIEW_SLICES["AB_sign"]] = 1.0
                 self._consts(const, "B", SPOT)
             dst = np.concatenate([VIEW_SLICES[k] for k in src])
             srcc = np.concatenate([self.sidx[v] for v in src.values()])
@@ -613,6 +665,11 @@ def swap_view(v: np.ndarray) -> np.ndarray:
         out[..., VIEW_SLICES[a]], out[..., VIEW_SLICES[b]] = v[..., VIEW_SLICES[b]], v[..., VIEW_SLICES[a]]
     out[..., VIEW_SLICES["lf_A"]] = 0.0
     out[..., VIEW_SLICES["rf_A"]] = 0.0
+    for k in ("palm_A", "lfn_A", "rfn_A", "pn_A", "lfdn_A", "rfdn_A", "pdn_A"):
+        out[..., VIEW_SLICES[k]] = 0.0
+    for k in ("lfd_A", "rfd_A", "pd_A"):
+        out[..., VIEW_SLICES[k]] = DIST_CUTOFF
+    out[..., VIEW_SLICES["AB_sign"]] = -v[..., VIEW_SLICES["AB_sign"]]     # the pair's normals now read from B to A
     return out
 
 

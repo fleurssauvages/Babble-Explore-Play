@@ -1,7 +1,7 @@
 """Learning: epochs of curiosity-driven activities (babble, explore, play, imagine), with sleep between them.
 
-    python -m bep.learn --scene 2cubes --epochs 4              # -> runs/2cubes/
-    python -m bep.learn --scene 3cubes --epochs 4              # -> runs/3cubes/
+    python -m bep.learn --epochs 4                             # the learning scene cubes4, seed 0 -> runs/seed0/
+    python -m bep.learn --epochs 4 --seed 3                    # -> runs/seed3/
 
 Epoch k:
   * activities, until LOOP['epoch_s'] of wall time: the arbiter (bep.arbiter) picks babble, explore of a
@@ -66,7 +66,6 @@ def epoch_summary(info: dict, elapsed: float) -> str:
     total = sum(seconds.values())
 
     width = max(map(len, ["Activity", *activities]))
-    curiosity_bar_max = 0.30
     lines = [f"Epoch {info['epoch']}  {total:.1f}s",
              f"{'Activity':<{width}}  {'Blocks':>6}  {'Wall time':<27}  Curiosity"]
     for activity in activities:
@@ -76,12 +75,12 @@ def epoch_summary(info: dict, elapsed: float) -> str:
         score = "-"
         if activity in curiosity:
             progress = float(np.mean(curiosity[activity]))
-            score = f"{ascii_bar(progress / curiosity_bar_max, 12)} {progress:.3f}"
+            score = f"{ascii_bar(progress, 12)} {progress:.3f}"            # (learning progress: 0 ... 1)
         count = blocks[activity] if activity in blocks or activity in curiosity else "-"
         lines.append(f"{activity:<{width}}  {count:>6}  {time_bar}  {score}")
-    # each schema's success is printed after the summary, from fixed starts (--patience, epoch_score): the last
-    # explore block's own tests (info["competence"], half of them from failed play calls) are the arbiter's signal,
-    # not a success rate
+    slept = info.get("sleep") or {}
+    if "relations" in slept:                 # what the sleep read from every event, and what got a schema
+        lines.append(f"Relations  {len(slept['relations'])} discovered, {len(slept.get('schemas', []))} kept")
     return "\n".join(lines)
 
 
@@ -128,6 +127,13 @@ class Loop:
         if state.exists():                  # resume a run (next epochs after the saved ones)
             with open(state, "rb") as f:
                 saved = pickle.load(f)
+            from .world.objects import VIEW_DIM
+            width = saved["events"].rows.views.shape[-1]
+            if width != VIEW_DIM:           # recorded with another sensor layout: its states cannot be read now
+                self.pool.close()
+                raise SystemExit(f"{self.out} was learned with another sensor layout (pair views of {width} values, "
+                                 f"now {VIEW_DIM}): it cannot be resumed. Pass another --out (or --seed) to start a "
+                                 f"new run.")
             self.events, self.prims, self.epoch = saved["events"], saved["prims"], saved["epoch"]
             self.arbiter.hist = saved["arbiter"]
             self.R_all = RelationSet.load(self.out / "relations_all") if self.prims else None
@@ -158,6 +164,7 @@ class Loop:
                 a = Archive.load(folder / "archive.npz")
                 remap_modes(a, old_bits, rels.bit_names())
                 a.save(folder / "archive.npz")
+                (folder / "remode").touch()               # the nodes' modes are re-read from their states (Explorer.load)
             ex = self.explorers.get(p["target"])
             keep[p["target"]] = Explorer(self.out, p, self._chain(p), self.seed)
             if ex is not None:
@@ -322,17 +329,13 @@ def make_loop(args) -> Loop:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--scene", default="2cubes", help="learning scene: 2cubes or 3cubes")
+    ap.add_argument("--scene", default="cubes4", help="learning scene (bep.world.scenes.LEARNING)")
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--out", default=None)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=None)
-    ap.add_argument("--patience", type=int, default=100,
-                    help="after each epoch, score every schema's executor from the same fixed starts and stop once the "
-                         "score has not improved for this many epochs (default 100: only score; 0: no scoring)")
-    ap.add_argument("--exec-tests", type=int, default=32, help="fixed executor tests per schema after each epoch")
     args = ap.parse_args()
-    args.out = args.out or f"runs/{args.scene}"
+    args.out = args.out or f"runs/seed{args.seed}"
     from .world.objects import use_body
     use_body("float")
     loop = make_loop(args)
@@ -342,55 +345,13 @@ def main() -> None:
     elif loop.epoch > 0:
         print(f"Resuming {args.out} at epoch {loop.epoch} (epochs 0-{loop.epoch - 1} already done), "
               f"up to epoch {args.epochs - 1}.", flush=True)
-    curve = Path(args.out) / "curve.jsonl"
-    best, since = -1.0, 0
-    if curve.exists():                                  # resuming: the convergence state so far
-        for ln in curve.read_text().splitlines():
-            c = json.loads(ln)
-            if c["score"] > best + 0.02:
-                best, since = c["score"], 0
-            else:
-                since += 1
     try:
         while loop.epoch < args.epochs:
             started = time.monotonic()
             info = loop.run_epoch()
             print(epoch_summary(info, time.monotonic() - started), flush=True)
-            if args.patience:
-                c = epoch_score(loop, args.exec_tests)
-                with open(curve, "a") as f:
-                    f.write(json.dumps(c) + "\n")
-                per = "  |  ".join(f"{t} {v:.1%}" for t, v in sorted(c["exec_fixed"].items()) if v is not None)
-                print(f"Executor success  {per or 'no schema yet'}", flush=True)
-                if c["score"] > best + 0.02:
-                    best, since = c["score"], 0
-                else:
-                    since += 1
-                if since >= args.patience:
-                    print(f"CONVERGED after epoch {loop.epoch - 1}: no improvement for {since} epochs", flush=True)
-                    break
     finally:
         loop.close()
-
-
-def epoch_score(loop, n: int) -> dict:
-    """The epoch's comparable measure: each schema's executor success from n fixed starts (bep.assess), their sum,
-    and the epoch's play success per schema."""
-    from collections import Counter
-    from .assess import executor_fixed
-    snap = loop.out / f"epoch_{loop.epoch - 1}"
-    ex = executor_fixed(snap, n, loop.pool)
-    last = json.loads((loop.out / "epochs.jsonl").read_text().splitlines()[-1])
-    n_play, ok_play = Counter(), Counter()
-    for r in loop.player.history[-2000:]:
-        if r.get("epoch", loop.epoch - 1) == loop.epoch - 1:
-            n_play[r["primitive"]] += 1
-            ok_play[r["primitive"]] += bool(r["success"])
-    vals = [v for v in ex.values() if v is not None]
-    # the sum over schemas: a newly discovered schema adds to the score instead of lowering a mean
-    return {"epoch": loop.epoch - 1, "exec_fixed": ex, "score": round(float(np.sum(vals)), 4) if vals else 0.0,
-            "schemas": len(ex), "wall_s": last["wall_s"], "sleep_s": last["sleep"].get("sleep_s"),
-            "play": {t: round(ok_play[t] / n_play[t], 3) for t in n_play}}
 
 
 if __name__ == "__main__":

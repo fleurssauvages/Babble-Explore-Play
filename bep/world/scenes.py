@@ -1,17 +1,16 @@
 """The scenes, as data: bodies, where they start, and the tasks that can be asked in them.
 
-Nothing here is used by learning except the list of bodies.  Tasks are physical goal *examples* (the
-bodies arranged as they should end up), built by bep.brain.tasks and read through the discovered
-relations at run time.
+Learning uses a scene's bodies and layouts only.  Tasks are physical goal *examples* (the bodies arranged as
+they should end up), built by bep.brain.tasks and read through the discovered relations at run time.
 
-    2cubes      two cubes              learning scene (babble and explore always run on pairs; play on the scene)
-    3cubes      three cubes            learning scene (play also meets a third body, e.g. on the target)
-    cubes4      four cubes             tower, arrange, restack learned from 3cubes (bep.brain.solve --learned-from)
-    cubes6      six cubes              tower                   learned from 3cubes
+    cubes4      four cubes             the learning scene (babble and play in the scene, explore on pairs);
+                                       tasks tower, arrange, restack
+    cubes6      six cubes              tower, learned from cubes4 (bep.brain.solve --learned-from)
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import numpy as np
 
@@ -34,11 +33,8 @@ class SceneSpec:
     tasks: dict = field(default_factory=dict)  # task name -> (default parameter, help); builders: bep.brain.tasks
 
 
-MINIMAL = {
-    "2cubes": SceneSpec("2cubes", "AB", ["cube"]),
-    "3cubes": SceneSpec("3cubes", "ABC", ["cube"]),
-}
-LEGACY = {"pair_cubes": "2cubes"}            # earlier names of the learning scenes (saved learnings name them)
+LEGACY = {"pair_cubes": "cubes4", "2cubes": "cubes4", "3cubes": "cubes4"}   # earlier learning scenes (saved
+                                                                            # learnings name them)
 
 
 def scene_name(name: str) -> str:
@@ -46,14 +42,14 @@ def scene_name(name: str) -> str:
     return LEGACY.get(name, name)
 
 SCENES = {
-    **MINIMAL,
-    "cubes4": SceneSpec("cubes4", "ABCD", ["cube"], learned_from=["3cubes"],
+    "cubes4": SceneSpec("cubes4", "ABCD", ["cube"],
                         tasks={"tower": ("DCBA", "bottom -> top"),
                                "arrange": ("DC/BA", "one bottom-to-top order per group"),
                                "restack": ("DCBA>ABCD", "start tower > goal tower, bottom -> top")}),
-    "cubes6": SceneSpec("cubes6", "ABCDEF", ["cube"], learned_from=["3cubes"],
+    "cubes6": SceneSpec("cubes6", "ABCDEF", ["cube"], learned_from=["cubes4"],
                         tasks={"tower": ("FEDCBA", "bottom -> top")}),
 }
+LEARNING = sorted(n for n, s in SCENES.items() if not s.learned_from)     # scenes that learn from themselves
 
 
 # ------------------------------------------------------------------ worlds
@@ -145,3 +141,90 @@ def start_layout(env, spec: SceneSpec, rng):
         layout[n] = (float(p[0]), float(p[1]), env.shape(n).sample_yaw(rng))
     apply_layout(env, layout, joints={n: 0.0 for n in env.fixtures})
     return layout
+
+
+# ------------------------------------------------------------------ a two-body state in a scene
+_JSIZE = {0: (7, 6), 1: (4, 3), 2: (1, 1), 3: (1, 1)}         # mjtJoint: free, ball, slide, hinge -> (nq, nv)
+
+
+def _joint_names(env) -> list[str]:
+    import mujoco
+    return [mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_JOINT, j) for j in range(env.model.njnt)]
+
+
+def embed_pair(scene, pair_env, rng, names: tuple[str, str] | None = None, *, settle_steps: int = 30,
+               clearance: float = 0.06):
+    """Put the state of a two-body world (bodies A, B and the hand, as ``pair_env`` holds it) into ``scene``:
+    A and B become two scene bodies of their kinds (``names``, else drawn at random), the robot takes the pair
+    world's posture and command, every other body is laid on the table apart from them and from the hand
+    (``clearance`` m beyond their footprints).  A world without B (Y a table spot) gives one body.  Returns the
+    names given to its roles, or None when their kinds are not in the scene or nothing fits without
+    interpenetration."""
+    import mujoco
+    roles = [r for r in ("A", "B") if r in pair_env.free]
+    if len(roles) < len(pair_env.cubes):              # (a fixture role: not embedded)
+        return None
+    kinds = [pair_env.kinds[r] for r in roles]
+    if names is None:
+        names = []
+        for k in kinds:
+            pool = [n for n in scene.free if scene.kinds.get(n) == k and n not in names]
+            if not pool:
+                return None
+            names.append(str(pool[int(rng.integers(len(pool)))]))
+    names = tuple(names)
+    if any(n not in scene.free for n in names):
+        return None
+    layout, joints = random_layout(scene, rng)
+    apply_layout(scene, layout, settle_steps=1, joints=joints)
+    dp, ds = pair_env.data, scene.data
+    rename = {f"cube{r}_free": f"cube{n}_free" for r, n in zip(roles, names)}
+    m_s, m_p = scene.model, pair_env.model
+    sid = {n: j for j, n in enumerate(_joint_names(scene))}
+    for j, n in enumerate(_joint_names(pair_env)):
+        if n is None or (n.startswith("cube") and n not in rename) or n.endswith("_joint") and n[0] in "AB":
+            continue
+        k = sid.get(rename.get(n, n))
+        if k is None:
+            continue
+        nq, nv = _JSIZE[int(m_p.jnt_type[j])]
+        a, b = int(m_p.jnt_qposadr[j]), int(m_s.jnt_qposadr[k])
+        ds.qpos[b:b + nq] = dp.qpos[a:a + nq]
+        a, b = int(m_p.jnt_dofadr[j]), int(m_s.jnt_dofadr[k])
+        ds.qvel[b:b + nv] = dp.qvel[a:a + nv]
+    nu = min(len(ds.ctrl), len(dp.ctrl))
+    ds.ctrl[:nu] = dp.ctrl[:nu]
+    if scene.floating:
+        a = scene.hand_qadr
+        ds.mocap_pos[scene.mocap_id] = ds.qpos[a:a + 3]
+        ds.mocap_quat[scene.mocap_id] = ds.qpos[a + 3:a + 7]
+    mujoco.mj_forward(scene.model, ds)
+    # the other bodies: away from X, Y and the hand
+    pinch, _ = scene.hand_pose()
+    taken = [(ds.qpos[scene.cube_qadr[n]:scene.cube_qadr[n] + 2].copy(), float(np.hypot(*scene.shapes[n].half[:2])))
+             for n in names] + [(pinch[:2].copy(), 0.05)]
+    spot = table_spot_fn(scene)
+    for n in scene.free:
+        if n in names:
+            continue
+        r_n = float(np.hypot(*scene.shapes[n].half[:2]))
+        for _ in range(200):
+            p = np.array(spot(rng))
+            if all(np.linalg.norm(p - q) > r_n + r + clearance for q, r in taken):
+                break
+        else:
+            return None
+        scene.place(n, float(p[0]), float(p[1]), scene.shapes[n].sample_yaw(rng))
+        taken.append((p, r_n))
+    mujoco.mj_forward(scene.model, ds)
+    if scene.bad_penetration(ds):
+        return None
+    mujoco.mj_step(scene.model, ds, nstep=settle_steps)
+    ds.time = 0.0
+    return names
+
+
+@lru_cache(maxsize=None)
+def scene_world(name: str, body: str | None = None) -> ObjWorld:
+    """The scene's world, one per process and scene (babble's probes and their reading)."""
+    return build_scene(SCENES[scene_name(name)], f"scene_{name}", body=body)

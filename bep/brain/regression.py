@@ -33,7 +33,7 @@ ROLES_CC = ("X", "T", "O")
 
 
 def _role(o, x, t) -> str:
-    return role(o, x, t if isinstance(t, str) else None)
+    return role(o, x, t if isinstance(t, str) and t != "spot" else None)     # (a table spot: the table)
 
 
 def lifted(state, x, t) -> set:

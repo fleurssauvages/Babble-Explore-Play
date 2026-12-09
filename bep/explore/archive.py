@@ -30,6 +30,7 @@ class Node:
     goal: bool = False
     tries: int = 0
     D: float = np.inf
+    raw: int = -1              # every relation holding there (the mode before the goal relation collapses it; -1: unknown)
 
 
 @dataclass
@@ -199,6 +200,7 @@ class Archive:
             types=np.asarray(TYPES),
             parent=np.array([n.parent for n in nd]), goal=np.array([n.goal for n in nd]),
             tries=np.array([n.tries for n in nd]), D=np.array([n.D for n in nd]),
+            raw=np.array([n.raw for n in nd], np.int64),
             edges=np.array(self.edges, dtype=float).reshape(-1, 3),
             e_tries=np.array(self.e_tries, int), e_succ=np.array(self.e_succ, int),
             sZ=np.array(self.sZ).reshape(len(self.sZ), -1 if self.sZ else (len(nd[0].z) if nd else ZDIM)),
@@ -217,8 +219,10 @@ class Archive:
                 poses = columns[4]
                 for index in (3, 4):
                     poses[:, index] = [TYPES.index(types[int(i)]) for i in poses[:, index]]
-            a.nodes = [Node(z, int(mode), state, ctrl, pose, str(op), int(parent), bool(goal), int(tries), float(d))
-                       for z, mode, state, ctrl, pose, op, parent, goal, tries, d in zip(*columns)]
+            raws = f["raw"] if "raw" in f else np.full(len(columns[0]), -1)
+            a.nodes = [Node(z, int(mode), state, ctrl, pose, str(op), int(parent), bool(goal), int(tries), float(d),
+                            int(raw)) for z, mode, state, ctrl, pose, op, parent, goal, tries, d, raw
+                       in zip(*columns, raws)]
             a.edges = [(int(i), int(j), float(c)) for i, j, c in f["edges"]]
             a.e_tries = [int(x) for x in f["e_tries"]] if "e_tries" in f else [1] * len(a.edges)
             a.e_succ = [int(x) for x in f["e_succ"]] if "e_succ" in f else [1] * len(a.edges)

@@ -17,7 +17,7 @@ import numpy as np
 from ..world.env import GRIPPER_MAX_WIDTH, width_to_ctrl
 from ..world.objects import PINCH
 from .lbps import optimize_lbps_temperature
-from .mppi import BinaryGripper, MPPIConfig, limit_transport_speed, rollout_options, rollout_substeps
+from .mppi import BinaryGripper, MPPIConfig, PlanWatch, keep_following, rollout_options, rollout_substeps
 from .spike_motor_pool import SpikeMotorPoolSampler
 
 NCH = 6                       # vx vy vz (m/s), yaw, roll and pitch rates (rad/s)
@@ -68,11 +68,14 @@ class HandMPPI:
         self._models = [env.model] * n
         self._datas = [mujoco.MjData(env.model) for _ in range(cfg.threads)]
         self._sens_out = np.empty((n, steps, env.model.nsensordata))
+        self.watch = PlanWatch(env, env.model)
         self.reset()
 
     def reset(self, q_cmd=None, g_cmd=None) -> None:
         self.U = np.zeros((self.cfg.horizon, NCH))
         self.gripper = BinaryGripper(self.rng, self.cfg.horizon, g_cmd)
+        self._since, self._info = 0, None
+        self.updates = 0
 
     def _noise(self) -> np.ndarray:
         n, h = self.cfg.num_rollouts, self.cfg.horizon
@@ -112,11 +115,14 @@ class HandMPPI:
         n, h = cfg.num_rollouts, cfg.horizon
         p0, R0 = self._target(data)
         command = float(data.ctrl[-1])
+        if keep_following(self, data):
+            return self._follow(p0, R0, command)
+        self._since = 0
+        self.updates += 1
         V = np.clip(self.U[None] + self._noise(), -self.vmax, self.vmax)
-        limit_transport_speed(V, cost_fn)
         V[1] = 0.0                       # a 'hold still' candidate is always available
         P, R = self._integrate(p0, R0, V)
-        grip_plans = self.gripper.sample(n, h, command, bool(getattr(cost_fn, "carry_mode", 0)))
+        grip_plans = self.gripper.sample(n, h, command)
         body = P - np.einsum("nhij,j->nhi", R, PINCH)                    # mocap = the hand body's frame
         ctrl = np.concatenate([255.0 * grip_plans[..., None], body, _quats(R)], axis=-1)
         if not hasattr(cost_fn, "native"):
@@ -151,8 +157,31 @@ class HandMPPI:
         U_new = np.einsum("n,ntc->tc", motion_weights, V)
         p1, R1 = self._integrate(p0, R0, U_new[None, :1])
         self.U = np.vstack([U_new[1:], U_new[-1:]])
-        return (p1[0, 0], R1[0, 0], open_next * GRIPPER_MAX_WIDTH), {
-            "best_cost": float(costs.min()), "temperature": float(lb.temperature)}
+        if int(cfg.replan_max) > 1 and np.isfinite(cfg.replan_drift):
+            # the plan as it will be followed: this step's target, then the shifted plan's
+            Pp, Rp = self._integrate(p1[0, 0], R1[0, 0], self.U[None])
+            Pp = np.concatenate([p1[0, :1], Pp[0, :h - 1]])
+            Rp = np.concatenate([R1[0, :1], Rp[0, :h - 1]])
+            gp = np.r_[open_next, self.gripper.plan[:h - 1]] if self.gripper.plan is not None else np.full(h, open_next)
+            ctrl_p = np.repeat(data.ctrl[None], h, 0)
+            ctrl_p[:, env.gi] = [width_to_ctrl(GRIPPER_MAX_WIDTH * g) for g in gp]
+            mocap = np.concatenate([Pp - np.einsum("hij,j->hi", Rp, PINCH), _quats(Rp)], axis=-1)
+            with rollout_options(env.model, cfg):
+                self.watch.predict(env.get_state(data), ctrl_p, self.rsub, mocap=mocap)
+        self._info = {"best_cost": float(costs.min()), "temperature": float(lb.temperature)}
+        return (p1[0, 0], R1[0, 0], open_next * GRIPPER_MAX_WIDTH), self._info
+
+    def _follow(self, p0, R0, command: float):
+        """A control step between two updates (keep_following): the first step of the current plan, then the plan
+        and the gripper schedule shifted, as after an update (bep.motor.mppi.SpikeMPPI._follow)."""
+        p1, R1 = self._integrate(p0, R0, self.U[None, :1])
+        self.U = np.vstack([self.U[1:], self.U[-1:]])
+        plan = self.gripper.plan
+        open_next = bool(plan[0]) if plan is not None else command >= 127.5
+        if plan is not None:
+            self.gripper.plan = np.r_[plan[1:], plan[-1]]
+        self._since += 1
+        return (p1[0, 0], R1[0, 0], open_next * GRIPPER_MAX_WIDTH), self._info
 
     def apply(self, data, action) -> None:
         p, R, g = action

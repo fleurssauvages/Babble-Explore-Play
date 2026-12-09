@@ -54,6 +54,10 @@ class MPPIConfig:
     effort_weight: float = 0.002     # cost on commanded velocity (per step)
     lbps_delta: float = 0.95
     lead_limit: float = 0.15         # anti-windup: |q_cmd - q| (rad)
+    replan_max: int = 1              # rollouts at most this many control steps apart; in between, the body follows the
+                                     # plan of the last update (shifted), at the full control rate ...
+    replan_drift: float = float("inf")   # ... while the world stays within this distance (m) of what that plan
+                                     # predicted: the pinch point and every free body (PlanWatch)
     threads: int = 8
     # Spike proposal (defaults of Franka_MPPI)
     base_rate_hz: float = 8.0
@@ -104,6 +108,61 @@ def _rollout_options(model, cfg):
         model.opt.noslip_iterations, model.opt.timestep = old
 
 
+class PlanWatch:
+    """The plan an update selected, simulated once with the rollouts' physics: the pinch point's and the free
+    bodies' positions after each of its control steps.  ``drift(data, k)``: how far the world, k + 1 control steps
+    after the update, is from it (the largest distance over those points)."""
+
+    def __init__(self, env, model):
+        self.env, self.model = env, model
+        self.d = mujoco.MjData(model)
+        self.dk = mujoco.MjData(env.model)
+        J, S = mujoco.mjtObj.mjOBJ_JOINT, mujoco.mjtObj.mjOBJ_SITE
+        names = [n for n in getattr(env, "free", [])
+                 if mujoco.mj_name2id(model, J, f"cube{n}_free") >= 0]          # (a smaller rollout world: its bodies)
+        self.q_real = [int(env.model.jnt_qposadr[mujoco.mj_name2id(env.model, J, f"cube{n}_free")]) for n in names]
+        self.q_roll = [int(model.jnt_qposadr[mujoco.mj_name2id(model, J, f"cube{n}_free")]) for n in names]
+        self.s_real = int(env.pinch_sid)
+        self.s_roll = int(mujoco.mj_name2id(model, S, "pinch"))
+        self.pred = None
+
+    def _points(self, model, d, site, qadr) -> np.ndarray:
+        mujoco.mj_kinematics(model, d)
+        return np.vstack([d.site_xpos[site][None]] + [d.qpos[a:a + 3][None] for a in qadr])
+
+    def predict(self, s0, ctrl, substeps: int, mocap=None) -> None:
+        """The plan's controls ctrl (h, nu) (and, for the floating hand, its mocap poses (h, 7): position and
+        quaternion) from the state s0 (mjSTATE_FULLPHYSICS of the rollout model)."""
+        m, d = self.model, self.d
+        mujoco.mj_setState(m, d, np.asarray(s0, float), mujoco.mjtState.mjSTATE_FULLPHYSICS)
+        if mocap is not None:
+            d.mocap_pos[:], d.mocap_quat[:] = self.env.data.mocap_pos, self.env.data.mocap_quat
+        out = np.empty((len(ctrl), 1 + len(self.q_roll), 3))
+        mid = getattr(self.env, "mocap_id", 0)
+        for k in range(len(ctrl)):
+            d.ctrl[:] = ctrl[k]
+            if mocap is not None:
+                d.mocap_pos[mid], d.mocap_quat[mid] = mocap[k, :3], mocap[k, 3:]
+            mujoco.mj_step(m, d, nstep=int(substeps))
+            out[k] = self._points(m, d, self.s_roll, self.q_roll)
+        self.pred = out
+
+    def drift(self, data, k: int) -> float:
+        if self.pred is None or k >= len(self.pred):
+            return float("inf")
+        self.dk.qpos[:] = data.qpos
+        now = self._points(self.env.model, self.dk, self.s_real, self.q_real)
+        return float(np.max(np.linalg.norm(now - self.pred[k], axis=-1)))
+
+
+def keep_following(ctl, data) -> bool:
+    """Between two updates (cfg.replan_max, cfg.replan_drift): whether the body keeps following its last plan."""
+    cfg = ctl.cfg
+    if ctl._info is None or ctl._since >= int(cfg.replan_max) - 1:
+        return False
+    return not np.isfinite(cfg.replan_drift) or ctl.watch.drift(data, ctl._since) <= cfg.replan_drift
+
+
 class BinaryGripper:
     """Sample open/close schedules and keep the selected sequence for the next horizon."""
 
@@ -111,9 +170,7 @@ class BinaryGripper:
         self.rng = rng
         self.plan = None if width is None else np.full(horizon, width >= GRIPPER_MAX_WIDTH / 2)
 
-    def sample(self, n: int, h: int, command: float, carrying: bool) -> np.ndarray:
-        if carrying:
-            return np.zeros((n, h), dtype=bool)
+    def sample(self, n: int, h: int, command: float) -> np.ndarray:
         open_now = command >= 127.5
         first = np.arange(n) % 2 == 0
         switch = self.rng.integers(1, h + 1, size=n)
@@ -144,14 +201,6 @@ class BinaryGripper:
         best = plans[np.argmax(conditional)]
         self.plan = np.r_[best[1:], best[-1]]
         return open_next, conditional
-
-
-def limit_transport_speed(velocities, cost) -> None:
-    """Stay within the speed envelope used to validate carrying motions."""
-    if getattr(cost, "carry_mode", 0):
-        linear = velocities[..., :3]
-        scale = np.maximum(1.0, np.linalg.norm(linear, axis=-1, keepdims=True) / HOG["v_max"])
-        linear /= scale
 
 
 class SpikeMPPI:
@@ -187,6 +236,7 @@ class SpikeMPPI:
         model.opt.timestep = self.cfg.control_dt / self.cfg.substeps
         n, steps = self.cfg.num_rollouts, self.cfg.horizon * self.rsub
         self._rmodel, self._state_fn = model, state_fn
+        self.watch = PlanWatch(self.env, model)
         self._models = [model] * n
         self._datas = [mujoco.MjData(model) for _ in range(self.cfg.threads)]
         self._sens_out = np.empty((n, steps, model.nsensordata))
@@ -202,6 +252,8 @@ class SpikeMPPI:
         self.U = np.zeros((self.cfg.horizon, self.nch))
         self.q_cmd = None if q_cmd is None else np.asarray(q_cmd, dtype=float).copy()
         self.gripper = BinaryGripper(self.rng, self.cfg.horizon, g_cmd)
+        self._since, self._info = 0, None
+        self.updates = 0
 
     # ------------------------------------------------------------ sampling
     def _noise(self) -> np.ndarray:
@@ -285,10 +337,13 @@ class SpikeMPPI:
         q_base = q_meas if self.q_cmd is None else np.clip(
             self.q_cmd, q_meas - cfg.lead_limit, q_meas + cfg.lead_limit)
         command = float(data.ctrl[-1])
+        if keep_following(self, data):
+            return self._follow(q_base, command)
+        self._since = 0
+        self.updates += 1
 
         eps = self._noise()
         V = np.clip(self.U[None] + eps, -self.vmax, self.vmax)
-        limit_transport_speed(V, cost_fn)
         V[1] = 0.0                       # a 'hold still' candidate is always available
         dV = V - self.U[None]            # effective perturbation after clipping
         P, Qn = self._nominal_maps(q_base, self.U)
@@ -296,7 +351,7 @@ class SpikeMPPI:
         dq = np.einsum("tjc,ntc->ntj", P, dV) * dt
         Q = Qn[None] + np.cumsum(dq, axis=1)
         np.clip(Q, env.jnt_low, env.jnt_high, out=Q)
-        grip_plans = self.gripper.sample(n, h, command, bool(getattr(cost_fn, "carry_mode", 0)))
+        grip_plans = self.gripper.sample(n, h, command)
 
         ctrl = np.empty((n, h, env.model.nu))
         ctrl[:, :, :7] = Q
@@ -341,11 +396,36 @@ class SpikeMPPI:
         self.q_cmd = q_next
         self.U = np.vstack([U_new[1:], U_new[-1:]])
         action = np.concatenate([q_next, [255.0 * open_next]])
+        if int(cfg.replan_max) > 1 and np.isfinite(cfg.replan_drift):
+            # the plan as it will be followed: this step's command, then the shifted plan's joint targets
+            _, Qp = self._nominal_maps(q_next, self.U)
+            gp = np.r_[open_next, self.gripper.plan[:h - 1]] if self.gripper.plan is not None else np.full(h, open_next)
+            ctrl_p = np.empty((h, env.model.nu))
+            ctrl_p[0, :7], ctrl_p[1:, :7] = q_next, Qp[:h - 1]
+            ctrl_p[:, 7] = 255.0 * gp
+            with rollout_options(self._rmodel, cfg):
+                self.watch.predict(s0, ctrl_p, self.rsub)
         best = int(np.argmin(costs))
         info = {"best_cost": float(costs[best]), "mean_cost": float(np.sum(w * np.where(finite, costs, 0))),
                 "temperature": float(lb.temperature), "ess": float(lb.ess),
                 "best_sens": None if sens is None else sens[best]}
+        self._info = info
         return action, info
+
+    def _follow(self, q_base: np.ndarray, command: float) -> tuple[np.ndarray, dict]:
+        """A control step between two updates (keep_following): the first step of the current plan, then the plan
+        and the gripper schedule shifted, as after an update."""
+        env = self.env
+        _, Qn = self._nominal_maps(q_base, self.U)
+        q_next = np.clip(Qn[0], env.jnt_low, env.jnt_high)
+        self.q_cmd = q_next
+        self.U = np.vstack([self.U[1:], self.U[-1:]])
+        plan = self.gripper.plan
+        open_next = bool(plan[0]) if plan is not None else command >= 127.5
+        if plan is not None:
+            self.gripper.plan = np.r_[plan[1:], plan[-1]]
+        self._since += 1
+        return np.concatenate([q_next, [255.0 * open_next]]), self._info
 
     def apply(self, data, action: np.ndarray) -> None:
         data.ctrl[:] = action

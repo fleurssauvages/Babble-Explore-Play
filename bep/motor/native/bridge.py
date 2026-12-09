@@ -14,15 +14,15 @@ from pathlib import Path
 
 import numpy as np
 
-from ...config import EXEC
+from ...config import EXEC, PROBE
 from ...world.geometry import characteristic_length
-from ...world.objects import VIEW_DIM, VIEW_SLICES
-from ...world.relations import CC, HC, SC, ZDIM
+from ...world.objects import DIST_CUTOFF, VIEW_DIM, VIEW_SLICES
+from ...world.relations import CC, CC_FLAGS, HC, SC, ZDIM
 
 VIEW_FIELDS = ["ee_pos", "ee_quat", "A_pos", "A_quat", "B_pos", "B_quat", "finger1", "finger2", "lf_A", "rf_A", "A_B",
                "A_table", "B_table", "hand_B", "hand_table", "A_vel", "B_vel", "A_ext", "B_ext", "A_sym", "B_sym",
-               "hand_A", "A_q", "B_q", "A_qrange", "B_qrange", "A_art", "B_art", "A_gw", "B_gw"]
-_SIG = {CC: ["c_xy", "c_xt", "c_yt"], HC: ["c_l", "c_r", "c_h", "c_2", "c_any"], SC: ["art"]}
+               "hand_A", "A_q", "B_q", "A_qrange", "B_qrange", "A_art", "B_art", "A_gw", "B_gw", "palm_A", "lfn_A",
+               "rfn_A", "pn_A", "lfd_A", "rfd_A", "pd_A", "lfdn_A", "rfdn_A", "pdn_A", "ABn", "ABd", "ABdn", "AB_sign"]
 _KIND = {CC: 0, HC: 1, SC: 2}
 _MOD = None
 _ENGINES: dict = {}
@@ -70,14 +70,11 @@ def _relations(R) -> tuple[list, np.ndarray, np.ndarray]:
 def _relations_list(relations) -> list:
     rels = []
     for r in relations:
-        sig = [(_SIG[r.kind].index(k), int(bool(v))) for k, v in r.signature.items()]
-        members = r.members if r.body_members is None else r.body_members
-        rels.append({"kind": _KIND[r.kind], "dim": int(r.members.shape[1]), "delta": float(r.delta),
-                     "tilt_max": float(r.tilt_max), "members": np.ascontiguousarray(members, float),
-                     "body_hand": r.body_members is not None, "held": bool(r.held),
-                     "contact_only": r.contact_only,
-                     "sig_flag": np.array([s[0] for s in sig], np.int32), "sig_val": np.array([s[1] for s in sig], np.int32),
-                     "center": np.atleast_1d(np.asarray(r.center, float))})
+        flags = sorted(r.flags.items())
+        rels.append({"kind": _KIND[r.kind], "delta": float(r.delta), "faces": np.array(r.faces, np.int32),
+                     "flag_idx": np.array([CC_FLAGS.index(k) for k, _ in flags], np.int32),
+                     "flag_val": np.array([int(v) for _, v in flags], np.int32),
+                     "members": np.zeros(0) if r.members is None else np.ascontiguousarray(r.members, float).ravel()})
     return rels
 
 
@@ -95,19 +92,16 @@ def _base(env, prim, x, target) -> dict:
             "main": pair,
             "hc_zero": bool(prim.kind == HC and not prim.x_is_part), "rels": rels, "bit_rel": bit_rel,
             "bit_role": bit_role, "goal_mode": int(prim.goal_mode), "goal_slice": np.asarray(prim.goal_slice, np.int32),
-            "carry_mask": int(prim.carry_mask), "carry_mode": 0, "release_goal": prim.kind == CC,
-            "lift_goal": prim.goal_requires_lift, "lift_contacts": np.zeros(0, np.int32),
-            "transport_scale": np.zeros(len(prim.goal_slice), float),
-            "goal_center": np.atleast_1d(np.asarray(prim.goal_center, float)), "rest_tilt": float(prim.R.rest_tilt),
+            "rest_tilt": float(prim.R.rest_tilt),
             "speed_scale": float(characteristic_length(pair["const"][VIEW_SLICES["B_ext"]])),
             "keep_rel": np.zeros(0, np.int32), "keep_pair": [], "leave_quat": np.zeros(0, np.int32),
             "leave_vel": np.zeros(0, np.int32), "w_break": 0.0, "w_step": 0.0, "leave_w": 0.0,
             "leave_length": np.zeros(0),
-            "trees": {}, "pooled": None, "W_goal": np.zeros(len(np.atleast_1d(prim.goal_slice))), "tau": 0.05, "unexplored": 0.0,
+            "trees": {}, "pooled": None, "tau": 0.05, "unexplored": 0.0,
             "cap": 1e9, "k": 1, "z_target": np.zeros(ZDIM), "W_dist": np.ones(ZDIM), "m_target": -1,
             "mode_penalty": 0.0, "terminal": 0.0, "phi_w": 0.0, "safety_w": 0.0, "cost_type": 0, "wp_resid": 0, "progress_final": 0,
-            "barrier_d": np.zeros(0, np.int32), "barrier_w": 0.0, "goal_reward": 0.0, "typ_sigma": 1.0,
-            "typ_W": np.zeros(len(np.atleast_1d(prim.goal_slice))), "typ_center": np.zeros(len(np.atleast_1d(prim.goal_slice)))}
+            "barrier_d": np.zeros(0, np.int32), "barrier_w": 0.0, "goal_reward": 0.0, "cutoff": float(DIST_CUTOFF),
+            "rest_speed": float(PROBE["rest_speed"])}
 
 
 def _field(spec, field) -> None:
@@ -115,7 +109,6 @@ def _field(spec, field) -> None:
     if field.pooled is not None:
         t, Lmin, kp = field.pooled
         spec["pooled"] = _tree(t, field.W_pooled, kp, Lmin)
-    spec["W_goal"] = np.asarray(field.W_goal, float)[np.asarray(spec["goal_slice"])]
     from ...config import FIELD
     spec.update(tau=float(field.tau), cap=float(field.cap), k=int(field.k), unexplored=float(FIELD["unexplored_s"]))
 
@@ -152,13 +145,10 @@ def attach(cost):
         spec = _base(cost.env, cost.prim, cost.x, cost._target_arg)
         _field(spec, cost.field)
         env = cost.env
-        spec.update(carry_mode=int(cost.carry_mode), lift_contacts=cost.lift_contacts.astype(np.int32),
-                    phi_w=cost.dt * EXEC["phi_weight"],
+        spec.update(phi_w=cost.dt * EXEC["phi_weight"],
                     safety_w=EXEC["side_effect_weight"] * EXEC["phi_weight"] * cost.dt * EXEC["side_effects"],
                     terminal=EXEC["terminal_weight"], w_break=float(cost.w_break), w_step=float(cost.w_step),
                     leave_w=float(cost.w_step))
-        if cost.transport_scale is not None:
-            spec["transport_scale"] = np.asarray(cost.transport_scale, float)
         names = [r.name for r in cost.prim.R.relations]
         Rall = getattr(cost.prim, "Rall", cost.prim.R)
         extra = [r for r in Rall.relations if r.name not in names and any(k.rel == r.name for k in cost.keep)]
@@ -175,24 +165,17 @@ def attach(cost):
         spec["leave_quat"] = np.array([env.sidx[f"{n}_quat"][0] for n in cost.others], np.int32)
         spec["leave_vel"] = np.array([env.sidx[f"{n}_vel"][0] for n in cost.others], np.int32)
         spec["leave_length"] = np.array([env.shape(n).length for n in cost.others])
-        spec["goal_center"] = np.asarray(cost.center, float)
         spec["progress_final"] = 1                  # progress on the final snapshot only (world.PrimitiveCost)
-        W, sigma = cost.prim.typical_scale()
         spec.update(barrier_d=np.asarray(cost.barrier_d, np.int32),
                     barrier_t=np.asarray(cost.barrier_t, np.int32),
                     barrier_sigma_table=float(EXEC["barrier_sigma_table"]),
-                    blend_off=np.array([o for o, _ in cost.blend], np.int32),
-                    blend_len=np.array([len(i) for _, i in cost.blend], np.int32),
-                    blend_idx=np.concatenate([i for _, i in cost.blend] or [np.zeros(0, int)]).astype(np.int32),
-                    blend_eps=float(EXEC["mode_blend"]),
                     barrier_sigma=float(EXEC["barrier_sigma"]))
         spec.update(barrier_w=float(EXEC["barrier_weight"]),
-                    goal_reward=float(EXEC["goal_reward"]), typ_sigma=float(sigma), typ_W=np.asarray(W, float),
-                    typ_center=np.asarray(cost.center, float))
+                    goal_reward=float(EXEC["goal_reward"]))
     elif name == "LocalTargetCost":                   # reverse Go-Explore validation toward a node
         from ...config import CONTROL_DT
         spec = _base(cost.env, cost.prim, "A", "B")
-        spec.update(cost_type=1, wp_resid=int(cost.m == cost.prim.goal_mode and not cost.prim.goal_requires_lift),
+        spec.update(cost_type=1, wp_resid=int(cost.m == cost.prim.goal_mode),
                     z_target=np.asarray(cost.z, float), W_dist=np.asarray(cost.prim.metric_of(cost.m), float),
                     m_target=int(cost.m),
                     mode_penalty=float(cost.mode_penalty), terminal=float(cost.terminal_weight),

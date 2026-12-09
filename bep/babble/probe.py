@@ -1,11 +1,12 @@
 """Babble: unscripted motor babbling with the floating hand (no grasp or placement script).
 
 
-A probe starts from a random relational configuration of two bodies and the hand (``sample_config``: X near
-or apart from Y, the hand near X, in the bodies' own units; the hand in the robot's working posture, pointing
-down, most of the time: a body schema), or from an archived state restored as it was: a state of a rarely seen
-or still promising cell (bep.babble.cells, as Go-Explore returns to cells), or a state a schema reached.  The
-hand then issues motor commands, each either
+A probe runs in the learning scene.  It starts from a random relational configuration of two bodies and the
+hand (``sample_config``: X near or apart from Y, the hand near X, in the bodies' own units; the hand in the
+robot's working posture, pointing down, most of the time: a body schema) given to two bodies of the scene, the
+others laid apart on the table (bep.world.scenes.embed_pair); or from an archived state restored as it was: a
+state of a rarely seen or still promising cell (bep.babble.cells, as Go-Explore returns to cells), or a state a
+schema reached (a two-body state, embedded the same way).  The hand then issues motor commands, each either
 
 * a straight move (the hand keeps its orientation, with a small random turn about the vertical): up, down or
   flat, of random direction and length within that class, or
@@ -30,7 +31,7 @@ from ..config import CONTROL_DT, GRIP_MAX, PROBE, SUBSTEPS, BABBLE, task_seed
 from ..world.env import ee_down_rot
 from ..world.geometry import random_rotation, rotvec_mat
 from .cells import choose_class
-from .events import cell_of, command_class
+from .events import command_class, focus_pair, scene_cell
 from ..world.hog import GRIP_CLOSE, GRIP_HOLD, GRIP_OPEN, HAND_MIN_Z, TRAIN_REGION, GConfig, realize
 from ..world.objects import FIXTURES, is_fixture, kind_shape, pair_world
 from ..world.reach import reach_map
@@ -176,22 +177,28 @@ def _bandit(task) -> dict:
 
 
 def _start(rng, scene: dict, base):
-    """A settled start: a random configuration, or an archived physical state restored as it was
-    (``base['state']``)."""
+    """A settled start in the scene's world: an archived state restored as it was (``base['state']``: of the
+    scene when ``base['pair']`` is None, else of a two-body world, embedded), or a random configuration of two
+    of its bodies (None: nothing could be set up)."""
+    from ..world.scenes import embed_pair, scene_world
+    env = scene_world(scene["name"])
     if base is not None and base.get("state") is not None:
-        env = pair_world(*base["pair"])
-        env.set_state(base["state"], base["ctrl"])
-        env.ref = "B"
-        mujoco.mj_forward(env.model, env.data)
-        return env, tuple(base["pair"])
+        if base.get("pair") is None:
+            env.set_state(base["state"], base["ctrl"])
+            mujoco.mj_forward(env.model, env.data)
+            return env
+        pw = pair_world(*base["pair"])
+        pw.set_state(base["state"], base["ctrl"])
+        mujoco.mj_forward(pw.model, pw.data)
+        return env if embed_pair(env, pw, rng) else None
     for _ in range(50):
         cfg = sample_config(rng, scene["shapes"], scene["fixtures"], scene["pairs"])
         if rng.random() < BABBLE["down_p"]:            # the robot's working posture, any yaw
             cfg.rEX = ee_down_rot(float(rng.uniform(-np.pi, np.pi)))
         r = realize(cfg, sample_ctx(rng, cfg.pair), settle_s=PROBE["settle_s"], check_speed=False)
-        if not isinstance(r, str):
-            return r[0], tuple(cfg.pair)
-    return None, None
+        if not isinstance(r, str) and embed_pair(env, r[0], rng):
+            return env
+    return None
 
 
 def probe(task) -> list[dict]:
@@ -203,12 +210,15 @@ def probe(task) -> list[dict]:
     out = []
     for i, base in zip(task["ids"], task["bases"]):
         rng = np.random.default_rng(task_seed(task["seed"], i))
-        env, pair = _start(rng, scene, base)
+        env = _start(rng, scene, base)
         if env is None:
             continue
-        L = kind_shape(pair[0]).length
         t0 = float(env.data.time)
-        rec = {"id": int(i), "pair": pair, "restart": base is not None, "s_init": _settled(env), "commands": [],
+        s_init = _settled(env)
+        x, y = focus_pair(env, s_init)
+        L = kind_shape(env.kinds[x]).length
+        rec = {"id": int(i), "world": scene["name"], "pair": (env.kinds[x], env.kinds[y]),
+               "restart": base is not None, "s_init": s_init, "commands": [],
                "origin": None if base is None else base.get("cell")}
         s_last = rec["s_init"]                          # the latest settled state: the current cell
         plan = [None] * BABBLE["commands"] + ["open", "retract"]
@@ -216,7 +226,7 @@ def probe(task) -> list[dict]:
             s_start = env.sensors().copy()
             cls = None
             if which is None:
-                cell = cell_of(env.pair_view(s_last, "A", "B"))[0]
+                cell = scene_cell(env, s_last)
                 cls = choose_class(rng, table.get(cell), [_grip_class(env), "move-up", "move-down", "move-flat"])
                 kind, fn = _command(rng, env, L, cls)
             elif which == "open":

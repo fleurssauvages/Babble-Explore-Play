@@ -130,14 +130,14 @@ def _probe_views(d: Path) -> dict:
     f = np.load(d / "probes.npz")
     s2 = f["s2"]
     return {CC: [cc_features(s2, VIEW_S, o) for o in ("AB", "BA")],
-            HC: [hc_features(f["ev_s"], VIEW_S, rotation=False, body=True)],
+            HC: [hc_features(f["ev_s"], VIEW_S, rotation=False)],
             SC: [sc_features(s2, VIEW_S, o) for o in ("A", "B")]}
 
 
 def _same(a, b, views: list[dict], overlap: float = 0.5) -> bool:
     """Two relations of different learnings are one if, on the probe states of both learnings, they fire on
     mostly the same states (more than ``overlap`` of the smaller firing set)."""
-    if a.kind != b.kind or a.members.shape[1] != b.members.shape[1]:
+    if a.kind != b.kind:
         return False
     fa = np.concatenate([a.holds_f(f).ravel() for v in views for f in v[a.kind]])
     fb = np.concatenate([b.holds_f(f).ravel() for v in views for f in v[b.kind]])

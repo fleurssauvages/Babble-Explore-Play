@@ -25,21 +25,17 @@ import numpy as np
 from ..config import BABBLE
 
 CLASSES = ("open", "close", "move-up", "move-down", "move-flat")
-GRIP = ("open", "close")
 
 
 def choose_class(rng, stats, avail: list[str]) -> str:
     """The command class to issue from a cell: ``stats`` its bandit row (len(CLASSES), 2): tries, summed novelty
     (None: never left by a chosen command); ``avail`` the classes possible now.  Untried classes come first, drawn
-    with the prior share BABBLE['grip_p'] of finger commands; then the upper confidence bound."""
-    g = np.array([c in GRIP for c in avail])
-    prior = np.where(g, BABBLE["grip_p"] / max(g.sum(), 1), (1 - BABBLE["grip_p"]) / max((~g).sum(), 1))
+    uniformly; then the upper confidence bound."""
     idx = [CLASSES.index(c) for c in avail]
     tries = np.zeros(len(avail)) if stats is None else np.asarray(stats, float)[idx, 0]
     untried = tries == 0
     if untried.any():
-        p = prior * untried
-        return avail[int(rng.choice(len(avail), p=p / p.sum()))]
+        return avail[int(rng.choice(np.flatnonzero(untried)))]
     rew = np.asarray(stats, float)[idx, 1]
     ucb = rew / tries + BABBLE["ucb_c"] * np.sqrt(np.log(tries.sum()) / tries)
     best = np.flatnonzero(ucb >= ucb.max() - 1e-12)
@@ -51,7 +47,7 @@ class Cells:
         self.rng = np.random.default_rng(seed)
         self.seen: dict[str, int] = {}
         self.stale: dict[str, int] = {}                 # returns since the cell last led to a new cell
-        self.states: dict[str, list] = {}               # cell -> [(pair, state, ctrl)], at most cell_states
+        self.states: dict[str, list] = {}               # cell -> [(pair or None, state, ctrl)], at most cell_states
         self.bandit: dict[str, np.ndarray] = {}         # cell -> (len(CLASSES), 2): tries, summed novelty
 
     def __len__(self) -> int:
@@ -59,7 +55,8 @@ class Cells:
 
     def visit(self, cells: list[str], cmds: list[dict], pair, origin: str | None) -> None:
         """One probe: ``cells[0]`` its settled start, ``cells[j + 1]`` the settled state after command j;
-        ``origin``: the cell it returned to (None: a fresh start or a schema's state)."""
+        ``origin``: the cell it returned to (None: a fresh start or a schema's state); ``pair``: the two-body
+        world's kinds its states belong to (None: states of the learning scene)."""
         self.seen[cells[0]] = self.seen.get(cells[0], 0) + 1
         new = False
         for j, c in enumerate(cmds):
@@ -73,7 +70,7 @@ class Cells:
                 b[k, 1] += 1.0 / np.sqrt(1.0 + n)
             self.seen[nxt] = n + 1
             if "state" in c:
-                self._keep(nxt, n + 1, (tuple(pair), c["state"], c["ctrl"]))
+                self._keep(nxt, n + 1, (None if pair is None else tuple(pair), c["state"], c["ctrl"]))
         if origin is not None and new:
             self.stale[origin] = 0
 

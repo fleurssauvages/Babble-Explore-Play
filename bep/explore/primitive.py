@@ -43,7 +43,8 @@ from ..world.env import ee_down_rot, yaw_rot
 from ..world.geometry import characteristic_length, hand_from_axis, mat_rotvec, quat_to_mat, rotvec_mat
 from ..world.hog import GRIP_CLOSE, GRIP_HOLD, GRIP_OPEN, TRAIN_REGION, GConfig, precheck, realize, teleport_ik
 from ..world.objects import FIXTURES, LEGACY_TYPES, TYPES, VIEW_S, Spot, is_fixture, kind_shape, pair_world, swap_view
-from ..world.relations import (CC, CLOSING, HC, SC, Z_AXIS, Z_OPEN, Z_PEX, Z_QX, Z_QY, RelationSet, axis_code,
+from ..world.relations import (CC, CLOSING, FACE_ANY, FACE_NAMES, HC, SC, Z_AXIS, Z_OPEN, Z_PEX, Z_QX, Z_QY, RelationSet,
+                               axis_code,
                                cc_features, hc_features, joint_norm, pair_features, relational_z,
                                sym_code, to_metric_shapes)
 
@@ -70,15 +71,13 @@ _DERIVED: dict = {}          # (probes key, vocabulary key) -> what every primit
 
 
 def _vocabulary_key(R) -> str:
-    """The content of a relation set (names, kinds, signatures, thresholds, member clouds)."""
+    """The content of a relation set (names, kinds, face patterns, joint members)."""
     import hashlib
     h = hashlib.sha1(repr(R._rest_tilt).encode())
     for r in R:
-        h.update(repr((r.name, r.kind, sorted(r.signature.items()), r.delta, r.tilt_max, r.contact_only,
-                       r.body_members is not None)).encode())
-        h.update(np.ascontiguousarray(r.members).tobytes())
-        if r.body_members is not None:
-            h.update(np.ascontiguousarray(r.body_members).tobytes())
+        h.update(repr((r.name, r.kind, r.faces, sorted(r.flags.items()), r.delta)).encode())
+        if r.members is not None:
+            h.update(np.ascontiguousarray(r.members).tobytes())
     return h.hexdigest()
 
 
@@ -130,7 +129,10 @@ class DiscoveredPrimitive:
         self.kind = r.kind
         self.rel_target = r
         self.goal_mode = relations.bit(self.goal_rel)
+        # the hand-object relations under which X follows the hand (learned: their persistence under the hand's
+        # moves, bep.babble.events): a hop then aims the hand where the node puts X (bep.motor.hog_motor.hand_target)
         self.carry_mask = sum(relations.bit(h.name) for h in relations.hc if h.carries)
+        self.carry_rels = [h for h in relations.hc if h.carries]
         self.name = f"prim_{target}"
         self.eps = _ConstDict(EXPLORE["eps"])
         self.steps = dict(steps or EXPLORE["step0"])
@@ -141,17 +143,10 @@ class DiscoveredPrimitive:
             names = self.probes.get("types", LEGACY_TYPES)
             self.probe_pairs = [(str(names[a]), str(names[b])) for a, b in self.probes["pair"]]
         self.kinds = tuple(kinds) if kinds else self._dominant_kinds()
-        self.goal_requires_lift = r.body_members is not None and not self.x_is_part
-        self.target_tilt = max(self.R.rest_tilt, r.tilt_max) if self.kind == CC else self.R.rest_tilt
-        # coordinates of z the target relation constrains, and their typical value
+        self.target_tilt = self.R.rest_tilt
+        # coordinates of z that tell two instances of the target relation apart (goal_gap)
         self.goal_slice = {SC: np.array([Z_QX]), HC: np.array([5, 6, 7, 8, 9, 10, Z_OPEN]),
                            CC: np.array([0, 1, 2])}[self.kind]
-        self.goal_center = np.asarray(r.center, float)
-        self.goal_members = np.asarray(r.members, float).reshape(len(r.members), -1)
-        if r.body_members is not None:
-            # A median between several valid grasps need not itself be a grasp.
-            residual = np.abs(self.goal_members - self.goal_center) @ W[self.goal_slice]
-            self.goal_center = self.goal_members[int(np.argmin(residual))]
         self.training_pairs = (self.kinds,)
         pairs = set(self.probe_pairs)
         if len(pairs) > 1 and not (self.x_is_part or self.y_is_part or self.y_spot):
@@ -161,9 +156,7 @@ class DiscoveredPrimitive:
                 and (p if self.kind == CC else (p[0], "")) in roles}))
         self.chain: list = []                     # (pair of kinds, end states, controls) from earlier primitives
         self.metric: dict = {}                    # mode -> learned distance weights (default: W)
-        self._transport_metric: dict = {}
         self.pools = self._member_pools() if self.probes is not None else {}
-        self._spot_ok = {}
 
     # ------------------------------------------------------------ data from the probe
     def _shared(self, name: str, fn):
@@ -279,16 +272,9 @@ class DiscoveredPrimitive:
         return Spot(0.0, 0.0, 0.0)
 
     def accepts_spot(self, env, x: str) -> bool:
-        """Whether this learned object relation can hold with a virtual support on the table."""
-        sx, sy = env.shape(x), _spot_shape()
-        if sx not in self._spot_ok:
-            offset, _ = to_metric_shapes(self.goal_center, np.zeros(3), sx, sy)
-            view = env.pair_view(np.zeros(env.model.nsensordata), x, Spot(0.0, 0.0))
-            view[VIEW_S.A_pos] = np.r_[offset[:2], sx.half[2]]
-            view[VIEW_S.A_quat] = (1, 0, 0, 0)
-            view[VIEW_S.A_table] = view[VIEW_S.A_B] = 1.0
-            self._spot_ok[sx] = bool(self.rel_target.holds_f(cc_features(view, VIEW_S)))
-        return self._spot_ok[sx]
+        """Whether this learned object relation can hold with the table as Y: its face of Y accepts the table's
+        top (the table spot's +z)."""
+        return self.kind == CC and self.rel_target.faces[1] in (FACE_ANY, FACE_NAMES.index("+z"))
 
     def role_pair(self, env, x: str, target) -> tuple[str, str]:
         return env.kinds[x], env.kinds[target] if isinstance(target, str) else "spot"
@@ -297,53 +283,32 @@ class DiscoveredPrimitive:
         """Relational quantities from raw sensors (pair view of x and its reference), or from a view (S)."""
         if S is None:
             sens, S = env.pair_view(sens, x, self.reference(env, x, target)), VIEW_S
-        features = pair_features(sens, S, body_hand=self.R.body_hand)
+        features = pair_features(sens, S)
         z = relational_z(sens, S, features=features)
         if self.kind == HC and not self.x_is_part:
             z[..., 0:3] = 0.0                    # a grasp is the hand relative to X: X's pose relative to the table
             z[..., 3:5] = 0.0                    # is not part of it (lifted or not is the mode: support contact)
         raw_mode = self.R.mode(sens, S, features=features)
         on_table = features[0]["c_xt"]           # with a table spot as reference: X touches its support
-        pinching = features[1]["c_l"] & features[1]["c_r"]
-        mode = np.where(on_table, raw_mode & ~self.goal_mode, raw_mode) if self.goal_requires_lift else raw_mode
-        reached = (mode & self.goal_mode) != 0
-        if self.kind == CC:
-            reached &= ((mode & self.carry_mask) == 0) & ~pinching
-        mode = np.where(reached, self.goal_mode, mode)
-        out = {"z": z, "mode": mode, "raw_mode": raw_mode, "tiltB": features[0]["tilt_y"],
+        mode = np.where((raw_mode & self.goal_mode) != 0, self.goal_mode, raw_mode)
+        held = np.zeros(np.shape(raw_mode), bool)      # the hand holds X: a carry relation's grip, X anywhere
+        for h in self.carry_rels:
+            held = held | h.grips_f(features[1])
+        out = {"z": z, "mode": mode, "raw_mode": raw_mode, "held": held, "tiltB": features[0]["tilt_y"],
                "B_speed": np.linalg.norm(sens[..., S.B_vel], axis=-1) / characteristic_length(sens[..., S.B_ext]),
                "A_speed": np.linalg.norm(sens[..., S.A_vel], axis=-1) / characteristic_length(sens[..., S.A_ext]),
-               "width_m": features[1]["width_m"], "pinching": pinching,
+               "width_m": features[1]["width_m"],
                "on_table": on_table}
         out["pXY"] = out["z"][..., 0:3]
         return out
 
-    def typical_scale(self):
-        """(W, sigma): exploration's metric on the goal slice, and the members' median residual from the
-        relation's centre in it."""
-        W = np.asarray(self.metric_of(self.goal_mode), float)[self.goal_slice]
-        key = W.tobytes()
-        if getattr(self, "_sigma", (None,))[0] != key:
-            s = float(np.median((np.abs(self.goal_members - self.goal_center) * W).sum(-1)))
-            self._sigma = (key, W, max(s, 1e-9))
-        return self._sigma[1], self._sigma[2]
-
-    def typicality(self, rel, center=None):
-        """How typical a goal instance is: exp(-residual / sigma), the residual from the relation's centre (or a
-        chosen one) in exploration's metric of the goal mode (typical_scale)."""
-        W, sigma = self.typical_scale()
-        c = self.goal_center if center is None else np.asarray(center, float)
-        return np.exp(-(np.abs(rel["z"][..., self.goal_slice] - c) * W).sum(axis=-1) / sigma)
-
     def is_goal(self, rel):
-        goal = rel["mode"] == self.goal_mode
-        if self.goal_requires_lift:
-            goal = goal & np.logical_not(rel["on_table"])
-        return goal & np.logical_not(rel["pinching"]) if self.kind == CC else goal
+        return rel["mode"] == self.goal_mode
 
-    def goal_residual(self, rel):
-        """Distance (object units) from the target relation's typical value."""
-        return np.abs(rel["z"][..., self.goal_slice] - self.goal_center).sum(axis=-1)
+    def goal_gap(self, z, z_target):
+        """Distance (object units) between two instances of the target relation: the coordinates it constrains
+        (a goal node is tracked by its own instance, any instance of the relation being a goal)."""
+        return np.abs(np.asarray(z)[..., self.goal_slice] - np.asarray(z_target)[..., self.goal_slice]).sum(axis=-1)
 
     def safety(self, rel, dt: float = CONTROL_DT):
         """Leave Y alone: its tilt (relative to the learned resting tilt) and its speed, priced like time
@@ -358,26 +323,23 @@ class DiscoveredPrimitive:
         """X moving freely: no discovered relation holds and X is not at rest (falling, tipping)."""
         return int(rel["mode"]) == 0 and float(rel["A_speed"]) > PROBE["rest_speed"] and not self.x_is_part
 
-    def metric_of(self, mode, *, carrying: bool = False) -> np.ndarray:
+    def metric_of(self, mode, *, held: bool = False) -> np.ndarray:
         """Weights of the distance in a mode: the fixed weights W, or (once exploration has learned how fast
         each coordinate moves in that mode, bep.explore.field.learned_metric) W rescaled per coordinate.
-        A carrying waypoint specifies the object's pose while retaining the current grasp."""
-        mode = int(mode)
-        weights = self.metric.get(mode, W)
-        if not carrying:
+        ``held``: X follows the hand (a relation of carry_mask holds), so a hop moves X but cannot change the
+        hand's coordinates relative to X: those are not compared."""
+        weights = self.metric.get(int(mode), W)
+        if not held:
             return weights
-        if mode not in self._transport_metric:
-            weights = weights.copy()
-            weights[Z_PEX.start:Z_OPEN + 1] = 0.0
-            self._transport_metric[mode] = weights
-        return self._transport_metric[mode]
+        weights = weights.copy()
+        weights[Z_PEX.start:Z_OPEN + 1] = 0.0
+        return weights
 
     def set_metric(self, metric: dict) -> None:
         self.metric = {int(m): np.asarray(w, float) for m, w in (metric or {}).items()}
-        self._transport_metric.clear()
 
-    def distance(self, z, Z, mode, *, carrying: bool = False):
-        return np.linalg.norm((np.asarray(z) - Z) * self.metric_of(mode, carrying=carrying), axis=-1)
+    def distance(self, z, Z, mode, *, held: bool = False):
+        return np.linalg.norm((np.asarray(z) - Z) * self.metric_of(mode, held=held), axis=-1)
 
     def z_of_cfg(self, cfg) -> np.ndarray:
         """The relational state a configuration should produce, as ``rel`` reads it (before settling)."""
@@ -415,6 +377,31 @@ class DiscoveredPrimitive:
         if rel["tiltB"] > self.target_tilt:
             return "unsettled"
         return state, ctrl, rel
+
+    def robust(self, state, ctrl, ctx, rng) -> bool:
+        """The goal state stays (EXPLORE['robust_*']): from it, the scene settles under gravity tilted toward
+        a few directions (the table tilted a little), the commands held; the goal must still hold with what
+        the hand leaves alone at rest, in every trial."""
+        from ..world.objects import at_rest
+        env = pair_world(*ctx_pair(ctx))
+        g0 = env.model.opt.gravity.copy()
+        n_settle = max(1, int(round(EXPLORE["robust_settle_s"] / env.model.opt.timestep)))
+        n, tilt = EXPLORE["robust_trials"], EXPLORE["robust_tilt"]
+        phase = rng.uniform(0.0, 2 * np.pi)
+        try:
+            for k in range(n):
+                a = phase + 2 * np.pi * k / n
+                env.model.opt.gravity[:] = np.linalg.norm(g0) * np.array([np.sin(tilt) * np.cos(a),
+                                                                          np.sin(tilt) * np.sin(a), -np.cos(tilt)])
+                restore(env, state, ctrl, ctx)
+                mujoco.mj_step(env.model, env.data, nstep=n_settle)
+                sens = env.sensors()
+                view = env.pair_view(sens, "A", self.reference(env))
+                if not (bool(self.is_goal(self.rel(env, sens))) and bool(at_rest(view, in_hand=True))):
+                    return False
+        finally:
+            env.model.opt.gravity[:] = g0
+        return True
 
     def cfg_from_view(self, view, ctrl, pair) -> GConfig:
         c = cc_features(view, VIEW_S, "AB")
@@ -518,7 +505,7 @@ class DiscoveredPrimitive:
                 c.rEX = np.array(pool[2][j])
                 unit = GRIP_MAX if sx.kind == "compound" else sx.grasp_width
                 c.width = float(np.clip(pool[3][j] * unit, 0, GRIP_MAX))
-                c.grip = int(rng.choice([GRIP_CLOSE, GRIP_HOLD]))
+                c.grip = int(rng.choice([GRIP_OPEN, GRIP_CLOSE, GRIP_HOLD]))
             return f"rel:{name}", c
         if op == "rel":
             op = "EX"

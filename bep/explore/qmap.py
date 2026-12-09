@@ -434,14 +434,7 @@ class NetField:
         zc, pen = self.clip(zf, mf) if self.support or self.support_pooled is not None else (zf, 0.0)
         m, s = np_phi(self.st, self.goal_emb, with_bits(zc, mf, self.nb), self.tau)
         out = m + QMAP["uncertainty"] * s + pen
-        prim = self.base.prim
-        g = mf == self.base.goal_mode
-        if g.any():
-            if prim.goal_requires_lift:
-                out[g] = 0.0
-            else:
-                gs = prim.goal_slice
-                out[g] = (np.abs(zf[g][:, gs] - prim.goal_center) * self.base.W_goal[gs]).sum(1)
+        out[mf == self.base.goal_mode] = 0.0     # any instance of the target relation is the goal
         return np.minimum(out, self.cap).reshape(shape)
 
     def explored(self, mode):
