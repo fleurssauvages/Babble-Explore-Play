@@ -225,7 +225,7 @@ class EffectModel:
     def fit(self, recs: list[dict]) -> "EffectModel":
         """Success and duration, relation effects and offsets, from executed calls: play's (by the learning's
         body) and, when given, the robot's validation calls (source "robot", each weighted by its "weight")."""
-        recs = ex = [r for r in recs if r.get("source", "executed") in ("executed", "robot")]
+        recs = ex = [r for r in recs if r.get("source", "executed") in FIT_SOURCES]
         # every record counts, for the relations known when it was made: a relation discovered later is absent
         # from an older record's facts, which would read as false (its success features take the mean of the
         # records that knew it; its instances are left out of the relation tables)
@@ -430,6 +430,11 @@ class EffectModel:
 def record_shapes(r) -> dict:
     """name -> objects.Shape of a play record's bodies (free shapes and moving parts)."""
     return {n: kind_shape(r.get("shapes", {}).get(n, "cube")) for n in r["objects"]}
+
+
+# the records a model is fitted on: play's executed calls, the robot's validation calls, and the simulated calls of
+# imagine and dream (bep.brain.mind); every record carries its "weight" (1 when absent)
+FIT_SOURCES = ("executed", "robot", "imagined", "dreamed", "relabeled")
 
 
 def load(path) -> list[dict]:

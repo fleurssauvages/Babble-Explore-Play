@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..config import PLAY, REACH, task_seed
+from ..config import MIND, PLAY, REACH, task_seed
 from ..babble.events import flags
 from ..explore.field import covered
 from ..explore.library import bindings, load_library, resolve_target
@@ -168,6 +168,7 @@ def call_and_record(env, R, lib, t: str, x: str, target) -> tuple[dict, dict]:
     g0, p0 = relation_graph(env, R), object_poses(env)
     view0 = env.pair_view(env.sensors(), x, prim.reference(env, x, target))
     ctrl0 = env.data.ctrl.copy()
+    state0 = env.get_state()
     rel0 = prim.rel(env, view0, VIEW_S)
     z0, m0 = rel0["z"], int(rel0["mode"])
     phi0 = float(field.value(z0, m0))                               # how far the schema thinks the goal is
@@ -177,8 +178,9 @@ def call_and_record(env, R, lib, t: str, x: str, target) -> tuple[dict, dict]:
     ok = call_succeeded(out["result"], made_instance(prim.kind, t, x, target), as_tuples(g0), as_tuples(g1))
     rec = _record(env, prim, x, target, g0, p0, g1, p1, ok, out["result"], out["time"])
     rec.update(relations=sorted(r.name for r in R), flags0=[int(v) for v in flags(view0)], phi0=round(phi0, 3),
-               hop0=round(hop0, 3) if np.isfinite(hop0) else None)
-    start = {"primitive": t, "ok": ok, "view": view0, "ctrl": ctrl0, "pair": prim.role_pair(env, x, target),
+               hop0=round(hop0, 3) if np.isfinite(hop0) else None,
+               state0=np.round(state0, 6).tolist(), ctrl0=np.round(ctrl0, 4).tolist())   # (dreams replay from here)
+    start = {"primitive": t, "ok": ok, "view": view0, "ctrl": ctrl0, "state": state0, "pair": prim.role_pair(env, x, target),
              "flags0": rec["flags0"], "before": rec["before"], "x": x, "target": rec["target"]}
     return rec, start
 
@@ -265,11 +267,28 @@ class Player:
     def __init__(self, run: Path, scene: str, seed: int = 0):
         self.run, self.scene, self.seed = Path(run), scene, seed
         self.path = self.run / "play.jsonl"
+        self.mind_path = self.run / "mind.jsonl"
         self.history: list = []                  # the most recent PLAY['history_cap'] calls (what models are fit on)
+        self.mind: list = []                     # the most recent MIND['cap'] simulated calls (imagined, dreamed)
         self.calls: Counter = Counter()           # calls per primitive over the whole run
         if self.path.exists():
             self.add(load(self.path))
+        if self.mind_path.exists():
+            self.add_mind(load(self.mind_path), write=False)
         self.n = 0
+
+    def add_mind(self, recs: list, write: bool = True) -> None:
+        """Simulated calls (imagine, dream): appended to mind.jsonl and kept while among the latest MIND['cap']."""
+        if write and recs:
+            with open(self.mind_path, "a") as f:
+                for r in recs:
+                    f.write(json.dumps(r) + "\n")
+        self.mind += recs
+        del self.mind[:-MIND["cap"]]
+
+    def fit_records(self) -> list:
+        """What the models are fitted on: the executed calls, and the simulated ones (weighted, MIND)."""
+        return self.history + (self.mind if MIND["enabled"] else [])
 
     def add(self, recs: list) -> None:
         """New calls (already written to play.jsonl): counted, and kept while among the latest history_cap."""
@@ -286,7 +305,7 @@ class Player:
         lib = [p["target"] for p in json.loads((self.run / "primitives.json").read_text())
                if (self.run / f"prim_{p['target']}" / "archive.npz").exists()]
         version = library_version(self.run)
-        tasks = [{"run": str(self.run), "version": version, "scene": self.scene, "history": self.history,
+        tasks = [{"run": str(self.run), "version": version, "scene": self.scene, "history": self.fit_records(),
                   "seed": task_seed(self.seed + 7, self.n * 1000 + k)} for k in range(n)]
         self.n += 1
         outs = pool.map("bep.play.play:episode", tasks)

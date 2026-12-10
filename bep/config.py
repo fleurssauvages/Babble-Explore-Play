@@ -66,7 +66,9 @@ EXPLORE = dict(
     # proposal arms: the backward operators, plus "dir" (step the solved node closest to a start state toward
     # it).  Arms are chosen by a bandit on their yield: new solved nodes per simulated second (+ realisation
     # cost), with a floor so that every arm keeps being tried.
-    ops=("XY", "EX", "rot", "grip", "rel", "joint", "swap", "dir"),
+    ops=("XY", "EX", "rot", "grip", "rel", "joint", "swap", "dir", "fwd"),
+    fwd_commands=4,                  # forward arm: babble commands from a start state (the scene settles after each)
+    fwd_settle_s=0.3,                # ... for this long
     arm_floor=0.04, arm_window=60, arm_prior=(1.0, 4.0),   # floor probability; recent tests per arm; prior
                                      # (successes, cost in seconds) of every arm
     realize_cost_s=0.3,              # charged per test for the Hand-of-God realisation (seconds of simulation)
@@ -86,6 +88,9 @@ EXPLORE = dict(
     # resting flat or side by side, and a firm grip, stay)
     robust_trials=4, robust_tilt=0.15, robust_settle_s=0.5,
     chain_p=1.0,                     # a chained primitive starts where the earlier ones end (composition)
+    composed_p=0.25,                 # ... or (before that) from a scene the dreams composed (bep.brain.mind)
+    table_goal=True,                 # object-object relations that can hold with the table are also explored with the
+    table_p=0.4,                     # table as Y, from X resting on another body (a share table_p of the starts)
     exec_timeout_s=12.0,             # simulated seconds per executor test
     goal_share=0.33,                 # new goal states are added only while goals are < this share of the rest
     settle_s=0.3,
@@ -195,6 +200,22 @@ PLAY = dict(
                                      # preconditions at sleep (bep.play.schemas), are fitted on
 )
 
+# ------------------------------------------------------------------ ALGORITHM: imagine and dream (bep.brain.mind)
+# Calls run in a simulated copy rather than in play's world: imagine (an activity, during epochs) from composed
+# scenes, dream (at sleep) from remembered starts.  Their records (mind.jsonl) are tagged by source and weighted
+# below play's executed calls in every model fit; competences and held-out checks use executed calls only.
+MIND = dict(
+    enabled=True,                    # learn --mind off: the previous imagine activity, no dream (the baseline)
+    weight=dict(imagined=0.5, dreamed=0.5, relabeled=0.5),    # a simulated call counts as this share of a real one
+    cap=4000,                        # the most recent simulated records fitted on (as PLAY['history_cap'])
+    compose_p=0.7,                   # imagine starts from a composed scene this often (else a random layout)
+    compose_tries=12,                # compositions tried per scene before falling back to a random layout
+    compose_settle_s=0.5,            # a composed scene must keep its relations, at rest, after this long
+    dream_states=2,                  # remembered starts replayed per pool worker at each sleep (failures first)
+    dream_alternatives=3,            # other calls tried from each remembered start (counterfactuals)
+    scenes_cap=200,                  # composed scenes kept from dreams for the next epochs' imagine blocks
+)
+
 
 
 
@@ -224,7 +245,7 @@ BABBLE = dict(
     schema_p=0.3,                # share of the restarts from states the schemas reached (once there are schemas)
     block=512,                   # probes per babble block
     max_probes=30000,            # the event store keeps the most recent probes (memory over long runs)
-    min_probes=3000,             # probes before the first relations are read
+    min_probes=1024,             # probes before the first relations are read (2 blocks: epoch 0 also explores and plays)
 )
 EVENTS = dict(
     follow_frac=0.5,             # X follows: it moved >= follow_frac of the hand's displacement, along it

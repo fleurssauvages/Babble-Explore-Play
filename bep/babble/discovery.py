@@ -74,14 +74,15 @@ def read_vocabulary(ev: Events, out: Path, scene: dict, old: RelationSet | None 
     save_probes(ev, out / "probes.npz")
     R, report = relations_from_events(ev, old)
     R.save(out / "relations_all")
-    (out / "learning.json").write_text(json.dumps({"scene": scene["name"], "pairs": scene["pairs"]}, indent=1))
+    (out / "learning.json").write_text(json.dumps({"scene": scene["name"], "pairs": scene["pairs"],
+                                                   "explore_world": "scene"}, indent=1))   # archives hold scene states
     prims = choose_primitives(R, str(out / "probes.npz")) if len(R) else []
     vocabulary = vocabulary_of(R, prims)
     while prims and check_goals:                        # keep primitives whose goal states can be reproduced
         viable = []
         for p in prims:
             prim = DiscoveredPrimitive(primitive_relations(vocabulary, p["target"]), p["target"], kinds=p["kinds"],
-                                       probes=out / "probes.npz")
+                                       probes=out / "probes.npz", scene=scene["name"])
             try:
                 seed_goals(Archive(), prim, np.random.default_rng(0), limit=1)
             except NoGoalSeed:

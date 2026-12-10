@@ -1,4 +1,4 @@
-"""Hand of God for two bodies (roles X = A, Y = B) and the hand E.
+"""Hand of God for two bodies (roles X = A, Y = B) and the hand E, in the learning scene's world.
 
 Each role is a free body of some shape or the moving part of a fixture.  There is no
 intended contact mode: the configuration is placed, settled under gravity with the given
@@ -8,6 +8,11 @@ Placement rule (the same for every pairing): a fixture's base stands at the cont
 its joint is set to the configuration's normalised value; a free Y stands on the table at
 the context pose; a free X is placed relative to Y's frame (``pXY``); a free Y paired with a
 fixture X is placed so that X relative to Y is ``pXY``.  The hand is placed relative to X.
+
+In a scene (``world``), the roles are the scene's bodies A and B and every other body is a bystander: it stays
+where a backdrop state (the parent node's, a recorded scene) has it unless it would overlap a role or the hand
+(a body under X stays under it) or it rested on a role that moved; else it is laid on the table apart from them
+(with whatever rests on it).
 
 ``precheck`` runs the purely geometric tests without simulating, so proposals can be
 resampled cheaply; ``realize`` simulates the settle and rejects IK failures, contact
@@ -59,6 +64,8 @@ class GConfig:
     virtual_y: bool = False  # Y is a virtual reference on the table at the context pose (X placed relative to it)
     tilt_x: np.ndarray | None = None           # body rotations relative to their own yaw frames
     tilt_y: np.ndarray | None = None
+    backdrop: tuple | None = None              # a scene state (state, ctrl) this configuration was read from, exact
+    ctx: np.ndarray | None = None              # ... and its context (where Y, or its table spot, stood)
 
     def copy(self) -> "GConfig":
         return replace(self, pXY=np.array(self.pXY, float), pEX=np.array(self.pEX, float),
@@ -172,12 +179,86 @@ def precheck(cfg: GConfig, ctx) -> str | None:
     return None
 
 
-def realize(cfg: GConfig, ctx, *, q_hint=None, settle_s: float = 0.15, check_speed: bool = True):
-    """Return (env, state, ctrl, pair-view sensors) or a failure string."""
+def role_names(env, cfg: GConfig) -> list[str]:
+    """The scene bodies playing roles: X (A), and Y (B) unless Y is virtual or a table spot."""
+    roles = ["A"]
+    if not cfg.virtual_y and not cfg.park and cfg.pair[1] != "spot" and "B" in env.cubes:
+        roles.append("B")
+    return roles
+
+
+def lay_bystanders(env, roles, rng, backdrop=None, *, clearance: float = 0.03) -> bool:
+    """Every free body that plays no role: where ``backdrop`` (a state of env) has it unless it would overlap a
+    role or the hand where they are now (in 3-D: a body under a role stays under it), or it rested on a role
+    that moved; else laid on the table apart from them (a body resting on one that is moved is moved too).
+    False when nothing fits."""
+    from .scenes import table_spot_fn
+    d = env.data
+    others = [n for n in env.free if n not in roles]
+    if not others:
+        return True
+    half = {n: np.asarray(env.shape(n).half, float) for n in env.free}
+    radius = {n: float(np.hypot(*half[n][:2])) for n in env.free}
+    mujoco.mj_kinematics(env.model, d)
+    pinch, _ = env.hand_pose()
+    new = {n: d.qpos[env.cube_qadr[n]:env.cube_qadr[n] + 3].copy() for n in roles}
+    keep = set()
+    if backdrop is not None:
+        scratch = getattr(env, "_backdrop", None)
+        if scratch is None:
+            scratch = env._backdrop = mujoco.MjData(env.model)
+        env.set_state(backdrop[0], backdrop[1], data=scratch)
+        old = {n: scratch.qpos[env.cube_qadr[n]:env.cube_qadr[n] + 7].copy() for n in env.free}
+
+        def over(a, pa, b, pb, slack=0.0):               # footprints overlap (xy) and heights overlap (z)
+            return (np.linalg.norm(pa[:2] - pb[:2]) < radius[a] + radius[b] + slack
+                    and abs(pa[2] - pb[2]) < half[a][2] + half[b][2] - 0.002)
+
+        def rests_on(a, b):                              # a stood on b in the backdrop
+            return (np.linalg.norm(old[a][:2] - old[b][:2]) < radius[a] + radius[b]
+                    and old[a][2] > old[b][2] + 0.5 * (half[a][2] + half[b][2]))
+        moved = {r for r in roles if np.linalg.norm(new[r] - old[r][:3]) > 0.002}
+        keep = {n for n in others
+                if not any(over(n, old[n], r, new[r], clearance) for r in roles)
+                and not (np.linalg.norm(old[n][:2] - pinch[:2]) < radius[n] + 0.04
+                         and pinch[2] < old[n][2] + half[n][2] + 0.02)
+                and not any(rests_on(n, r) for r in moved)}
+        changed = True
+        while changed:                                   # a body resting on one that moves moves too
+            changed = False
+            for n in sorted(keep):
+                if any(rests_on(n, o) for o in others if o not in keep):
+                    keep.discard(n)
+                    changed = True
+        for n in keep:
+            a, v = env.cube_qadr[n], env.cube_dadr[n]
+            d.qpos[a:a + 7] = old[n]
+            d.qvel[v:v + 6] = 0.0
+    taken = [(new[n][:2], radius[n]) for n in roles] + [(pinch[:2].copy(), 0.05)]
+    taken += [(d.qpos[env.cube_qadr[n]:env.cube_qadr[n] + 2].copy(), radius[n]) for n in keep]
+    spot = table_spot_fn(env)
+    for n in others:
+        if n in keep:
+            continue
+        for _ in range(200):
+            p = np.array(spot(rng))
+            if all(np.linalg.norm(p - q) > radius[n] + r + clearance for q, r in taken):
+                break
+        else:
+            return False
+        env.place(n, float(p[0]), float(p[1]), env.shape(n).sample_yaw(rng))
+        taken.append((p, radius[n]))
+    return True
+
+
+def realize(cfg: GConfig, ctx, *, q_hint=None, settle_s: float = 0.15, check_speed: bool = True, world=None,
+            backdrop=None, rng=None):
+    """Return (env, state, ctrl, pair-view sensors) or a failure string.  ``world``: the scene to realise cfg in
+    (default: the two-body world of cfg's kinds), its other bodies placed from ``backdrop`` (lay_bystanders)."""
     why = precheck(cfg, ctx)
     if why:
         return why
-    env = pair_world(*cfg.pair)
+    env = world if world is not None else pair_world(*cfg.pair)
     d, m = env.data, env.model
     mujoco.mj_resetData(m, d)
     pA, yawA = _place(env, cfg, ctx)
@@ -200,6 +281,9 @@ def realize(cfg: GConfig, ctx, *, q_hint=None, settle_s: float = 0.15, check_spe
         d.ctrl[:7] = q
     d.qpos[env.finger_qadr] = float(np.clip(cfg.width, 0.0, GRIP_MAX)) / 2
     d.ctrl[env.gi] = cfg.grip_ctrl()
+    if world is not None and not lay_bystanders(env, role_names(env, cfg),
+                                                rng if rng is not None else np.random.default_rng(), backdrop):
+        return "crowded"
     mujoco.mj_forward(m, d)
     if env.bad_penetration(d):
         return "penetration"
@@ -208,6 +292,9 @@ def realize(cfg: GConfig, ctx, *, q_hint=None, settle_s: float = 0.15, check_spe
     if check_speed:
         speeds = (np.linalg.norm(view[VIEW_S.A_vel]), np.linalg.norm(view[VIEW_S.B_vel]))
         if any(speed / kind_shape(kind).length > _UNSETTLED for speed, kind in zip(speeds, cfg.pair)):
+            return "unsettled"
+        if world is not None and any(np.linalg.norm(d.qvel[env.cube_dadr[n]:env.cube_dadr[n] + 3])
+                                     / env.shape(n).length > _UNSETTLED for n in env.free):
             return "unsettled"
     d.time = 0.0
     return env, env.get_state(d), d.ctrl.copy(), view

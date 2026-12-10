@@ -28,6 +28,16 @@ decide the resulting mode:
 The roles' kinds (which shapes / fixtures) are those the target relation was observed with in
 the probe.  A context ``ctx`` = (x, y, yaw of the anchor, kind of X, kind of Y) fixes where and
 with which bodies a configuration is realised.
+
+The table as Y: in a scene, an object-object relation that can hold with the table under X (its face of Y
+accepts the table's top) is also explored with a table spot as Y (training pair (X kind, "spot")): its goal is
+X resting on the table (anywhere, the hand let go), and its starts are states where X rests on another body
+(the relation's own end states, scenes composed by dreams).  Both contexts share the primitive's graph; how X
+gets to the table (carried, pushed off, toppled) is whatever validates fastest.
+
+Worlds: a primitive learned in a scene (``scene``, the learning's) is explored there, the roles X and Y being the
+scene's bodies A and B and the other bodies bystanders (bep.world.hog.lay_bystanders); its archived states are
+the scene's.  Without a scene (earlier learnings), the two-body world of the pair's kinds.
 """
 from __future__ import annotations
 
@@ -42,7 +52,8 @@ from ..world.env import HOME_Q
 from ..world.env import ee_down_rot, yaw_rot
 from ..world.geometry import characteristic_length, hand_from_axis, mat_rotvec, quat_to_mat, rotvec_mat
 from ..world.hog import GRIP_CLOSE, GRIP_HOLD, GRIP_OPEN, TRAIN_REGION, GConfig, precheck, realize, teleport_ik
-from ..world.objects import FIXTURES, LEGACY_TYPES, TYPES, VIEW_S, Spot, is_fixture, kind_shape, pair_world, swap_view
+from ..world.objects import (FIXTURES, HAND_HOME, LEGACY_TYPES, TYPES, VIEW_S, Spot, is_fixture, kind_shape, pair_world,
+                             swap_view)
 from ..world.relations import (CC, CLOSING, FACE_ANY, FACE_NAMES, HC, SC, Z_AXIS, Z_OPEN, Z_PEX, Z_QX, Z_QY, RelationSet,
                                axis_code,
                                cc_features, hc_features, joint_norm, pair_features, relational_z,
@@ -119,8 +130,10 @@ def base_spot(env, n) -> Spot:
 
 class DiscoveredPrimitive:
     def __init__(self, relations: RelationSet, target: str, *, kinds: tuple | None = None,
-                 probes: str | None = None, steps: dict | None = None) -> None:
+                 probes: str | None = None, steps: dict | None = None, scene: str | None = None) -> None:
         self.R = relations
+        self.scene = scene                        # the learning scene its states live in (None: pair worlds)
+        self.composed: list = []                  # scenes composed by the learning's dreams (start states)
         self.target = target                      # the primitive's key
         self.goal_rel = target                    # the relation it makes
         r = relations.get(self.goal_rel)
@@ -154,6 +167,8 @@ class DiscoveredPrimitive:
             self.training_pairs = tuple(sorted({self.kinds} | {
                 p for p in pairs if not any(is_fixture(k) for k in p)
                 and (p if self.kind == CC else (p[0], "")) in roles}))
+        if self.table_goal:
+            self.training_pairs = tuple(sorted(set(self.training_pairs) | {(self.kinds[0], "spot")}))
         self.chain: list = []                     # (pair of kinds, end states, controls) from earlier primitives
         self.metric: dict = {}                    # mode -> learned distance weights (default: W)
         self.pools = self._member_pools() if self.probes is not None else {}
@@ -170,6 +185,56 @@ class DiscoveredPrimitive:
                 del _DERIVED[old]                            # an earlier vocabulary of the same probe
             _DERIVED[k] = fn()
         return _DERIVED[k]
+
+    @property
+    def table_goal(self) -> bool:
+        """Also explored with the table as Y (see the module's docstring)."""
+        return (self.scene is not None and EXPLORE["table_goal"] and self.kind == CC and not self.y_spot
+                and not self.x_is_part and not self.y_is_part
+                and self.rel_target.faces[1] in (FACE_ANY, FACE_NAMES.index("+z")))
+
+    def world(self, pair=None, body: str | None = None):
+        """The world configurations are realised and archived states restored in: the learning scene (its
+        bodies A and B in the roles), else the two-body world of ``pair``'s kinds."""
+        if self.scene is not None:
+            from ..world.scenes import scene_world
+            return scene_world(self.scene, body)
+        return pair_world(*(pair or self.kinds), body=body)
+
+    def world_of(self, ctx, body: str | None = None):
+        return self.world(ctx_pair(ctx), body)
+
+    def relabel(self, state, ctrl, x: str, target):
+        """A scene state with the call's bodies in the roles: x's pose and motion moved to A, the target's to B
+        (and theirs to where x and the target were); None when the roles' kinds differ or the state is not of
+        this scene."""
+        if self.scene is None:
+            return None
+        env = self.world(body="float")
+        if np.size(state) != env.nstate or x not in env.free:
+            return None
+        names = {x: "A"}
+        if self.kind == CC and isinstance(target, str) and target in env.free:
+            names[target] = "B"
+        if any(env.kinds.get(a) != env.kinds.get(b) for a, b in names.items()):
+            return None
+        where = {n: n for n in env.free}                 # body -> the name whose slot it takes
+        for a, b in names.items():
+            other = next(k for k, v in where.items() if v == b)
+            where[other], where[a] = where[a], b
+        scratch = getattr(env, "_relabel", None)
+        if scratch is None:
+            scratch = env._relabel = mujoco.MjData(env.model)
+        env.set_state(state, ctrl, data=scratch)
+        qpos, qvel = scratch.qpos.copy(), scratch.qvel.copy()
+        for src, dst in where.items():
+            a, b = env.cube_qadr[dst], env.cube_qadr[src]
+            qpos[a:a + 7] = scratch.qpos[b:b + 7]
+            a, b = env.cube_dadr[dst], env.cube_dadr[src]
+            qvel[a:a + 6] = scratch.qvel[b:b + 6]
+        scratch.qpos[:], scratch.qvel[:] = qpos, qvel
+        mujoco.mj_forward(env.model, scratch)
+        return env.get_state(scratch), np.array(ctrl, float)
 
     def oriented(self, key: str = "s2"):
         """Probe rest states in both role orders: (views, pairs of kinds) with the swapped copies appended."""
@@ -259,11 +324,14 @@ class DiscoveredPrimitive:
         """State and hand-object primitives have no second body: Y is a virtual reference."""
         return self.kind != CC
 
-    def reference(self, env, x="A", target="B"):
-        """Y's role: the target body; for a state primitive the virtual spot at X's base; for a hand-object
-        primitive a virtual spot on the table under X (only whether X touches its support is used: the pair view
-        reads "touches the table" as "touches the table or another body", ObjWorld.support_spec)."""
+    def reference(self, env, x="A", target=None):
+        """Y's role: the target body (None: the world's current Y, body B or a table spot, ``env.ref``); for a
+        state primitive the virtual spot at X's base; for a hand-object primitive a virtual spot on the table under
+        X (only whether X touches its support is used: the pair view reads "touches the table" as "touches the
+        table or another body", ObjWorld.support_spec)."""
         if self.kind == CC:
+            if target is None:
+                return getattr(env, "ref", "B")
             if isinstance(target, str) and target not in getattr(env, "cubes", [target]):
                 return getattr(env, "ref", target)      # single-body world: the virtual reference
             return target
@@ -279,7 +347,7 @@ class DiscoveredPrimitive:
     def role_pair(self, env, x: str, target) -> tuple[str, str]:
         return env.kinds[x], env.kinds[target] if isinstance(target, str) else "spot"
 
-    def rel(self, env, sens, S=None, x="A", target="B"):
+    def rel(self, env, sens, S=None, x="A", target=None):
         """Relational quantities from raw sensors (pair view of x and its reference), or from a view (S)."""
         if S is None:
             sens, S = env.pair_view(sens, x, self.reference(env, x, target)), VIEW_S
@@ -363,13 +431,15 @@ class DiscoveredPrimitive:
     def precheck(self, cfg: GConfig, ctx) -> bool:
         return precheck(cfg, ctx) is None
 
-    def realize(self, env, cfg: GConfig, ctx, q_hint=None):
-        """Realise cfg in the pair world of ctx's kinds (``env`` is ignored, kept for the baseline API)."""
+    def realize(self, env, cfg: GConfig, ctx, q_hint=None, backdrop=None, rng=None):
+        """Realise cfg in the primitive's world (``env`` is ignored, kept for the baseline API); in a scene, the
+        bystanders from ``backdrop`` (a state of it) where they stand clear (bep.world.hog.lay_bystanders)."""
         cfg = cfg.copy()
         cfg.pair = ctx_pair(ctx)
         cfg.park = self.virtual_y
         cfg.virtual_y = self.virtual_y
-        r = realize(cfg, ctx, q_hint=q_hint, settle_s=EXPLORE["settle_s"])
+        scene = self.world_of(ctx) if self.scene is not None else None
+        r = realize(cfg, ctx, q_hint=q_hint, settle_s=EXPLORE["settle_s"], world=scene, backdrop=backdrop, rng=rng)
         if isinstance(r, str):
             return r
         env, state, ctrl, _ = r
@@ -383,7 +453,7 @@ class DiscoveredPrimitive:
         a few directions (the table tilted a little), the commands held; the goal must still hold with what
         the hand leaves alone at rest, in every trial."""
         from ..world.objects import at_rest
-        env = pair_world(*ctx_pair(ctx))
+        env = self.world_of(ctx)
         g0 = env.model.opt.gravity.copy()
         n_settle = max(1, int(round(EXPLORE["robust_settle_s"] / env.model.opt.timestep)))
         n, tilt = EXPLORE["robust_trials"], EXPLORE["robust_tilt"]
@@ -437,13 +507,13 @@ class DiscoveredPrimitive:
                        float(z[Z_QY]))
 
     def node_cfg(self, nd) -> GConfig:
-        """An archived node's configuration, read in a scratch copy of the pair world's data (the world itself
+        """An archived node's configuration, read in a scratch copy of its world's data (the world itself
         may be running a call: restoring into it would teleport its bodies)."""
         pair = ctx_pair(nd.B_pose)
         # Archives produced by bep.learn store floating-hand states even when the solver drives the arm.
-        env = pair_world(*pair, body="float")
+        env = self.world(pair, body="float")
         if env.nstate != nd.state.size:
-            env = pair_world(*pair, body="robot")
+            env = self.world(pair, body="robot")
         scratch = getattr(env, "_scratch", None)
         if scratch is None:
             scratch = env._scratch = mujoco.MjData(env.model)
@@ -567,8 +637,9 @@ class DiscoveredPrimitive:
     def _start_from_end(self, rng):
         """A start state: an end state of an earlier primitive's executed call, as it is (the hand, its grip,
         the body it holds), with this primitive's own Y placed on the table relative to X as in a probe rest
-        state (object-object primitives with a free Y)."""
-        env = pair_world(*self.kinds)
+        state (object-object primitives with a free Y; in a scene, the bystanders moved out of its way)."""
+        env = self.world()
+        env.ref = "B"
         for _ in range(100):
             source, S, C = self.chain[int(rng.integers(len(self.chain)))]
             k = int(rng.integers(len(S)))
@@ -585,6 +656,10 @@ class DiscoveredPrimitive:
                 if not (TRAIN_REGION.x[0] - 0.1 < pB[0] < TRAIN_REGION.x[1] + 0.1 and abs(pB[1]) < 0.3):
                     continue
                 env.place("B", float(pB[0]), float(pB[1]), yawB)
+                if self.scene is not None:
+                    from ..world.hog import lay_bystanders
+                    if not lay_bystanders(env, ["A", "B"], rng, (env.get_state(), env.data.ctrl.copy())):
+                        continue
                 mujoco.mj_forward(env.model, env.data)
                 if env.bad_penetration():
                     continue
@@ -593,11 +668,50 @@ class DiscoveredPrimitive:
             return self.cfg_from_view(view, env.data.ctrl, self.kinds), env, rel["z"], rel["mode"]
         raise RuntimeError("no start state from the earlier primitives' end states")
 
+    def _stacked_start(self, rng):
+        """A start with the table as Y: a state where X (A) rests on another body (an end state of the chained
+        primitives, or a scene composed by dreams, the hand at home), the table spot under X's support within
+        reach; None when none is at hand.  The configuration carries the state and the spot (exact restarts)."""
+        from ..world.scenes import table_spot_fn
+        env = self.world()
+        sources = [(None, S, C) for _, S, C in self.chain] + \
+            [(sc, None, None) for sc in self.composed if np.size(sc["state"]) == env.nstate]
+        if not sources:
+            return None
+        spot_fn = table_spot_fn(env)
+        for _ in range(30):
+            sc, S, C = sources[int(rng.integers(len(sources)))]
+            if sc is not None:
+                env.set_state(sc["state"], sc["ctrl"])
+                if env.floating:
+                    env.set_hand(*HAND_HOME)
+                env.turn_home_hand(rng)
+                env.data.ctrl[env.gi] = 255.0
+            else:
+                k = int(rng.integers(len(S)))
+                env.set_state(S[k], C[k])
+            mujoco.mj_forward(env.model, env.data)
+            sens = env.sensors()
+            pA, hA = sens[env.sidx["A_pos"]], env.shape("A").half
+            top = env.support_top(pA, hA, sens)
+            if top <= 0.0 or pA[2] - hA[2] - top > 0.01:      # X does not rest on another body
+                continue
+            sx, sy, *_ = spot_fn(rng)
+            ctx = np.r_[sx, sy, rng.uniform(-np.pi, np.pi), TYPES.index(self.kinds[0]), TYPES.index("spot")]
+            set_reference(env, ctx)
+            rel = self.rel(env, sens)
+            if bool(self.is_goal(rel)) or int(rel["raw_mode"]) & self.carry_mask:   # (on the table, or held)
+                continue
+            cfg = self.cfg_from_view(env.pair_view(sens, "A", env.ref), env.data.ctrl, (self.kinds[0], "spot"))
+            cfg.backdrop, cfg.ctx = (env.get_state(), env.data.ctrl.copy()), ctx
+            return cfg, env, rel["z"], rel["mode"]
+        return None
+
     def _set_end_state(self, env, source_pair, state, ctrl) -> bool:
         """Put an end state (saved on the learning's body, the floating hand) into ``env``: as it is on the same
         body; on the robot the Hand-of-God way, same bodies, finger opening and grip, the arm teleported by IK
         to the same hand pose (False if the arm cannot take it)."""
-        src = pair_world(*source_pair, body="float")
+        src = self.world(tuple(source_pair), body="float")
         if env is src:
             env.set_state(state, ctrl)
             return True
@@ -648,19 +762,38 @@ class DiscoveredPrimitive:
         return np.nonzero(ok)[0]
 
     def sample_start(self, rng, chain: bool | None = None):
-        """A start configuration: with probability chain_p (when earlier primitives exist), an end state of one of
-        their executed calls (``_start_from_end``); otherwise the hand at home and the roles as in a probe rest
-        state in which the target does not hold.
+        """A start configuration: with probability composed_p (in a scene, once dreams composed some), a scene
+        recombined from memory with the hand at home; else with probability chain_p (when earlier primitives
+        exist), an end state of one of their executed calls (``_start_from_end``); otherwise the hand at home and
+        the roles as in a probe rest state in which the target does not hold.
         Returns (cfg, pair world, z, mode)."""
         from ..world.hog import _place
         if self.probes is None:
             raise RuntimeError("probe data needed for start states")
         if not hasattr(self, "_start_rows"):
             self._start_rows = self._start_rows_of()
+        pair = self.kinds
+        env = self.world()
+        if self.table_goal and chain is None and rng.random() < EXPLORE["table_p"]:
+            got = self._stacked_start(rng)                   # the table as Y, X on another body
+            if got is not None:
+                return got
+        if self.composed and chain is None and rng.random() < EXPLORE["composed_p"]:
+            sc = self.composed[int(rng.integers(len(self.composed)))]
+            if np.size(sc["state"]) == env.nstate:           # a scene recombined by a dream, the hand at home
+                env.set_state(sc["state"], sc["ctrl"])
+                env.ref = "B"
+                if env.floating:
+                    env.set_hand(*HAND_HOME)
+                env.turn_home_hand(rng)
+                env.data.ctrl[env.gi] = 255.0
+                mujoco.mj_forward(env.model, env.data)
+                if not env.bad_penetration():
+                    rel = self.rel(env, env.sensors())
+                    view = env.pair_view(env.sensors(), "A", self.reference(env))
+                    return self.cfg_from_view(view, env.data.ctrl, pair), env, rel["z"], rel["mode"]
         if self.chain and (rng.random() < EXPLORE["chain_p"] if chain is None else chain):
             return self._start_from_end(rng)                # where an earlier primitive actually ended
-        pair = self.kinds
-        env = pair_world(*pair)
         ctx = self.sample_ctx(rng, pair)
         if self.kind == HC and not self.x_is_part:          # X resting on the table under the reference
             sx = kind_shape(pair[0])
@@ -675,6 +808,9 @@ class DiscoveredPrimitive:
         env.reset_robot()                                   # the hand (or the arm) at home, fingers open
         env.turn_home_hand(rng)                             # ... turned by a random yaw (floating hand)
         _place(env, cfg, ctx)
+        if self.scene is not None:
+            from ..world.hog import lay_bystanders, role_names
+            lay_bystanders(env, role_names(env, cfg), rng)
         mujoco.mj_forward(env.model, d)
         rel = self.rel(env, env.sensors())
         view = env.pair_view(env.sensors(), "A", self.reference(env))
@@ -682,15 +818,17 @@ class DiscoveredPrimitive:
 
 
 def set_reference(env, ctx) -> None:
-    """A virtual table spot as Y (pair kind "spot") stands at the context pose: make it the world's reference."""
+    """The world's Y: a virtual table spot standing at the context pose (pair kind "spot"), else body B."""
     if ctx_pair(ctx)[1] == "spot":
         env.ref = Spot(float(ctx[0]), float(ctx[1]), float(ctx[2]))
+    else:
+        env.ref = "B"
 
 
 def restore(env, state, ctrl, ctx):
-    """Set a pair world to an archived state; fixture bases (model-level poses) come from the context."""
+    """Set a world to an archived state; in a pair world, fixture bases (model-level poses) come from the context."""
     for role, k in zip(("A", "B"), ctx_pair(ctx)):
-        if is_fixture(k):
+        if is_fixture(k) and role in getattr(env, "fixtures", {}):
             env.place_fixture(role, *ctx[:3])
     set_reference(env, ctx)
     env.set_state(state, ctrl)

@@ -30,7 +30,7 @@ from scipy.special import expit
 
 from .effect import EffectModel, load, role
 from ..babble.events import FLAGS
-from ..config import PLAY, SCHEMA
+from ..config import MIND, PLAY, SCHEMA
 
 
 # ------------------------------------------------------------------ indicators of a call's context
@@ -53,20 +53,24 @@ def entropy(p: float) -> float:
 
 
 def best_split(recs: list[dict]) -> dict | None:
-    """The indicator with the largest information gain about success (both sides >= split_min calls)."""
+    """The indicator with the largest information gain about success (both sides >= split_min calls).  Records
+    count by their "weight" (simulated calls of imagine and dream less than executed ones)."""
     y = np.array([r["success"] for r in recs], float)
-    if len(y) < SCHEMA["min_calls"] or y.min() == y.max():
+    w = np.array([float(r.get("weight", 1.0)) for r in recs])
+    if w.sum() < SCHEMA["min_calls"] or y.min() == y.max():
         return None
-    H = entropy(y.mean())
+    H = entropy(np.average(y, weights=w))
     ind = [indicators(r) for r in recs]
     cand = Counter(i for s in ind for i in s)
     best = None
     for name, n in cand.items():
         has = np.array([name in s for s in ind])
-        if has.sum() < SCHEMA["split_min"] or (~has).sum() < SCHEMA["split_min"]:
+        n1, n0 = w[has].sum(), w[~has].sum()
+        if n1 < SCHEMA["split_min"] or n0 < SCHEMA["split_min"]:
             continue
-        p1, p0 = y[has].mean(), y[~has].mean()
-        gain = H - (has.mean() * entropy(p1) + (1 - has.mean()) * entropy(p0))
+        p1, p0 = np.average(y[has], weights=w[has]), np.average(y[~has], weights=w[~has])
+        share = n1 / (n1 + n0)
+        gain = H - (share * entropy(p1) + (1 - share) * entropy(p0))
         if best is None or gain > best["gain"]:
             best = {"indicator": name, "gain": round(float(gain), 4), "p_with": round(float(p1), 3),
                     "p_without": round(float(p0), 3), "n_with": int(has.sum()), "n_without": int((~has).sum())}
@@ -119,13 +123,14 @@ class Precondition:
     def __init__(self):
         self.st = None
 
-    def fit(self, X: np.ndarray, y: np.ndarray, seed: int = 0) -> "Precondition":
+    def fit(self, X: np.ndarray, y: np.ndarray, seed: int = 0, w: np.ndarray | None = None) -> "Precondition":
         import torch
         torch.set_num_threads(4)
         rng = np.random.default_rng(seed)
         self.mu, self.sd = X.mean(0), X.std(0) + 1e-6
         Xn = torch.tensor((X - self.mu) / self.sd, dtype=torch.float32)
         Y = torch.tensor(y, dtype=torch.float32)
+        Wt = torch.tensor(np.ones(len(y)) if w is None else np.asarray(w, float), dtype=torch.float32)
         E, h, d = SCHEMA["ensemble"], SCHEMA["hidden"], X.shape[1]
         g = torch.Generator().manual_seed(seed)
         W1 = (torch.randn(E, d, h, generator=g) * (2 / d) ** 0.5).requires_grad_()
@@ -135,9 +140,10 @@ class Precondition:
         boot = torch.tensor(np.stack([rng.integers(len(y), size=len(y)) for _ in range(E)]))
         opt = torch.optim.Adam([W1, b1, W2, b2], lr=1e-2, weight_decay=1e-3)
         for _ in range(SCHEMA["steps"]):
-            xb, yb = Xn[boot], Y[boot]                                     # (E, N, d), (E, N)
+            xb, yb, wb = Xn[boot], Y[boot], Wt[boot]                       # (E, N, d), (E, N), (E, N)
             logit = (torch.bmm(torch.relu(torch.bmm(xb, W1) + b1), W2) + b2)[..., 0]
-            loss = torch.nn.functional.binary_cross_entropy_with_logits(logit, yb)
+            loss = (torch.nn.functional.binary_cross_entropy_with_logits(logit, yb, reduction="none") * wb).sum() \
+                / wb.sum()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -173,16 +179,18 @@ def _logloss(y, p) -> float:
     return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
 
 
-def evaluate(model_of, recs: list[dict], k: int = 3) -> dict:
+def evaluate(model_of, recs: list[dict], k: int = 3, extra: list | None = None) -> dict:
     """Held-out (k-fold) log-loss of the precondition network, the original effect model's logistic success
-    model, and the base rate."""
+    model, and the base rate, on executed calls ``recs``; ``extra`` (simulated calls, weighted) are added to
+    every training fold, never tested on."""
+    extra = extra or []
     rng = np.random.default_rng(0)
     idx = rng.permutation(len(recs))
     y = np.array([r["success"] for r in recs], float)
     out = {"net": [], "effect": [], "base": []}
     for f in np.array_split(idx, k):
         test = set(f.tolist())
-        tr = [recs[i] for i in idx if i not in test]
+        tr = [recs[i] for i in idx if i not in test] + extra
         te = [recs[i] for i in f]
         if len({r["success"] for r in tr}) < 2:
             continue
@@ -190,7 +198,8 @@ def evaluate(model_of, recs: list[dict], k: int = 3) -> dict:
         Xtr = np.array([features(m, r) for r in tr])
         Xte = np.array([features(m, r) for r in te])
         ytr, yte = np.array([r["success"] for r in tr], float), y[f]
-        pn, _ = Precondition().fit(Xtr, ytr).predict(Xte)
+        wtr = np.array([float(r.get("weight", 1.0)) for r in tr])
+        pn, _ = Precondition().fit(Xtr, ytr, w=wtr).predict(Xte)
         em = model_of().fit(tr)
         from .effect import record_shapes
         pe = []
@@ -199,7 +208,7 @@ def evaluate(model_of, recs: list[dict], k: int = 3) -> dict:
             pe.append(em.p_ok({tuple(i) for i in r["before"]}, r["pose_before"], r["x"], r["target"]))
         out["net"].append(_logloss(yte, pn))
         out["effect"].append(_logloss(yte, np.array(pe)))
-        out["base"].append(_logloss(yte, np.full(len(yte), (ytr.sum() + 1) / (len(ytr) + 2))))
+        out["base"].append(_logloss(yte, np.full(len(yte), ((wtr * ytr).sum() + 1) / (wtr.sum() + 2))))
     return {k: round(float(np.mean(v)), 4) if v else None for k, v in out.items()}
 
 
@@ -221,12 +230,13 @@ class SchemaExtension:
             return {}
         # the latest calls only (as the play models): a schema that improved is not judged by its old failures
         play = [r for r in load(path)[-PLAY["history_cap"]:] if "flags0" in r]
+        mind = [r for r in loop.player.mind if "flags0" in r] if MIND["enabled"] else []   # simulated, weighted
         R = RelationSet.load(loop.out / "relations")
         report, states = {"splits": [], "merged": [], "preconditions": {}}, {}
         targets = {p["target"] for p in loop.prims}
         # merge back variants whose rates no longer differ; drop variants of schemas that disappeared
         for key, v in list(self.variants.items()):
-            recs = [r for r in play if r["primitive"] == v["target"]]
+            recs = [r for r in play + mind if r["primitive"] == v["target"]]
             s = best_split(recs)
             if v["target"] not in targets or s is None or s["indicator"] != v["indicator"] \
                     or s["gain"] < SCHEMA["split_gain"] / 2:
@@ -234,17 +244,20 @@ class SchemaExtension:
                 del self.variants[key]
         for t in sorted(targets):
             recs = [r for r in play if r["primitive"] == t]
-            if len(recs) < SCHEMA["min_calls"] or len({r["success"] for r in recs}) < 2:
+            sim = [r for r in mind if r["primitive"] == t]
+            if len(recs) < SCHEMA["min_calls"] or len({r["success"] for r in recs + sim}) < 2:
                 continue
             model_of = lambda t=t: EffectModel.for_relations(R, t)              # noqa: E731
             m = model_of()
-            X = np.array([features(m, r) for r in recs])
-            y = np.array([r["success"] for r in recs], float)
-            pre = Precondition().fit(X, y)
+            X = np.array([features(m, r) for r in recs + sim])
+            y = np.array([r["success"] for r in recs + sim], float)
+            w = np.array([float(r.get("weight", 1.0)) for r in recs + sim])
+            pre = Precondition().fit(X, y, w=w)
             states[t] = pre.state()
-            report["preconditions"][t] = {"calls": len(recs), "success": round(float(y.mean()), 3),
-                                          "held_out_logloss": evaluate(model_of, recs)}
-            s = best_split(recs)
+            report["preconditions"][t] = {"calls": len(recs), "simulated": len(sim),
+                                          "success": round(float(np.mean([r["success"] for r in recs])), 3),
+                                          "held_out_logloss": evaluate(model_of, recs, extra=sim)}
+            s = best_split(recs + sim)
             if s is not None and s["gain"] >= SCHEMA["split_gain"]:
                 worse = s["p_with"] < s["p_without"]
                 key = f"{t}|{s['indicator']}" if worse else f"{t}|not {s['indicator']}"

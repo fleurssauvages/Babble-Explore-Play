@@ -34,6 +34,16 @@ def learned_kinds(scene: str | Path) -> set | None:
     return set(scene_pairs(SCENES[name])) if name in SCENES else None
 
 
+def learned_scene(scene: str | Path) -> str | None:
+    """The learning scene a learning directory's archives hold states of (explored in the scene), or None
+    (earlier learnings: explored in two-body worlds)."""
+    metadata = Path(scene) / "learning.json"
+    if not metadata.exists():
+        return None
+    info = json.loads(metadata.read_text())
+    return info["scene"] if info.get("explore_world") == "scene" else None
+
+
 def _sig(*paths) -> tuple:
     out = []
     for f in paths:
@@ -82,7 +92,7 @@ def load_library(scene, cache: dict | None = None) -> tuple:
             prim = cache[pkey]
         else:
             prim = DiscoveredPrimitive(primitive_relations(R, p["target"]), p["target"], kinds=tuple(p["kinds"]),
-                                       probes=str(scene / "probes.npz"))
+                                       probes=str(scene / "probes.npz"), scene=learned_scene(scene))
             if cache is not None:
                 cache[pkey] = prim
         prim.roles = {tuple(k) for k in p["roles"]} if "roles" in p else set(prim.observed_roles())
@@ -261,12 +271,15 @@ def load_play(scene, R=None) -> list[dict]:
     ``R``: the merged relation set, whose aliases rename merged relations and drop unused primitives).  Of
     each directory, the latest PLAY['history_cap'] records, as play's own models and the schemas'
     preconditions: a schema that improved during learning is not judged by its early failures."""
-    from ..config import PLAY
+    from ..config import MIND, PLAY
     from ..play.effect import load as _load
-    files = ("play.jsonl",)
 
-    def load(d):
-        return [r for f in files if (Path(d) / f).exists() for r in _load(Path(d) / f)][-PLAY["history_cap"]:]
+    def load(d):                         # executed calls, then the simulated ones (imagine, dream: weighted)
+        d = Path(d)
+        out = _load(d / "play.jsonl")[-PLAY["history_cap"]:] if (d / "play.jsonl").exists() else []
+        if MIND["enabled"] and (d / "mind.jsonl").exists():
+            out += _load(d / "mind.jsonl")[-MIND["cap"]:]
+        return out
     if not isinstance(scene, (list, tuple)) or len(scene) == 1:
         return load(Path(scene[0] if isinstance(scene, (list, tuple)) else scene))
     al = getattr(R, "aliases", {}) if R is not None else {}

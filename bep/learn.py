@@ -38,7 +38,7 @@ from .terminal import ProgressBar, ascii_bar
 from .world.relations import RelationSet
 
 SNAPSHOT = ("relations.json", "relations.npz", "relations_all.json", "relations_all.npz", "probes.npz",
-            "primitives.json", "learning.json", "play.jsonl")
+            "primitives.json", "learning.json", "play.jsonl", "mind.jsonl", "mind_scenes.pkl")
 
 
 def epoch_summary(info: dict, elapsed: float) -> str:
@@ -137,7 +137,8 @@ class Loop:
             self.events, self.prims, self.epoch = saved["events"], saved["prims"], saved["epoch"]
             self.arbiter.hist = saved["arbiter"]
             self.R_all = RelationSet.load(self.out / "relations_all") if self.prims else None
-            self._explorers()
+            if self.prims:                  # stopped before the first schemas: no relations yet, babble resumes
+                self._explorers()
         else:
             self.epoch = 0
 
@@ -166,7 +167,7 @@ class Loop:
                 a.save(folder / "archive.npz")
                 (folder / "remode").touch()               # the nodes' modes are re-read from their states (Explorer.load)
             ex = self.explorers.get(p["target"])
-            keep[p["target"]] = Explorer(self.out, p, self._chain(p), self.seed)
+            keep[p["target"]] = Explorer(self.out, dict(p, scene=self.scene_name), self._chain(p), self.seed)
             if ex is not None:
                 keep[p["target"]].fail_starts = ex.fail_starts
                 keep[p["target"]].fail_infos = getattr(ex, "fail_infos", [None] * len(ex.fail_starts))
@@ -200,12 +201,17 @@ class Loop:
         return acts
 
     def schema_bases(self, n: int) -> list:
-        """Babble restarts from states the schemas reached (their goal states): practising from new skills."""
-        nodes = [(ctx_pair(nd.B_pose), nd.state, nd.ctrl) for ex in self.explorers.values()
+        """Babble restarts from states the schemas reached (their goal states): practising from new skills; and
+        from the scenes the dreams composed (stacks recombined from memory).  A state explored in the scene is
+        restored as it is (pair None), one of a two-body world embedded."""
+        def pair_of(ex, nd):
+            return None if ex.prim.scene is not None else ctx_pair(nd.B_pose)
+        nodes = [(pair_of(ex, nd), nd.state, nd.ctrl) for ex in self.explorers.values()
                  for nd in ex.archive.nodes if nd.goal and ex.prim.kind == "object-object"]
-        nodes += [(ctx_pair(nd.B_pose), nd.state, nd.ctrl) for ex in self.explorers.values()
+        nodes += [(pair_of(ex, nd), nd.state, nd.ctrl) for ex in self.explorers.values()
                   for nd in ex.archive.nodes if nd.goal and ex.prim.kind != "object-object"
                   and ctx_pair(nd.B_pose)[1] != "spot"]
+        nodes += [(None, sc["state"], sc["ctrl"]) for ext in self.extensions for sc in getattr(ext, "scenes", [])]
         if not nodes:
             return []
         pick = self.rng.integers(len(nodes), size=n)
@@ -317,14 +323,28 @@ class Loop:
 
 
 def make_loop(args) -> Loop:
-    """The loop with its sleep-time and activity extensions: the cost-to-go map, the schemas' preconditions
-    (splits and merges), imagination."""
+    """The loop with its sleep-time and activity extensions: the cost-to-go map, dreams (replays of the epoch's
+    calls, before the models are refit), the schemas' preconditions (splits and merges), imagination."""
     from .brain.imagine import ImagineExtension
+    from .brain.mind import DreamExtension
     from .explore.qmap import MapExtension
     from .play.schemas import SchemaExtension
     loop = Loop(Path(args.out), args.scene, args.seed, args.workers)
-    loop.extensions += [MapExtension(), SchemaExtension(), ImagineExtension()]
+    dream = DreamExtension()
+    dream.load(loop)
+    loop.extensions += [MapExtension(), dream, SchemaExtension(), ImagineExtension()]
     return loop
+
+
+def set_mind(on: bool) -> None:
+    """Imagine and dream on or off (off: the previous imagine activity, no dream), in this process and in the
+    pool's workers (BEP_CONFIG, read when they import the configuration)."""
+    import os
+    from .config import MIND
+    MIND["enabled"] = on
+    cfg = json.loads(os.environ.get("BEP_CONFIG", "{}") or "{}")
+    cfg.setdefault("MIND", {})["enabled"] = on
+    os.environ["BEP_CONFIG"] = json.dumps(cfg)
 
 
 def main() -> None:
@@ -334,8 +354,12 @@ def main() -> None:
     ap.add_argument("--out", default=None)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--mind", choices=("on", "off"), default="on",
+                    help="imagine (composed scenes, simulated calls) and dream (replays at sleep); off: the previous "
+                         "imagine activity and no dream")
     args = ap.parse_args()
     args.out = args.out or f"runs/seed{args.seed}"
+    set_mind(args.mind == "on")
     from .world.objects import use_body
     use_body("float")
     loop = make_loop(args)

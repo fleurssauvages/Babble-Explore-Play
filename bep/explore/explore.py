@@ -11,11 +11,18 @@ hand with the Hand-of-God motor (bep.motor.hog_motor).
 * arms: the backward operators (move X, move the hand, turn the hand, change the grip, switch a relation on,
   move a joint, swap shapes) and "dir" (step the solved node closest to a start configuration toward it),
   picked by a bandit on their yield (new solved nodes per simulated second), with a floor,
+* the forward arm "fwd" (Go-Explore's own direction, from the other end): from a start state, a few of babble's
+  motor commands (bep.babble.probe._command), the scene settling after each; when a settled state is the goal or
+  lies in a solved node's epsilon-ball, the start and the settled states before it join the graph, each with the
+  edge of its command.  The same bandit weighs it against the backward arms: neither direction is chosen in
+  advance (backward suits a narrow goal set, forward a narrow start set and a broad goal set),
 * proposals are resampled until the Hand of God's geometric pre-check passes and their relational state is
   not predicted to land on a solved node; step lengths adapt so that validation succeeds in a target band;
   edges are re-validated now and then (Dijkstra prices them by expected time c / p),
 * trajectory states that are physical transients (X moving with no relation holding) are stored with mode
-  -1 and ignored by the field.
+  -1 and ignored by the field,
+* worlds: the learning scene (the roles are its bodies A and B, every other body a bystander that keeps its
+  place in the parent node's state when clear of them, bep.world.hog.lay_bystanders); nodes store scene states.
 
 ``Explorer`` makes the search resumable block by block and closes two loops:
 
@@ -36,15 +43,16 @@ import queue
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
-from ..config import EXPLORE, LOOP, task_seed
-from ..world.objects import pair_world
+from ..config import BABBLE, CONTROL_DT, EXPLORE, LOOP, SUBSTEPS, task_seed
 from ..world.relations import HC, RelationSet
 from .archive import Archive, Node
 from .field import ModeField, field_for, learned_metric, save_field
 from ..motor.hog_motor import hog_validate
-from .primitive import DiscoveredPrimitive, ctx_pair, load_end_states, restore
+from ..world.objects import TYPES, at_rest, kind_shape
+from .primitive import DiscoveredPrimitive, ctx_pair, load_end_states, restore, set_reference
 
 # ------------------------------------------------------------------ the search (worker side and proposals)
 TRANSIENT = -1
@@ -77,12 +85,13 @@ def _test(task: dict) -> dict:
     out = {"parent": task["parent"], "op": task["op"], "arm": task["arm"], "B_pose": task["ctx"], "sim_steps": 0,
            "edge": task.get("edge")}
     pair = ctx_pair(task["ctx"])
+    rng = np.random.default_rng(int(task.get("seed", 0)))
     if task.get("edge") is not None:                     # re-validation of an edge
-        env = pair_world(*pair)
+        env = prim.world(pair)
         restore(env, task["state"], task["ctrl"], task["ctx"])
         rel0 = prim.rel(env, env.sensors())
         return hog_validate(prim, env, rel0, task, out, lambda: env.pair_view(env.sensors(), "A", prim.reference(env)))
-    r = prim.realize(None, task["cfg"], task["ctx"], q_hint=task.get("q_hint"))
+    r = prim.realize(None, task["cfg"], task["ctx"], q_hint=task.get("q_hint"), backdrop=task.get("backdrop"), rng=rng)
     if isinstance(r, str):
         out["status"] = "invalid:" + r
         return out
@@ -95,12 +104,12 @@ def _test(task: dict) -> dict:
         return out
     out.update(state=state, ctrl=ctrl)
     if prim.is_goal(rel0):
-        if not prim.robust(state, ctrl, task["ctx"], np.random.default_rng(int(task.get("seed", 0)))):
+        if not prim.robust(state, ctrl, task["ctx"], rng):
             out["status"] = "invalid:fragile"                # a goal that a nudge undoes is not one to aim at
             return out
         out.update(status="goal", z0=rel0["z"], m0=m0, raw0=int(rel0["raw_mode"]))
         return out
-    env = pair_world(*pair)
+    env = prim.world(pair)
     env.set_state(state, ctrl)
     return hog_validate(prim, env, rel0, task, out, lambda: env.pair_view(env.sensors(), "A", prim.reference(env)))
 
@@ -140,7 +149,7 @@ def seed_goals(archive: Archive, prim, rng, *, limit: int = EXPLORE["n_goal_seed
         holds = holds & (s2[:, VIEW_S.A_art] > 0)
     cand = np.nonzero(holds)[0]
     rng.shuffle(cand)
-    ctrl0 = np.zeros(pair_world(*prim.kinds).model.nu)
+    ctrl0 = np.zeros(prim.world().model.nu)
     ctrl0[-1] = 255.0                                  # the gripper open
     per_pair = Counter()
     share = max(1, int(np.ceil(limit / len(prim.training_pairs))))
@@ -176,7 +185,7 @@ def seed_goals(archive: Archive, prim, rng, *, limit: int = EXPLORE["n_goal_seed
         for ctx in ctxs:
             for grip in (GRIP_OPEN, GRIP_CLOSE):
                 cfg.grip = grip
-                r = prim.realize(None, cfg, ctx)
+                r = prim.realize(None, cfg, ctx, rng=rng)
                 if not isinstance(r, str) and bool(prim.is_goal(r[2])):
                     break
             else:
@@ -190,9 +199,39 @@ def seed_goals(archive: Archive, prim, rng, *, limit: int = EXPLORE["n_goal_seed
         archive.add_node(Node(rel["z"], int(rel["mode"]), state, ctrl, ctx, "goal", -1, goal=True, D=0.0,
                               raw=int(rel["raw_mode"])))
         per_pair[pair] += 1
+    for pair in [p for p in prim.training_pairs if p[1] == "spot" and not prim.y_spot]:
+        _seed_table(archive, prim, rng, pair, s2, pairs, cand, share, ctrl0)
     if not any(nd.goal for nd in archive.nodes):
         raise NoGoalSeed(f"{prim.target} has no reproducible goal state in the probe data")
     archive.dijkstra()
+
+
+def _seed_table(archive, prim, rng, pair, s2, pairs, cand, n, ctrl0) -> None:
+    """Goal states with the table as Y: X resting on the table near the spot, the hand where the probe left it
+    relative to X after letting go of it (the observed goal states' hand, X moved to the table)."""
+    from ..world.hog import GRIP_OPEN
+    from ..world.objects import SPOT
+    sx = kind_shape(pair[0])
+    added = 0
+    for i in list(cand) * 3:
+        if added >= n:
+            break
+        if pairs[i][0] != pair[0]:
+            continue
+        cfg = prim.cfg_from_view(s2[i], ctrl0, pairs[i])
+        cfg.pair = pair
+        cfg.pXY = np.array([rng.uniform(-0.1, 0.1), rng.uniform(-0.1, 0.1), sx.half[2] + SPOT.half[2]])
+        cfg.yawXY, cfg.tilt_x, cfg.tilt_y, cfg.grip = float(rng.uniform(-np.pi, np.pi)), None, None, GRIP_OPEN
+        ctx = prim.sample_ctx(rng, pair)
+        r = prim.realize(None, cfg, ctx, rng=rng)
+        if isinstance(r, str) or not bool(prim.is_goal(r[2])):
+            continue
+        state, ctrl, rel = r
+        if not prim.robust(state, ctrl, ctx, rng):
+            continue
+        archive.add_node(Node(rel["z"], int(rel["mode"]), state, ctrl, ctx, "goal", -1, goal=True, D=0.0,
+                              raw=int(rel["raw_mode"])))
+        added += 1
 
 
 def directed(archive: Archive, prim, rng):
@@ -216,6 +255,7 @@ def directed(archive: Archive, prim, rng):
     if cfg.pair != start.pair:
         cfg = prim.cfg_from_z(nd.z, start.pair, cfg.grip)
     op, cfg = prim.toward(cfg, start, rng)
+    cfg.backdrop, cfg.ctx = start.backdrop, start.ctx      # toward the start in its own scene (and spot)
     return i, op, cfg
 
 
@@ -268,7 +308,7 @@ class Arms:
         hand = True
         ok = {"XY": not prim.x_is_part, "EX": hand, "rot": hand, "grip": hand, "rel": bool(prim.pools) and hand,
               "joint": prim.x_is_part or prim.y_is_part,
-              "swap": len(prim.training_pairs) > 1, "dir": True}
+              "swap": len(prim.training_pairs) > 1, "dir": True, "fwd": True}
         self.names = [a for a in EXPLORE["ops"] if ok.get(a)]
         self.hist = {a: deque(maxlen=EXPLORE["arm_window"]) for a in self.names}
 
@@ -299,7 +339,7 @@ def proposal(arm: str, prim, rng, archive, solved):
         else:
             i = select(archive, rng, prim.goal_mode)
             op, cfg = prim.propose(prim.node_cfg(archive.nodes[i]), rng, op=arm)
-        ctx = prim.sample_ctx(rng, cfg.pair)
+        ctx = cfg.ctx if cfg.ctx is not None else prim.sample_ctx(rng, cfg.pair)
         if prim.precheck(cfg, ctx) and not predicted_redundant(
                 prim, op, cfg, archive.nodes[i].mode, solved_for_pair(archive, prim, solved, cfg.pair)):
             break
@@ -308,10 +348,10 @@ def proposal(arm: str, prim, rng, archive, solved):
 
 # ------------------------------------------------------------------ executor test
 def call_target(prim, env):
-    """The target of a call in the primitive's pair world: body B, its table spot (Y = "spot"), or none."""
+    """The target of a call in the primitive's world: body B, or its table spot (Y = "spot"), or none."""
     if prim.kind != "object-object":
         return None
-    return env.ref if prim.y_spot else "B"
+    return getattr(env, "ref", "B")
 
 
 
@@ -330,8 +370,18 @@ def worker_prim(spec: dict):
         for k in [k for k in CACHE if isinstance(k, tuple) and k[:2] in (("prim", str(folder)), ("chain", str(folder)))]:
             del CACHE[k]
         CACHE[key] = DiscoveredPrimitive(RelationSet.load(folder / "relations"), spec["target"],
-                                         kinds=tuple(spec["kinds"]), probes=spec["probes"])
+                                         kinds=tuple(spec["kinds"]), probes=spec["probes"], scene=spec.get("scene"))
     prim = CACHE[key]
+    composed = Path(spec["composed"]) if spec.get("composed") and prim.scene is not None else None
+    skey = ("composed", str(folder), _sig([composed]) if composed else None)
+    if composed is not None and skey not in CACHE:        # the dreams' composed scenes: start states
+        for k in [k for k in CACHE if isinstance(k, tuple) and k[:2] == ("composed", str(folder))]:
+            del CACHE[k]
+        if composed.exists():
+            import pickle
+            with open(composed, "rb") as f:
+                prim.composed = list(pickle.load(f))
+        CACHE[skey] = True
     chain_files = [Path(p) / "ends.npz" for p in spec["chain"].values()]
     ckey = ("chain", str(folder), _sig(chain_files))
     if ckey not in CACHE:
@@ -344,9 +394,103 @@ def worker_prim(spec: dict):
 
 
 def test(task: dict) -> dict:
-    """``_test`` with the schema's cached primitive."""
+    """``_test`` (or ``_forward``, the forward arm) with the schema's cached primitive."""
     _W["prim"] = worker_prim(task["spec"])
-    return _test(task)
+    return _forward(task) if task.get("op") == "fwd" else _test(task)
+
+
+def _forward(task: dict) -> dict:
+    """The forward arm: from a start state of the schema (``sample_start``), its scene kept and the hand placed
+    (Hand of God: Go-Explore's return) as a probe starts it relative to X (bep.babble.probe.sample_config), then up to
+    EXPLORE['fwd_commands'] babble commands, the scene settling (EXPLORE['fwd_settle_s']) after each; success when a settled state holds the goal
+    at rest or lies within eps of a solved node of its mode.  Returns the start and the settled states before
+    the hit (nodes) and each command's cost and trajectory (edges)."""
+    from ..babble.probe import _command, _grip_class, sample_config
+    from ..world.env import ee_down_rot
+    prim = _W["prim"]
+    prim.steps.update(task["steps"])
+    prim.set_metric(task["metric"])
+    rng = np.random.default_rng(int(task.get("seed", 0)))
+    out = {"parent": -1, "op": "fwd", "arm": "fwd", "sim_steps": 0, "edge": None, "B_pose": prim.sample_ctx(rng)}
+    try:
+        cfg, env, _, _ = prim.sample_start(rng)
+    except RuntimeError:                                 # no start state could be set up
+        out["status"] = "invalid:start"
+        return out
+    pair = tuple(cfg.pair)
+    ctx = cfg.ctx if cfg.ctx is not None else prim.sample_ctx(rng, pair)
+    out["B_pose"] = ctx
+    hand = sample_config(rng, [], [], [(pair[0], pair[0])])   # the hand as a probe starts it, relative to X
+    c = cfg.copy()
+    c.pEX, c.width, c.grip = hand.pEX, hand.width, hand.grip
+    c.rEX = ee_down_rot(float(rng.uniform(-np.pi, np.pi))) if rng.random() < BABBLE["down_p"] else hand.rEX
+    r = prim.realize(None, c, ctx, backdrop=(env.get_state().copy(), env.data.ctrl.copy()), rng=rng)
+    if isinstance(r, str):
+        out["status"] = "invalid:" + r
+        return out
+    env = prim.world_of(ctx)
+    restore(env, r[0], r[1], ctx)
+    Zs, Ms, Ds, ids = task["solved"].get(pair, (np.zeros((0, 1)), np.zeros(0, int), np.zeros(0), np.zeros(0, int)))
+    sens = env.sensors()
+    rel = prim.rel(env, sens)
+    m = int(rel["mode"])
+    if bool(prim.is_goal(rel)) or prim.transient(rel):
+        out["status"] = "invalid:start"
+        return out
+    if len(Zs):                                          # how far the start lies from the graph (every coordinate)
+        out["gap"] = float((np.abs(Zs - rel["z"]) * prim.metric_of(0)).sum(1).min())
+        same = Ms == m
+        if np.any(same) and prim.distance(rel["z"], Zs[same], m).min() < EXPLORE["novelty"] * prim.eps[m]:
+            out["status"] = "redundant"
+            return out
+    L = kind_shape(env.kinds["A"]).length
+    dt = CONTROL_DT
+    nodes, segs = [], []
+    traj_z, traj_m = [], []
+
+    def record():
+        r = prim.rel(env, env.sensors())
+        traj_z.append(r["z"])
+        traj_m.append(TRANSIENT if prim.transient(r) else int(r["mode"]))
+
+    settle = max(1, int(round(EXPLORE["fwd_settle_s"] / dt)))
+    for _ in range(EXPLORE["fwd_commands"]):
+        nodes.append((rel["z"], int(rel["mode"]), env.get_state().copy(), env.data.ctrl.copy(), int(rel["raw_mode"])))
+        traj_z[:], traj_m[:] = [rel["z"]], [int(rel["mode"])]
+        cls = str(rng.choice([_grip_class(env), "move-up", "move-down", "move-flat"]))
+        _, fn = _command(rng, env, L, cls, on_step=record)
+        if not fn():                                      # out of reach: nothing happened
+            nodes.pop()
+            continue
+        for _ in range(settle):
+            mujoco.mj_step(env.model, env.data, nstep=SUBSTEPS)
+            record()
+        out["sim_steps"] += len(traj_m) - 1
+        sens = env.sensors()
+        rel = prim.rel(env, sens)
+        m = int(rel["mode"])
+        segs.append(((len(traj_m) - 1) * dt, np.array(traj_z), np.array(traj_m)))
+        if prim.failed(rel):
+            out["status"] = "fail:" + prim.failed(rel)
+            return out
+        view = env.pair_view(sens, "A", prim.reference(env))
+        reached = -1
+        if bool(prim.is_goal(rel)) and bool(at_rest(view, in_hand=True)):
+            reached = -2
+        elif m != prim.goal_mode and not prim.transient(rel):
+            sel = np.nonzero(Ms == m)[0]
+            if len(sel):
+                dd = prim.distance(rel["z"], Zs[sel], m)
+                hit = np.flatnonzero(dd < prim.eps[m])
+                if len(hit):
+                    reached = int(ids[sel[hit[np.argmin(Ds[sel[hit]])]]])
+        if reached != -1:
+            out.update(status="success", reached=reached, nodes=nodes, segs=segs, dt=dt)
+            return out
+        if prim.transient(rel):                           # still moving after the settle: not a node
+            break
+    out["status"] = "fail:missed"
+    return out
 
 
 def _worker_field(prim, path: str, metric):
@@ -371,12 +515,18 @@ def exec_test(task: dict) -> dict:
     rng = np.random.default_rng(task["seed"])
     if task.get("start") is None:
         _, env, _, _ = prim.sample_start(rng)
+    elif task["start"].backdrop is not None and prim.scene is not None:   # the start's own scene state
+        env = prim.world()
+        env.set_state(*task["start"].backdrop)
+        start = task["start"]
+        set_reference(env, start.ctx if start.ctx is not None else prim.sample_ctx(rng, start.pair))
+        mujoco.mj_forward(env.model, env.data)
     else:
         cfg = task["start"]
-        r = prim.realize(None, cfg, prim.sample_ctx(rng, cfg.pair))
+        r = prim.realize(None, cfg, prim.sample_ctx(rng, cfg.pair), rng=rng)
         if isinstance(r, str):
             return {"exec": None}
-        env = pair_world(*cfg.pair)                   # realize left the start in this (cached) world
+        env = prim.world(cfg.pair)                    # realize left the start in this (cached) world
     out = run_primitive_hop(env, prim.R, prim, field, "A", call_target(prim, env), timeout=task["timeout"])
     ok = out["result"] == "done"
     return {"exec": ok, "time": out["time"], "from_failure": task.get("start") is not None,
@@ -398,6 +548,7 @@ class Explorer:
         self.fail_starts: list = []
         self.history: list = []
         self.stats = defaultdict(Counter)
+        self.pair_stats = defaultdict(Counter)
         self.window = defaultdict(list)
         self.steps = dict(EXPLORE["step0"])
         self.metric: dict = {}
@@ -406,7 +557,8 @@ class Explorer:
     # --------------------------------------------------------- state
     def task_spec(self) -> dict:
         return {"folder": str(self.folder), "target": self.target, "kinds": list(self.spec_in["kinds"]),
-                "probes": str(self.run / "probes.npz"), "chain": {t: str(p) for t, p in self.chain.items()}}
+                "probes": str(self.run / "probes.npz"), "chain": {t: str(p) for t, p in self.chain.items()},
+                "scene": self.spec_in.get("scene"), "composed": str(self.run / "mind_scenes.pkl")}
 
     def load(self) -> None:
         """The primitive (main process) and the archive (resumed from disk, or seeded from goal states)."""
@@ -445,7 +597,7 @@ class Explorer:
         changed = 0
         for nd in self.archive.nodes:
             try:
-                env = pair_world(*ctx_pair(nd.B_pose))
+                env = self.prim.world_of(nd.B_pose)
                 restore(env, nd.state, nd.ctrl, nd.B_pose)
                 rel = self.prim.rel(env, env.sensors())
                 m = int(rel["mode"])
@@ -479,13 +631,23 @@ class Explorer:
 
     def add_failures(self, cfgs: list, infos: list | None = None) -> None:
         """Failed calls' start configurations, re-expressed for the schema's own pair of kinds (``infos``: the
-        calls' contexts, kept alongside so a schema variant can practise on its own context's failures)."""
+        calls' contexts, kept alongside so a schema variant can practise on its own context's failures; with the
+        call's scene state, the start keeps it, its bodies relabelled into the roles: executor tests restore it
+        as it was)."""
         out = []
-        for cfg in cfgs:
-            c = self.prim.retarget(cfg, tuple(self.prim.kinds))
-            c.pair = tuple(self.prim.kinds)
+        infos = list(infos) if infos is not None else [None] * len(cfgs)
+        for cfg, info in zip(cfgs, infos):
+            onto_table = (isinstance(info, dict) and not isinstance(info.get("target"), str)
+                          and (self.prim.kinds[0], "spot") in self.prim.training_pairs)
+            pair = (self.prim.kinds[0], "spot") if onto_table else tuple(self.prim.kinds)
+            c = self.prim.retarget(cfg, pair)
+            c.pair = pair
+            if isinstance(info, dict) and info.get("state") is not None:
+                c.backdrop = self.prim.relabel(info["state"], info["ctrl"], info["x"], info["target"])
+                if onto_table and info.get("target") is not None:       # the table spot the call aimed at
+                    tx, ty = info["target"][:2]
+                    c.ctx = np.r_[tx, ty, 0.0, TYPES.index(pair[0]), TYPES.index("spot")]
             out.append(c)
-        infos = list(infos) if infos is not None else [None] * len(out)
         self.fail_starts = (self.fail_starts + out)[-LOOP["fail_starts"]:]
         self.fail_infos = (getattr(self, "fail_infos", []) + infos)[-LOOP["fail_starts"]:]
 
@@ -526,11 +688,17 @@ class Explorer:
                             z_target=archive.nodes[aim].z, m_target=archive.nodes[aim].mode, D_max=nj.D,
                             cfg_target=prim.retarget(self.node_cfg(aim), ctx_pair(ni.B_pose)))
         arm = self.arms.pick(self.rng)
+        if arm == "fwd":                                  # the start is sampled in the worker: every pair's solved set
+            return dict(base, op="fwd", arm="fwd", parent=-1, D_max=np.inf,
+                        solved={tuple(pr): solved_for_pair(archive, prim, solved, tuple(pr))
+                                for pr in prim.training_pairs})
         i, op, cfg, ctx = proposal(arm, prim, self.rng, archive, solved)
         nd = archive.nodes[i]
         nd.tries += 1
         return dict(base, solved=solved_for_pair(archive, prim, solved, cfg.pair), cfg=cfg, ctx=ctx, parent=i, op=op,
                     arm=arm, z_target=nd.z, m_target=nd.mode, D_max=np.inf, q_hint=nd.state[1:8],
+                    backdrop=(cfg.backdrop if cfg.backdrop is not None else (nd.state, nd.ctrl))
+                    if prim.scene is not None else None,
                     cfg_target=prim.retarget(self.node_cfg(i), cfg.pair))
 
     def _result(self, res: dict) -> None:
@@ -541,6 +709,17 @@ class Explorer:
             archive.dijkstra()
             return
         self.stats[res["op"]][st] += 1
+        ps = self.pair_stats[ctx_pair(res["B_pose"])]
+        side = "fwd" if res["op"] == "fwd" else "bwd"
+        if st == "success" or st.startswith("fail:"):    # tests run (not redundant, not invalid): the hit rates
+            ps[side + "_n"] += 1
+            ps[side + "_hit"] += st == "success"
+        if res.get("gap") is not None:
+            ps["gap_sum"] += res["gap"]
+            ps["gap_n"] += 1
+        if res["op"] == "fwd":
+            self._forward_result(res)
+            return
         base_op = res["op"].rstrip("*").split(":")[0]
         if st == "success" or st.startswith("fail:"):
             w = self.window[base_op]
@@ -573,6 +752,36 @@ class Explorer:
                 gain = 1.0
         self.arms.update(res["arm"], gain, res.get("sim_steps", 0) * res.get("dt", 0.01) + EXPLORE["realize_cost_s"])
 
+    def _forward_result(self, res: dict) -> None:
+        """A forward rollout that hit the graph: its start and settled states join it, chained by their commands'
+        edges (the last one to the node, or the goal, it reached)."""
+        archive, gain = self.archive, 0.0
+        if res["status"] == "success":
+            reached = res["reached"]
+            pair = ctx_pair(res["B_pose"])
+            if reached == -2:
+                reached = next((k for k, nd in enumerate(archive.nodes) if nd.goal and ctx_pair(nd.B_pose) == pair), -1)
+            z0, m0 = res["nodes"][0][0], res["nodes"][0][1]
+            if reached >= 0 and not self._crowded(z0, int(m0)):
+                nxt = reached
+                stride = max(1, int(round(0.04 / res["dt"])))
+                for (z, m, state, ctrl, raw), (cost, tz, tm) in zip(reversed(res["nodes"]), reversed(res["segs"])):
+                    k = archive.add_node(Node(z, int(m), state, ctrl, res["B_pose"], "fwd", nxt, raw=int(raw)))
+                    archive.add_transition(k, nxt, cost, tz, tm, dt=res["dt"], stride=stride)
+                    archive.nodes[k].D = archive.nodes[nxt].D + archive.edge_cost(len(archive.edges) - 1)
+                    nxt = k
+                gain = 1.0
+        self.arms.update("fwd", gain, res.get("sim_steps", 0) * res.get("dt", CONTROL_DT) + EXPLORE["realize_cost_s"])
+
+    def pair_summary(self) -> dict:
+        """Per pair of kinds, this block's backward and forward hit rates (hits / tests run) and the mean gap from
+        sampled starts to the graph: which direction of search pays, for which pair."""
+        out = {}
+        for pair, c in self.pair_stats.items():
+            out["-".join(pair)] = {"bwd": f"{c['bwd_hit']}/{c['bwd_n']}", "fwd": f"{c['fwd_hit']}/{c['fwd_n']}",
+                                   "gap": round(c["gap_sum"] / c["gap_n"], 3) if c["gap_n"] else None}
+        return out
+
     def _crowded(self, z, mode: int) -> bool:
         """Beyond EXPLORE['node_cap'] nodes, a new node must lie sqrt(nodes / cap) times farther than the novelty
         radius from the solved nodes of its mode (the graph grows where it is sparse, not everywhere)."""
@@ -599,6 +808,7 @@ class Explorer:
     def _run_block(self, pool, rounds: int | None = None) -> dict:
         rounds = rounds or LOOP["explore_rounds"]
         n0 = len(self.archive.nodes)
+        self.pair_stats = defaultdict(Counter)
         total = rounds * pool.n
         done: queue.Queue = queue.Queue()
         inflight = 0
@@ -638,7 +848,8 @@ class Explorer:
         self.save(archive=False)
         self._save_ends(ends)
         return {"target": self.target, "nodes": len(self.archive.nodes), "new_nodes": len(self.archive.nodes) - n0,
-                "competence": round(competence, 3), "sim_steps": sim, "failure_starts": len(self.fail_starts)}
+                "competence": round(competence, 3), "sim_steps": sim, "failure_starts": len(self.fail_starts),
+                "pairs": self.pair_summary(), "arms": self.arms.summary()}
 
     def executor_tests(self, pool) -> tuple[float, list]:
         n = LOOP["exec_tests"]

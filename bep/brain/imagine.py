@@ -18,7 +18,7 @@ from collections import Counter
 
 import numpy as np
 
-from ..config import PLAY, TABLE, task_seed
+from ..config import MIND, PLAY, TABLE, task_seed
 from ..babble.events import key_table
 
 CLASSES = ("move-up", "move-down", "move-flat", "move-none", "close", "open", "retract")
@@ -117,7 +117,11 @@ def _setup(task: dict):
     rng = np.random.default_rng(task["seed"])
     history = task["history"]
     models = _models(R, lib, history, env)
-    if not all(t in models for t in lib):
+    if MIND["enabled"]:                      # imagine with the primitives that have a model (the others join
+        lib = {t: v for t, v in lib.items() if t in models}     # once play has fitted them)
+        if not lib:
+            return None
+    elif not all(t in models for t in lib):
         return None
     layout, joints = random_layout(env, rng)
     apply_layout(env, layout, joints=joints)
@@ -201,6 +205,12 @@ class ImagineExtension:
 
     def _ready(self, loop) -> bool:
         """Imagination needs a model of every schema: each has an archive and enough play calls to be fitted."""
+        if MIND["enabled"]:
+            # Imagination in the simulated copy uses the primitives that have a model (_setup): it needs one
+            # with an executor and a model, counting the simulated records the models are fitted on.
+            fit = Counter(r["primitive"] for r in loop.player.fit_records())
+            return any((loop.out / f"prim_{p['target']}" / "archive.npz").exists()
+                       and fit[p["target"]] >= PLAY["min_fit"] for p in loop.prims)
         calls = loop.player.calls
         return bool(loop.prims) and all((loop.out / f"prim_{p['target']}" / "archive.npz").exists()
                                         and calls[p["target"]] >= PLAY["min_fit"] for p in loop.prims)
@@ -229,6 +239,8 @@ class ImagineExtension:
         loop._write_library()
         from ..play.play import library_version
         version = library_version(loop.out)
+        if MIND["enabled"]:
+            return self._run_mind(loop, version)
         tasks = [{"run": str(loop.out), "version": version, "scene": loop.scene_name,
                   "history": loop.player.history,
                   "seed": task_seed(loop.seed + 11, self.n * 1000 + k)}
@@ -243,3 +255,35 @@ class ImagineExtension:
               "real_success": round(float(np.mean([o["real"] for o in scored])), 3) if scored else None,
               "goals": dict(Counter(len(o["goal"]) for o in scored))}
         return st, (1.0 - err) if scored else None              # nothing imagined: not applicable for now
+
+    def _run_mind(self, loop, version):
+        """Imagine in the simulated copy (bep.brain.mind): composed scenes, records tagged "imagined" in
+        mind.jsonl; competence: how well the effect models predicted the imagined calls."""
+        from .mind import imagine_competence
+        scenes = next((e.scenes for e in loop.extensions if hasattr(e, "scenes")), [])
+        tasks = [{"run": str(loop.out), "version": version, "scene": loop.scene_name,
+                  "history": loop.player.fit_records(), "scenes": scenes,
+                  "seed": task_seed(loop.seed + 11, self.n * 1000 + k)}
+                 for k in range(loop.pool.n)]
+        self.n += 1
+        outs = loop.pool.map("bep.brain.mind:imagine_episode", tasks)
+        recs = [r for o in outs for r in o["recs"]]
+        for r in recs:
+            r["epoch"] = loop.epoch
+        loop.player.add_mind(recs)
+        fails: dict = {}
+        for o in outs:
+            for s in o["starts"]:
+                if not s["ok"]:
+                    fails.setdefault(s["primitive"], []).append(s)
+        for t, lst in fails.items():
+            ex = loop.explorers.get(t)
+            if ex is not None:
+                ex.add_failures([ex.prim.cfg_from_view(s["view"], s["ctrl"], s["pair"]) for s in lst], lst)
+        competence, st = imagine_competence(outs)
+        scored = [o for o in outs if o["pred"] is not None]
+        st.update(episodes=len(scored),
+                  imagined_success=round(float(np.mean([o["pred"] for o in scored])), 3) if scored else None,
+                  real_success=round(float(np.mean([o["real"] for o in scored])), 3) if scored else None,
+                  goals=dict(Counter(len(o["goal"]) for o in scored)))
+        return st, competence

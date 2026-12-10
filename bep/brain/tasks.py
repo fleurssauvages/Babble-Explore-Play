@@ -5,8 +5,9 @@ the discovered relations (bep.brain.goal.goal_from_example) and the yardstick (w
 which, ObjWorld.facts), then restores the state.  The tasks never occur during learning.
 
     tower    order bottom -> top, e.g. "DCBA" (D on the table, C on D, ...)
-    restack  "start>goal", two towers bottom -> top, e.g. "DCBA>ABCD": the bodies start stacked as the first
-             (built for real where the bottom body lies) and must end as the second
+    restack  "start>goal", a tower bottom -> top and an arrangement, e.g. "DCBA>ABCD": the bodies start stacked
+             as the first (built for real where the bottom body lies) and must end as the second (groups
+             separated by slashes as in arrange: "DCBA>D/C/B/A" takes the tower apart onto the table)
 """
 from __future__ import annotations
 
@@ -99,13 +100,15 @@ def task_example(env, R, path: str):
 
 
 def task_restack(env, R, param: str):
-    """param: 'start>goal', both towers bottom -> top.  Builds the start tower in the scene, then reads the goal."""
-    start, end = ([c for c in part if c in env.free] for part in param.split(">"))
+    """param: 'start>goal', a tower and an arrangement, bottom -> top.  Builds the start tower in the scene, then
+    reads the goal."""
+    first, end = param.split(">")
+    start = [c for c in first if c in env.free]
     s = env.sensors()
     _put_table(env, start[0], s[env.sidx[f"{start[0]}_pos"]][:2])
     for lo, hi in zip(start, start[1:]):
         _put_on(env, hi, [lo])
-    return task_tower(env, R, "".join(end))
+    return task_arrange(env, R, end)
 
 
 BUILDERS = {"tower": task_tower, "restack": task_restack, "arrange": task_arrange, "example": task_example}

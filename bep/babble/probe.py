@@ -118,9 +118,9 @@ def _settled(env) -> np.ndarray:
     return s
 
 
-def _move(env, delta, turn: float, seconds: float) -> bool:
+def _move(env, delta, turn: float, seconds: float, on_step=None) -> bool:
     """Ramp the hand's target along ``delta`` (m) while turning it by ``turn`` (rad) about the vertical; False
-    when the end pose is out of the robot's reach (nothing happens then)."""
+    when the end pose is out of the robot's reach (nothing happens then).  ``on_step()``: after each control step."""
     p0, R0 = env.hand_pose()
     p1 = p0 + np.asarray(delta, float)
     p1[2] = max(p1[2], HAND_MIN_Z + 0.005)
@@ -132,12 +132,19 @@ def _move(env, delta, turn: float, seconds: float) -> bool:
         a = (k + 1) / n
         env.move_hand(p0 + a * (p1 - p0), rotvec_mat(np.array([0.0, 0.0, a * turn])) @ R0)
         mujoco.mj_step(env.model, env.data, nstep=SUBSTEPS)
+        if on_step is not None:
+            on_step()
     return True
 
 
-def _grip(env, ctrl: float, seconds: float) -> None:
+def _grip(env, ctrl: float, seconds: float, on_step=None) -> None:
     env.data.ctrl[env.gi] = ctrl
-    mujoco.mj_step(env.model, env.data, nstep=_steps(seconds) * SUBSTEPS)
+    if on_step is None:
+        mujoco.mj_step(env.model, env.data, nstep=_steps(seconds) * SUBSTEPS)
+        return
+    for _ in range(_steps(seconds)):
+        mujoco.mj_step(env.model, env.data, nstep=SUBSTEPS)
+        on_step()
 
 
 def _grip_class(env) -> str:
@@ -145,12 +152,13 @@ def _grip_class(env) -> str:
     return "close" if env.data.ctrl[env.gi] > 127 else "open"
 
 
-def _command(rng, env, L: float, cls: str):
+def _command(rng, env, L: float, cls: str, on_step=None):
     """(kind, function) of a motor command of class ``cls`` (bep.babble.cells.CLASSES): a finger command, or a move
-    of random direction and length whose direction falls in the class (up, down, flat)."""
+    of random direction and length whose direction falls in the class (up, down, flat).  ``on_step()``: called
+    after each control step of the command."""
     if cls in ("open", "close"):
         ctrl = CLOSE if cls == "close" else OPEN
-        return cls, lambda: (_grip(env, ctrl, BABBLE["grip_s"]), True)[1]
+        return cls, lambda: (_grip(env, ctrl, BABBLE["grip_s"], on_step), True)[1]
     for _ in range(100):                                # rejection: a random direction of the class
         v = rng.normal(size=3)
         v[2] = max(v[2], -BABBLE["move_up_bias"] * np.linalg.norm(v[:2]))
@@ -158,7 +166,7 @@ def _command(rng, env, L: float, cls: str):
             break
     v *= rng.uniform(*BABBLE["move_len"]) * L / max(np.linalg.norm(v), 1e-9)
     turn = float(rng.normal(0.0, 0.3))
-    return "move", lambda: _move(env, v, turn, BABBLE["move_s"])
+    return "move", lambda: _move(env, v, turn, BABBLE["move_s"], on_step)
 
 
 def _bandit(task) -> dict:

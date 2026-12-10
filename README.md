@@ -22,13 +22,14 @@ tasks, on the floating hand or on the full arm.
 
 <p align="center">
   <img src="assets/readme/loop_architecture.png" alt="the developmental loop" width="900"><br>
-  <sub><i>Figure 1. The developmental loop: curiosity hands the time of each epoch to the activities; sleep
-  reorganises what they learned between epochs. Each block is named after the brain function it resembles; the names are analogies, not models of the brain.</i></sub>
+  <sub><i>Figure 1. The developmental loop: curiosity hands the time of each epoch to the activities; between epochs,
+  sleep dreams (replays the epoch's calls in simulation) and reorganises what they learned. Each block is named after the
+  brain function it resembles; the names are analogies, not models of the brain.</i></sub>
 </p>
 
 Learning is a sequence of **epochs** (`python -m bep.learn`). Within an epoch, curiosity hands about 30 s of
-wall time to babble, explore, play and imagine, block by block; between epochs, sleep reorganises what was
-learned. Each block is the counterpart of a mechanism of development or of the brain:
+wall time to babble, explore, play and imagine, block by block; between epochs, sleep dreams, then reorganises
+what was learned. Each block is the counterpart of a mechanism of development or of the brain:
 
 | Block | Biological analogue | Implementation |
 |---|---|---|
@@ -37,7 +38,8 @@ learned. Each block is the counterpart of a mechanism of development or of the b
 | Explore | goal babbling | `bep/explore/explore.py` |
 | Play | play as competence testing of chained calls | `bep/play/play.py` |
 | Sleep | replay, refit, revise | `bep/learn.py` |
-| Imagine | preplay, cerebellar internal model | `bep/brain/imagine.py` |
+| Imagine | preplay, cerebellar internal model | `bep/brain/imagine.py`, `bep/brain/mind.py` |
+| Dream | replay during sleep, counterfactuals, recombination | `bep/brain/mind.py` |
 | Episodic memory | hippocampal index | `bep/babble/events.py`, `bep/explore/archive.py`, `bep/play/play.py` |
 | Schemas | Piaget's schemas, accommodation | `bep/play/schemas.py`, `bep/brain/heuristic.py` |
 | Cognitive map | build a predictive map | `bep/explore/qmap.py` |
@@ -58,7 +60,7 @@ moves to exploring, playing and imagining.
 ### Babble
 
 `bep/babble` · Unscripted motor babbling: random hand moves and finger commands from random configurations, or
-from rare states and states the schemas reached. An *event* is the change between two
+from rare states, states the schemas reached and scenes the dreams composed. An *event* is the change between two
 settled states, keyed by discrete indicators.
 
 <p align="center">
@@ -73,8 +75,20 @@ settled states, keyed by discrete indicators.
 
 ### Explore
 
-`bep/explore` · For each schema, a reverse Go-Explore graph grows back from its goal states, in resumable blocks.
-Calls that failed in play become start states (first return, then explore).
+`bep/explore` · For each schema, a Go-Explore graph grows in resumable blocks, in the full learning scene (the
+schema's two bodies, the others as bystanders that keep their place). It grows from both ends:
+
+- **backward** from the goal states: an earlier configuration is proposed from a solved node, placed by the Hand of
+  God, and validated forward into the graph;
+- **forward** from start states: the hand is placed near X as babble starts it, a few of babble's motor commands
+  follow, and a settled state that holds the goal or lands on a solved node links the start into the graph.
+
+A bandit weighs the two directions by their yield (new solved nodes per simulated second), so neither is chosen in
+advance: backward suits a narrow goal (X on Y), forward a narrow start and a broad goal (X anywhere on the table, from
+a stack). The table is a target too: the relation that puts X on Y is also explored with the table as Y, from stacks
+the dreams composed, so taking X off a stack (by grasp or by push) is the same schema as putting it on. Calls that
+failed in play become start states (first return, then explore). Each block logs, per pair of bodies, the backward
+and forward hit rates and how far the starts lie from the graph.
 
 <p align="center">
   <img src="assets/readme/explore.gif" alt="explore"><br>
@@ -103,12 +117,23 @@ Calls that failed in play become start states (first return, then explore).
 
 ### Imagine
 
-`bep/brain/imagine.py` · Goals whose imagined outcome is uncertain are planned, executed, and compared with the
-imagination to know which part should be refine.
+`bep/brain/imagine.py`, `bep/brain/mind.py` · In a scene composed from what exploration reached and what play
+remembers (stacks and rows whose relations hold at rest), the goal whose imagined plan has a success probability
+nearest 1/2 is planned, executed in simulation and compared with the imagination, to know which part should be
+refined. Imagined calls are recorded apart from play's (`mind.jsonl`) and count half as much in every model fit.
+
+### Dream
+
+`bep/brain/mind.py` · At the start of sleep, the epoch's play calls are replayed from their recorded start states,
+failures first: other calls from the same start (counterfactuals); a call that missed its goal but made another
+relation counts as a success of the schema making that relation (hindsight); the relation instances of the
+remembered states are recombined into new scenes (stacks the hand never built), kept for the next epochs' imagine,
+explore and babble starts. The dreamed records join the models' fits at this sleep, at half weight. `--mind off`
+learns without imagine's composed scenes and without dreams (the baseline).
 
 ### Sleep
 
-`bep/learn.py` · Between epochs, every stored experience is replayed;
+`bep/learn.py` · Between epochs, the epoch is dreamed (above), every stored experience is replayed;
 the cognitive map is refit; the schemas' preconditions are refit, and schemas split or merge.
 
 ### Episodic memory
@@ -159,16 +184,16 @@ success reward (dopamine burst) + barrier (withdrawal reflex).
 ### Learn
 
 ```bash
-python -m bep.learn --scene 3cubes --epochs 5
+python -m bep.learn --epochs 5
 ```
 
-There are two learning scenes: `2cubes` (the default) and `3cubes`. Babble and explore always work on pairs of
-bodies; the scene only changes play, which in `3cubes` also meets a third body (for example one already resting on
-the target). Learning saves its progress in `runs/<scene>/`, with a snapshot `epoch_<k>/` after every epoch.
-Rerunning with a larger `--epochs` continues the run where it stopped.
+Learning runs in the scene `cubes4` (four cubes; the default `--scene`): babble, explore, play, imagine and dream all
+work in the full scene. Learning saves its progress in `runs/seed<seed>/`, with a snapshot `epoch_<k>/` after every
+epoch. Rerunning with a larger `--epochs` continues the run where it stopped.
 
 - `--seed 7 --out runs/seed7` starts a separate run with seed `7` (default `0`).
 - `--workers 4` limits learning to four worker processes (default: every core).
+- `--mind off` learns without dreams and composed scenes (default `on`).
 
 Each epoch is a fixed budget of wall time (30 s of activities, then sleep). Run nothing else heavy alongside, or the
 epoch learns less.
@@ -179,16 +204,30 @@ epoch learns less.
 python -m bep.brain.solve --scene cubes4 --task tower
 ```
 
-The solver plans over the schemas' learned effects, then executes each call with Spike-MPPI on the Franka arm. It
-loads the latest learning snapshot of `3cubes` under `runs/` (`--learned-from 2cubes` for the two-cube learning,
-`--learning <dir>` for a given one). Cubes are listed from bottom to top.
+The solver plans over the schemas' learned effects, then executes each call with Spike-MPPI on the Franka arm
+(`--motor hog`: the floating hand instead). It loads the latest learning snapshot under
+`runs/` (`--learning <dir>` for a given one, e.g. `runs/seed0/epoch_4`). Cubes are listed from bottom to top.
 
 | Task options | Goal |
 |---|---|
 | `--scene cubes4 --task tower --param ABCD` | Build a tower with A at the bottom and D on top. The default order is `DCBA`. |
 | `--scene cubes6 --task tower --param FEDCBA` | Build a six-cube tower. `FEDCBA` is the default order in `cubes6`. |
 | `--scene cubes4 --task restack --param 'DCBA>ABCD'` | Start with `DCBA`, take it apart, and rebuild it as `ABCD`. |
+| `--scene cubes4 --task restack --param 'DCBA>D/C/B/A'` | Start with `DCBA` and take it apart: every cube on the table. |
 | `--scene cubes4 --task arrange --param 'BA/DC'` | Build two stacks, A on B and C on D. |
+
+### Test several seeds
+
+```bash
+python test_scripts/learn_eval.py                                  # 5 seeds, 10 towers and 10 de-stacks each
+python test_scripts/learn_eval.py --seeds 3 --episodes 5 --root runs/test3
+```
+
+Learns `--seeds` seeds (`--epochs`, default 5) one after the other, then solves `--episodes` towers `DCBA` and
+de-stacks `DCBA>D/C/B/A` with the last snapshot of each (floating hand), and writes `<root>/summary.json`: the solved
+episodes per seed, the calls onto the table made with or without a grasp just before (pushes), the solves in which
+a call broke the stack, and the hit rates of exploration toward the table. Every stage resumes (`--stage learn |
+eval | summary` runs one). Long: launch it outside VS Code, e.g. with `systemd-run --user`.
 
 ### Replay and export
 
@@ -218,7 +257,7 @@ bep/
 │   └── discovery.py        relations and schemas read from the events
 │
 ├── explore/            reverse Go-Explore
-│   ├── explore.py          growing each schema's graph back from its goals
+│   ├── explore.py          growing each schema's graph from its goals and from its starts
 │   ├── archive.py          the graph: validated states and edges
 │   ├── field.py            Φ from the graph (nearest neighbours)
 │   └── qmap.py             the cognitive map: Φ from a quasimetric network
@@ -231,7 +270,8 @@ bep/
 ├── brain/              planning and tasks
 │   ├── brain.py            search over predicted relation graphs, habits
 │   ├── heuristic.py        learned cost of each unmet goal literal, from play's chains
-│   ├── imagine.py          imagined goals
+│   ├── imagine.py          imagined goals, the event predictor
+│   ├── mind.py             composed scenes, dreams, simulated calls
 │   ├── tasks.py            tower, restack, arrange, example
 │   └── solve.py            run a task in a scene (records it for bep.replay)
 │
@@ -246,7 +286,10 @@ bep/
     ├── relations.py        relational state and discovered relations
     ├── hog.py              the Hand of God, which moves the floating hand
     ├── reach.py            the arm's reachability map
-    └── scenes.py           2cubes, 3cubes (learning), cubes4, cubes6 (tasks)
+    └── scenes.py           cubes4 (learning and tasks), cubes6 (tasks)
+
+scripts/                figures and the transfer curves over seeds (multi_seed.py)
+test_scripts/           learn several seeds, then towers and de-stacks (learn_eval.py)
 ```
 
 ## Install
