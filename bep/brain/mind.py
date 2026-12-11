@@ -16,7 +16,7 @@ and held-out checks use executed calls only.
   it, so the instances compose into stacks and rows.  A scene is kept only if, after settling, every composed
   instance holds with every body at rest.
 * The dream's states, its composed scenes and the starts it replayed (dream_states.pkl), are the scene starts of
-  babble (bep.learn.Loop.schema_bases) and of exploration (start states and goal seeds, bep.explore).
+  babble (bep.learn.Loop.schema_bases) and of exploration (its start states, bep.explore).
 """
 from __future__ import annotations
 

@@ -119,6 +119,11 @@ experience.
 
 `bep/brain/mind.py` · At the start of sleep, the robot replays the epoch's play calls in simulation, failures first. These scenes and replayed starts become starting scenes for babble and explore, and the dreamed records train the effect models.
 
+<p align="center">
+  <img src="assets/readme/dream.png" alt="the dream on one remembered call: hindsight, other calls from its start, and scenes composed from remembered relations" width="640"><br>
+  <sub><i>Figure 9. Dreaming on one call from play.</i></sub>
+</p>
+
 ### Schemas
 
 `bep/play/schemas.py`, `bep/brain/heuristic.py` · A schema is a skill that makes one relation, for example "cube A
@@ -127,7 +132,7 @@ situation, all learned from play.
 
 <p align="center">
   <img src="assets/readme/heuristic.png" alt="the learned time still needed to make a on b from each relation state" width="560"><br>
-  <sub><i>Figure 9. The time to go from one state to a goal state (here a on b).</i></sub>
+  <sub><i>Figure 10. The time to go from one state to a goal state (here a on b).</i></sub>
 </p>
 
 ### Cognitive map
@@ -138,7 +143,7 @@ towards the goal.
 
 <p align="center">
   <img src="assets/readme/cost_maps.png" alt="cost maps for grasping and placing, with and without an obstacle" width="480"><br>
-  <sub><i>Figure 10. Vertical slices of the executor's cost (dark: low, white: high).</i></sub>
+  <sub><i>Figure 11. Vertical slices of the executor's cost (dark: low, white: high).</i></sub>
 </p>
 
 ### Prefrontal cortex and basal ganglia
@@ -156,7 +161,7 @@ reached (a dopamine burst), and a barrier against unwanted contacts (a withdrawa
 
 <p align="center">
   <img src="assets/readme/tower_robot.gif" alt="tower on the arm"><br>
-  <sub><i>Figure 11. The learned schemas composed into a tower, executed on the full arm.</i></sub>
+  <sub><i>Figure 12. The learned schemas composed into a tower, executed on the full arm.</i></sub>
 </p>
 
 ## Run
