@@ -39,7 +39,7 @@ from ..play.effect import EffectModel
 from ..terminal import ProgressBar
 from ..world.geometry import Spot
 from ..world.graph import as_tuples, object_poses, relation_graph
-from ..world.scenes import table_spot_fn
+from ..world.scenes import home_spots
 from .goal import success_test
 from .model import name
 from .brain import LoopBrain
@@ -74,7 +74,7 @@ def load_learning(learning):
 
 def make_brain(env, R, lib, models, goal, seed: int, *, pre: dict, heuristic=None, backward=None):
     actions = [(t, x, y) for t in lib for x, y in bindings(env, lib[t][0])]
-    return LoopBrain(models, actions, env.cubes, goal, spot_fn=table_spot_fn(env), seed=seed, env=env, lib=lib, R=R,
+    return LoopBrain(models, actions, env.cubes, goal, homes=home_spots(env), seed=seed, env=env, lib=lib, R=R,
                      pre=pre, heuristic=heuristic, backward=backward)
 
 
@@ -191,7 +191,7 @@ def run_plan_once(env, R, lib, models, ctl, goal, support, *, max_time, seed, ve
         t += out["time"]
         rels2, ts = settled_graph(env, R, ctl, rec=rec)
         t += ts
-        ok = agent.observe(rels, key, out["time"], rels2, poses, out["result"])["ok"]
+        ok = agent.observe(rels, key, out["time"], rels2, poses, out["result"], object_poses(env))["ok"]
         entry = {"t0": round(t - out["time"], 2), "action": name(key), **out, "unmet_after": goal.unmet(rels2),
                  "learn": {"ok": ok}}
         log.append(entry)
@@ -260,7 +260,12 @@ def run_task(env, R, lib, models, ctl, goal, support, *, max_time, seed, verbose
         entry = {"t0": round(t - out["time"] - ts, 2), "action": name(key), **out, "settle_s": round(ts, 2),
                  "plan": info["plan"],
                  "plan_s": info.get("plan_s"), "unmet_before": goal.unmet(rels), "unmet_after": goal.unmet(rels2),
-                 "learn": agent.observe(rels, key, out["time"], rels2, poses, out["result"])}
+                 # the relations the decision saw and the call left (the brain's vocabulary), and the success
+                 # probability the plan gave the call
+                 "state": sorted(map(list, agent.model.abstract(rels))),
+                 "state_after": sorted(map(list, agent.model.abstract(rels2))),
+                 "p_planned": info.get("p_first"),
+                 "learn": agent.observe(rels, key, out["time"], rels2, poses, out["result"], object_poses(env))}
         log.append(entry)
         if verbose:
             if bar:
@@ -346,15 +351,25 @@ def main() -> None:
     env = build_scene(spec, f"solve{os.getpid()}")
     R, lib, pre = load_learning(learning)
     play = load_play(learning, R)
+    # the heuristic the learning's last sleep fitted (bep.brain.heuristic.HeuristicExtension); fitted here from
+    # the records when there is none (several learning directories, or a run from before it was saved)
+    from .heuristic import load_heuristic
+    saved = load_heuristic(Path(learning[0]) / "heuristic.pkl") if len(learning) == 1 else None
     heuristic = None
     if args.heuristic == "learned":
-        from .heuristic import LiteralCost
-        units = models_for(R, lib, play, env) if BRAIN["h_units"] == "planner" else None
-        heuristic = LiteralCost().fit(play, R, seed=args.seed, models=units)
+        if saved is not None:
+            heuristic = saved["literal"]
+        else:
+            from .heuristic import LiteralCost
+            units = models_for(R, lib, play, env) if BRAIN["h_units"] == "planner" else None
+            heuristic = LiteralCost().fit(play, R, seed=args.seed, models=units)
     backward = None
     if args.search == "bidirectional":
-        from .regression import Regression
-        backward = Regression().fit(play, R)
+        if saved is not None:
+            backward = saved["regression"]
+        else:
+            from .regression import Regression
+            backward = Regression().fit(play, R)
     ctl = None if args.motor == "hog" else \
         SpikeMPPI(env, MPPIConfig(threads=args.threads, seed=args.seed, free_tilt=not args.vertical_hand,
                                   horizon=EXEC["arm_horizon"], num_rollouts=args.rollouts, replan_max=args.replan,

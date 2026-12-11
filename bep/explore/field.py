@@ -215,10 +215,16 @@ class Roadmap:
         self._by_pair = {p: np.asarray(indices, int) for p, indices in by_pair.items()}
         self.succ = np.full(len(keep), -1)
         best = np.full(len(keep), np.inf)
+        self._cmd: dict[int, np.ndarray] = {}                       # node -> its best edge's recorded command
+        cmds = getattr(archive, "e_cmd", [])
         for k, (i, j, _) in enumerate(archive.edges):
             i, j, c = int(i), int(j), archive.edge_cost(k)        # expected time (reliability included)
             if i in idx and j in idx and c + D[j] < best[idx[i]]:
                 best[idx[i]], self.succ[idx[i]] = c + D[j], idx[j]
+                if k < len(cmds) and int(round(cmds[k][0])) > 0:
+                    self._cmd[idx[i]] = np.asarray(cmds[k], float)
+                else:
+                    self._cmd.pop(idx[i], None)
         lens = [float(prim.distance(self.Z[i], self.Z[self.succ[i]][None], self.M[self.succ[i]])[0])
                 for i in range(len(keep)) if self.succ[i] >= 0]
         self.hop = float(np.median(lens)) if lens else 1.0          # typical validated hop (metric units)
@@ -256,11 +262,17 @@ class Roadmap:
         j = i if self.goal[i] or self.succ[i] < 0 else int(self.succ[i])
         return self.cfg(j)
 
+    def command(self, i: int):
+        """The recorded motor command of node i's edge on its shortest path (a forward-arm edge), else None."""
+        return self._cmd.get(int(i))
+
     def compatible(self, pair=None) -> np.ndarray:
+        """The nodes found in the pair's context (no node: none; a context the graph never met is not covered
+        by another's nodes)."""
         if pair is None:
             return self._all
         key = pair if self.prim.kind == "object-object" else pair[:1]
-        return self._by_pair.get(key, self._all)
+        return self._by_pair.get(key, np.zeros(0, int))
 
     def entry(self, z, mode: int, exclude=(), *, pair=None, held: bool = False) -> int:
         """The node to start from: low cost-to-go and near the current state (same mode when possible).
@@ -268,6 +280,8 @@ class Roadmap:
         # enter at a node with a validated path ahead (never straight at a goal node from outside the goal
         # mode: the straight line to it is what the graph's edges avoid, e.g. through the body)
         indices = self.compatible(pair)
+        if not len(indices):                           # the pair's context was never explored: the closest of all
+            indices = self._all
         entry_ok = ~self.goal[indices] | (mode == self.prim.goal_mode)
         sel = indices[(self.M[indices] == mode) & entry_ok]
         if not len(sel):
@@ -322,8 +336,19 @@ class ModeField:
             self.W = {int(m): np.asarray(prim.metric_of(m), float) for m in modes}
             self.W_pooled = np.asarray(W_FIXED, float)
         slopes = descent_slopes(archive, self.W, self.W_pooled)
-        Z, src = symmetry_images(Z, prim)                 # after the slopes (measured along the trajectories)
-        M, L = M[src], L[src]
+
+        def envelope(Zs, Ls, Ww, kappa):
+            """The kept samples of Zs and their symmetric images (after the slopes, measured along the
+            trajectories): pruned before imaging (the images of a dominated sample are dominated by the images
+            of the sample dominating it), then the images pruned together."""
+            if not F["compact"]:
+                Zi, src = symmetry_images(Zs, prim)
+                return Zi * Ww, Ls[src]
+            k0 = prune(Zs * Ww, Ls, kappa, self.slack)
+            Zi, src = symmetry_images(Zs[k0], prim)
+            Zw, Li = Zi * Ww, Ls[k0][src]
+            k1 = prune(Zw, Li, kappa, self.slack)
+            return Zw[k1], Li[k1]
         self.kappas: dict[int, float] = {}
         self.trees: dict[int, tuple[cKDTree, float]] = {}
         self.n_full, self.n_kept = 0, 0
@@ -336,12 +361,11 @@ class ModeField:
             s = slopes.get(m, np.array([]))
             self.kappas[m] = max(float(np.quantile(s, F["kappa_quantile"])), 1e-3) if len(s) >= 20 \
                 else F["kappa_default"]
-            Zw, Lm = Z[sel] * Wm, L[sel]
-            keep = prune(Zw, Lm, self.kappas[m], self.slack) if F["compact"] else np.arange(len(Lm))
+            Zw, Lk = envelope(Z[sel], L[sel], Wm, self.kappas[m])
             self.n_full += int(sel.sum())
-            self.n_kept += len(keep)
-            Lmin = float(Lm.min())
-            self.trees[m] = (cKDTree(np.hstack([Zw[keep], ((Lm[keep] - Lmin) / self.kappas[m])[:, None]])), Lmin)
+            self.n_kept += len(Lk)
+            Lmin = float(Lk.min())
+            self.trees[m] = (cKDTree(np.hstack([Zw, ((Lk - Lmin) / self.kappas[m])[:, None]])), Lmin)
         self.W_goal = self.W.get(self.goal_mode, self.W_pooled)
         # modes with too few samples of their own use the envelope pooled over every non-goal sample
         pool = M != self.goal_mode
@@ -350,10 +374,9 @@ class ModeField:
             rest = [v for k, v in slopes.items() if k != self.goal_mode]
             s_all = np.concatenate(rest) if rest else np.array([])
             kp = max(float(np.quantile(s_all, F["kappa_quantile"])), 1e-3) if len(s_all) >= 20 else F["kappa_default"]
-            Zw, Lp = Z[pool] * self.W_pooled, L[pool]
-            keep = prune(Zw, Lp, kp, self.slack) if F["compact"] else np.arange(len(Lp))
-            Lmin = float(Lp.min())
-            self.pooled = (cKDTree(np.hstack([Zw[keep], ((Lp[keep] - Lmin) / kp)[:, None]])), Lmin, kp)
+            Zw, Lk = envelope(Z[pool], L[pool], self.W_pooled, kp)
+            Lmin = float(Lk.min())
+            self.pooled = (cKDTree(np.hstack([Zw, ((Lk - Lmin) / kp)[:, None]])), Lmin, kp)
 
     # ------------------------------------------------------------ cached state (field_for)
     def state(self) -> dict:

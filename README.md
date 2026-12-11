@@ -22,23 +22,21 @@ tasks, on the floating hand or on the full arm.
 
 <p align="center">
   <img src="assets/readme/loop_architecture.png" alt="the developmental loop" width="900"><br>
-  <sub><i>Figure 1. The developmental loop: curiosity hands the time of each epoch to the activities; between epochs,
-  sleep dreams (replays the epoch's calls in simulation) and reorganises what they learned. Each block is named after the
+  <sub><i>Figure 1. The developmental loop. Each block is named after the
   brain function it resembles; the names are analogies, not models of the brain.</i></sub>
 </p>
 
 Learning is a sequence of **epochs** (`python -m bep.learn`). Within an epoch, curiosity hands about 30 s of
-wall time to babble, explore, play and imagine, block by block; between epochs, sleep dreams, then reorganises
+wall time to babble, explore and play, block by block; between epochs, sleep dreams, then reorganises
 what was learned. Each block is the counterpart of a mechanism of development or of the brain:
 
 | Block | Biological analogue | Implementation |
 |---|---|---|
 | Curiosity | intrinsic motivation by learning progress | `bep/arbiter.py` |
-| Babble | motor babbling | `bep/babble` |
+| Babble | motor babbling, cerebellar internal model | `bep/babble` |
 | Explore | goal babbling | `bep/explore/explore.py` |
 | Play | play as competence testing of chained calls | `bep/play/play.py` |
 | Sleep | replay, refit, revise | `bep/learn.py` |
-| Imagine | preplay, cerebellar internal model | `bep/brain/imagine.py`, `bep/brain/mind.py` |
 | Dream | replay during sleep, counterfactuals, recombination | `bep/brain/mind.py` |
 | Episodic memory | hippocampal index | `bep/babble/events.py`, `bep/explore/archive.py`, `bep/play/play.py` |
 | Schemas | Piaget's schemas, accommodation | `bep/play/schemas.py`, `bep/brain/heuristic.py` |
@@ -48,20 +46,21 @@ what was learned. Each block is the counterpart of a mechanism of development or
 
 ### Curiosity
 
-`bep/arbiter.py` · Every activity reports a competence after each of its blocks. The next block goes to the activity whose
-competence changes fastest, i.e. it maximises learning progress. Babbling dominates while events are new; then the time
-moves to exploring, playing and imagining.
+`bep/arbiter.py` · Curiosity decides what the robot does next. After each block, the activity reports how good the
+robot has become at it (its competence). The next block goes to the activity whose competence changes fastest, that
+is, where the robot is learning most. Early on babbling wins, since everything is new; later the time moves to
+exploring and playing.
 
 <p align="center">
-  <img src="assets/readme/epoch_budget.png" alt="wall time of three epochs, by activity" width="560"><br>
-  <sub><i>Figure 2. Wall time of three epochs, by activity.</i></sub>
+  <img src="assets/readme/epoch_budget.png" alt="wall time of the five epochs of a run, by activity" width="560"><br>
+  <sub><i>Figure 2. The five epochs of a run, by activity, then sleep.</i></sub>
 </p>
 
 ### Babble
 
-`bep/babble` · Unscripted motor babbling: random hand moves and finger commands from random configurations, or
-from rare states, states the schemas reached and scenes the dreams composed. An *event* is the change between two
-settled states, keyed by discrete indicators.
+`bep/babble` · The hand makes random
+moves and opens or closes its fingers, from random scenes or from states worth revisiting. Each change between two resting states is recorded as an *event*, for
+example "a cube now rests on another". An effect is kept as a *relation*.
 
 <p align="center">
   <img src="assets/readme/babble.gif" alt="babble"><br>
@@ -75,20 +74,8 @@ settled states, keyed by discrete indicators.
 
 ### Explore
 
-`bep/explore` · For each schema, a Go-Explore graph grows in resumable blocks, in the full learning scene (the
-schema's two bodies, the others as bystanders that keep their place). It grows from both ends:
-
-- **backward** from the goal states: an earlier configuration is proposed from a solved node, placed by the Hand of
-  God, and validated forward into the graph;
-- **forward** from start states: the hand is placed near X as babble starts it, a few of babble's motor commands
-  follow, and a settled state that holds the goal or lands on a solved node links the start into the graph.
-
-A bandit weighs the two directions by their yield (new solved nodes per simulated second), so neither is chosen in
-advance: backward suits a narrow goal (X on Y), forward a narrow start and a broad goal (X anywhere on the table, from
-a stack). The table is a target too: the relation that puts X on Y is also explored with the table as Y, from stacks
-the dreams composed, so taking X off a stack (by grasp or by push) is the same schema as putting it on. Calls that
-failed in play become start states (first return, then explore). Each block logs, per pair of bodies, the backward
-and forward hit rates and how far the starts lie from the graph.
+`bep/explore` · Exploring turns each relation into a skill, a *schema*. For each schema the robot grows a graph of states linked by moves it has checked in simulation
+(Go-Explore).
 
 <p align="center">
   <img src="assets/readme/explore.gif" alt="explore"><br>
@@ -103,7 +90,9 @@ and forward hit rates and how far the starts lie from the graph.
 
 ### Play
 
-`bep/play` · Chained calls of the schemas fit effect models (success, duration, relations made and broken).
+`bep/play` · Playing chains skills one after another, to learn what each call really does. Every call is recorded:
+whether it succeeded, how long it took, and which relations it made and broke. These records train *effect models*
+that predict a call's outcome in a given situation.
 
 <p align="center">
   <img src="assets/readme/play.gif" alt="play"><br>
@@ -115,46 +104,37 @@ and forward hit rates and how far the starts lie from the graph.
   <sub><i>Figure 8. What play learned, as the abstract graph the brain plans on.</i></sub>
 </p>
 
-### Imagine
+### Episodic memory
 
-`bep/brain/imagine.py`, `bep/brain/mind.py` · In a scene composed from what exploration reached and what play
-remembers (stacks and rows whose relations hold at rest), the goal whose imagined plan has a success probability
-nearest 1/2 is planned, executed in simulation and compared with the imagination, to know which part should be
-refined. Imagined calls are recorded apart from play's (`mind.jsonl`) and count half as much in every model fit.
-
-### Dream
-
-`bep/brain/mind.py` · At the start of sleep, the epoch's play calls are replayed from their recorded start states,
-failures first: other calls from the same start (counterfactuals); a call that missed its goal but made another
-relation counts as a success of the schema making that relation (hindsight); the relation instances of the
-remembered states are recombined into new scenes (stacks the hand never built), kept for the next epochs' imagine,
-explore and babble starts. The dreamed records join the models' fits at this sleep, at half weight. `--mind off`
-learns without imagine's composed scenes and without dreams (the baseline).
+`bep/babble/events.py`, `bep/explore/archive.py`, `bep/play/play.py` · Memory keeps what happened: babbling's
+events, exploration's graphs and play's calls.
+Only what is still useful is kept, so memory does not grow without bound.
 
 ### Sleep
 
-`bep/learn.py` · Between epochs, the epoch is dreamed (above), every stored experience is replayed;
-the cognitive map is refit; the schemas' preconditions are refit, and schemas split or merge.
+`bep/learn.py` · Sleep comes between epochs. After dreaming, the robot refits what it learned from all its stored
+experience.
 
-### Episodic memory
+### Dream
 
-`bep/babble/events.py`, `bep/explore/archive.py`, `bep/play/play.py` · Organizing what happened, as it happened. Exploration revisits the failures; sleep replays all of it. Mostly saving and keeping only the required archive to avoid memory expansion.
+`bep/brain/mind.py` · At the start of sleep, the robot replays the epoch's play calls in simulation, failures first. These scenes and replayed starts become starting scenes for babble and explore, and the dreamed records train the effect models.
 
 ### Schemas
 
-`bep/play/schemas.py`, `bep/brain/heuristic.py` · A schema is a relation the hand can make: its goal relation, its
-preconditions, and how long it takes to make that relation from a given context, learned from play's
-chains of calls.
+`bep/play/schemas.py`, `bep/brain/heuristic.py` · A schema is a skill that makes one relation, for example "cube A
+on cube B". It has a goal, preconditions (when it can be used) and an estimate of how long it takes from a given
+situation, all learned from play.
 
 <p align="center">
   <img src="assets/readme/heuristic.png" alt="the learned time still needed to make a on b from each relation state" width="560"><br>
-  <sub><i>Figure 9. The time to go from one state to a goal state (here a on b), with the effect model's probability
-  that the call making it succeeds from there (grey: no play examples behind the time).</i></sub>
+  <sub><i>Figure 9. The time to go from one state to a goal state (here a on b).</i></sub>
 </p>
 
 ### Cognitive map
 
-`bep/explore/qmap.py` · One small quasimetric network learns how long it takes to go from any state to any other, based on every schema's graph. The result is a cost Φ.
+`bep/explore/qmap.py` · The cognitive map is one small neural network that estimates how long it takes to go from any
+state to any other, learned from every schema's graph. This estimate is the cost Φ that guides the motor controller
+towards the goal.
 
 <p align="center">
   <img src="assets/readme/cost_maps.png" alt="cost maps for grasping and placing, with and without an obstacle" width="480"><br>
@@ -163,16 +143,16 @@ chains of calls.
 
 ### Prefrontal cortex and basal ganglia
 
-`bep/brain` · The goal is an example arrangement, read as required and forbidden relation instances: the example is
-settled as given and jittered a little; what holds robustly is required, near misses are forbidden, the rest is free. The brain
-searches the relation graphs the effect models predict, each call priced by its expected time with retries and guided by
-the schemas' time to make each unmet goal literal, without simulating anything before acting (a call that fails is
-learned from and the brain plans again), and takes decisions that keep succeeding as habits.
+`bep/brain` · This is the planner. The task is given as an example arrangement (for example, a finished tower), read as
+relations that must hold, must not hold, or do not matter. The planner searches for a sequence of schema calls with
+the effect models' predictions, preferring calls that are fast and likely to succeed. When a call fails, it learns from it and plans again.
 
 ### Motor control
 
-`bep/motor` · Spike-MPPI executes each call, on the full arm, with the cost Φ (value) + discrete
-success reward (dopamine burst) + barrier (withdrawal reflex).
+`bep/motor` · Spike-MPPI turns each schema call into motion of the full arm. It samples many short motions and keeps
+the best by a cost of three terms: Φ from the cognitive map (how far the goal still is), a reward when the goal is
+reached (a dopamine burst), and a barrier against unwanted contacts (a withdrawal reflex). The terms are set in
+`EXEC['cost_terms']` (environment variable `BEP_COST_TERMS`).
 
 <p align="center">
   <img src="assets/readme/tower_robot.gif" alt="tower on the arm"><br>
@@ -187,13 +167,13 @@ success reward (dopamine burst) + barrier (withdrawal reflex).
 python -m bep.learn --epochs 5
 ```
 
-Learning runs in the scene `cubes4` (four cubes; the default `--scene`): babble, explore, play, imagine and dream all
+Learning runs in the scene `cubes4` (four cubes; the default `--scene`): babble, explore, play and dream all
 work in the full scene. Learning saves its progress in `runs/seed<seed>/`, with a snapshot `epoch_<k>/` after every
 epoch. Rerunning with a larger `--epochs` continues the run where it stopped.
 
 - `--seed 7 --out runs/seed7` starts a separate run with seed `7` (default `0`).
 - `--workers 4` limits learning to four worker processes (default: every core).
-- `--mind off` learns without dreams and composed scenes (default `on`).
+- `--mind off` learns without dreams, hence without their scenes (default `on`).
 
 Each epoch is a fixed budget of wall time (30 s of activities, then sleep). Run nothing else heavy alongside, or the
 epoch learns less.
@@ -254,6 +234,7 @@ bep/
 ├── babble/             motor babbling
 │   ├── probe.py            random moves and finger commands
 │   ├── events.py           events, contingency, the event store
+│   ├── predictor.py        the internal model of events (babble's competence)
 │   └── discovery.py        relations and schemas read from the events
 │
 ├── explore/            reverse Go-Explore
@@ -270,8 +251,7 @@ bep/
 ├── brain/              planning and tasks
 │   ├── brain.py            search over predicted relation graphs, habits
 │   ├── heuristic.py        learned cost of each unmet goal literal, from play's chains
-│   ├── imagine.py          imagined goals, the event predictor
-│   ├── mind.py             composed scenes, dreams, simulated calls
+│   ├── mind.py             dreams: replays, composed scenes, simulated calls
 │   ├── tasks.py            tower, restack, arrange, example
 │   └── solve.py            run a task in a scene (records it for bep.replay)
 │

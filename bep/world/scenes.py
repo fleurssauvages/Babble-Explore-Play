@@ -93,6 +93,40 @@ def _spot_fn(env, fix_poses):
     return fn
 
 
+def home_spots(env, gap: float = 0.04) -> dict[str, tuple[float, float]]:
+    """Each free body's designated table spot: the bodies in name order along the nearest ring of the table area in
+    front of the robot (an ordered default scene), each clear of the fixtures and of the other bodies' spots by
+    ``gap``.  Every placement of a body on the table aims at its own spot (bep.explore.library.resolve_target, the
+    brains' ``spot``), so exploration, play and tasks read "X on the table" in one frame."""
+    homes = getattr(env, "_homes", None)
+    if homes is not None:
+        return homes
+    fix = {n: env.model.body_pos[env.fix_bid[n]][:2] for n in env.fixtures}
+    radius = {n: float(np.hypot(*np.asarray(env.shape(n).half, float)[:2])) for n in env.free}
+    homes, taken = {}, []
+    step = 2 * max(radius.values(), default=0.03) + gap
+    rings = np.arange(TABLE_RHO[0], TABLE_RHO[1] + 1e-9, step)
+    for n in sorted(env.free):
+        done = False
+        for rho in rings:
+            for a in np.arange(-TABLE_ANGLE, TABLE_ANGLE + 1e-9, 0.25 * step / rho):
+                p = np.array([rho * np.cos(a), rho * np.sin(a)])
+                if any(np.linalg.norm(p - np.asarray(fp[:2])) <= float(np.hypot(*env.fixtures[f].part.half[:2])) + 0.12
+                       for f, fp in fix.items()):
+                    continue
+                if all(np.linalg.norm(p - q) > radius[n] + r + gap for q, r in taken):
+                    homes[n] = (float(p[0]), float(p[1]))
+                    taken.append((p, radius[n]))
+                    done = True
+                    break
+            if done:
+                break
+        if not done:
+            raise RuntimeError(f"no designated table spot for {n}")
+    env._homes = homes
+    return homes
+
+
 def table_spot_fn(env):
     """Table spots clear of the scene's fixtures (at their current poses)."""
     poses = {n: env.model.body_pos[env.fix_bid[n]][:2] for n in env.fixtures}

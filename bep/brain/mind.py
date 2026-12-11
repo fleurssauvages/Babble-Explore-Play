@@ -1,34 +1,30 @@
-"""Imagine and dream: calls run in a simulated copy of the scene, apart from play's executed calls.
+"""Dream: at sleep, calls run in a simulated copy of the scene, apart from play's executed calls.
 
-Both build a state and run the schemas' calls from it with the learning's executor; their records (mind.jsonl)
-are tagged by source ("imagined", "dreamed", "relabeled") and weighted below executed calls (MIND['weight']) in
-every model fit: the effect models, the preconditions and their splits.  Competences and held-out checks use
-executed calls only.
+The dream restores play's recorded start states and runs the schemas' calls from them with the learning's
+executor; its records (mind.jsonl) are tagged by source ("dreamed", "relabeled") and weighted below executed
+calls (MIND['weight']) in every model fit: the effect models, the preconditions and their splits.  Competences
+and held-out checks use executed calls only.
 
-* Composed scenes (imagine, and dream's recombination): bodies of a random layout are put in relation with
-  each other, each relation instance (q, u, v) at a relative pose taken from a source: the goal nodes of the
-  primitive making q (what exploration reached), or remembered instances (poses read from the states play
-  started its calls from).  A support is never moved once something rests on it, so the instances compose
-  into stacks and rows.  A scene is kept only if, after settling, every composed instance holds with every
-  body at rest.
-* Imagine (an activity, bep.learn): from a composed scene (or a random layout), the goal whose imagined plan
-  has a success probability nearest 1/2 is pursued with the brain; each call records the effect model's
-  predicted success, and the block's competence is how well those predictions matched the calls' outcomes.
-* Dream (at sleep): play's calls of the epoch are replayed from their recorded start states (failures first):
+* Replay: play's calls of the epoch are replayed from their recorded start states (failed and successful ones,
+  MIND["dream_fail_share"]):
   * counterfactuals: other calls from the same start (another primitive, body, target);
   * hindsight: a call that missed its goal but made another relation of X counts as a success of the primitive
     making that relation, from the same start (its context read again for that primitive);
-  * recombination: the relation instances of the remembered states give relative poses for new scenes,
-    kept for the next epochs' imagine blocks;
   * consolidation: the records join the models' fits at this sleep (bep.play.schemas runs after the dream).
+* Recombination: the relation instances of the remembered states give relative poses, and bodies of a random
+  layout are put in relation with each other at those poses.  A support is never moved once something rests on
+  it, so the instances compose into stacks and rows.  A scene is kept only if, after settling, every composed
+  instance holds with every body at rest.
+* The dream's states, its composed scenes and the starts it replayed (dream_states.pkl), are the scene starts of
+  babble (bep.learn.Loop.schema_bases) and of exploration (start states and goal seeds, bep.explore).
 """
 from __future__ import annotations
 
 import numpy as np
 
-from ..config import MIND, PROBE, TABLE
+from ..config import MIND, PLAY, PROBE, TABLE
 from ..world.geometry import Spot, characteristic_length, quat_to_mat, yaw_q
-from ..world.graph import as_tuples, object_poses, relation_graph
+from ..world.graph import as_tuples, relation_graph
 from ..world.objects import VIEW_S
 
 
@@ -47,24 +43,6 @@ def _relative(env, u, v):
     pu, yu = _pose(env, u)
     pv, yv = _pose(env, v)
     return yaw_rot(-yv) @ (pu - pv), yu - yv
-
-
-def goal_poses(lib, R) -> dict:
-    """Relative poses (X relative to Y, kinds of X and Y) of the goal nodes of the object-object primitives with a
-    body as Y: what exploration reached.  {relation: [(kinds, pXY, yawXY), ...]}"""
-    from ..explore.primitive import ctx_pair
-    from ..world.relations import CC
-    out: dict = {}
-    for t, (prim, field, *_) in lib.items():
-        if prim.kind != CC:
-            continue
-        archive = field.roadmap._archive
-        for nd in archive.nodes:
-            if not nd.goal or ctx_pair(nd.B_pose)[1] == "spot":
-                continue
-            cfg = prim.node_cfg(nd)
-            out.setdefault(t, []).append((tuple(cfg.pair), np.asarray(cfg.pXY, float), float(cfg.yawXY)))
-    return out
 
 
 def memory_poses(env, R) -> dict:
@@ -135,13 +113,6 @@ def compose(env, R, rng, poses: dict) -> dict | None:
     return None
 
 
-def _goal_poses_cached(lib, R, key):
-    from ..workers import CACHE
-    if CACHE.get("mind_poses_key") != key:
-        CACHE["mind_poses"], CACHE["mind_poses_key"] = goal_poses(lib, R), key
-    return CACHE["mind_poses"]
-
-
 def _restore(env, state, ctrl) -> None:
     import mujoco
     env.set_state(np.asarray(state, float), np.asarray(ctrl, float))
@@ -153,71 +124,10 @@ def _tag(rec: dict, source: str, **kw) -> dict:
     return rec
 
 
-# ------------------------------------------------------------------ imagine (worker side)
-def imagine_episode(task: dict) -> dict:
-    """From a composed scene (a dream's, or one composed from the goal nodes) or a random layout, pursue the
-    imagined goal of intermediate predicted difficulty with the brain; every call is recorded as imagined, with
-    the effect model's predicted success before it."""
-    from ..brain.goal import Goal
-    from ..play.play import _tgt, call_and_record
-    from .imagine import _choose_goal, _setup
-    got = _setup(task)
-    empty = {"recs": [], "starts": [], "pred": None, "real": None, "composed": False}
-    if got is None:
-        return empty
-    env, R, lib, brain, s0, rng, poses = got
-    composed = False
-    if rng.random() < MIND["compose_p"]:
-        scenes = task.get("scenes") or []
-        if scenes and rng.random() < 0.5:                         # a scene recombined from memory by a dream
-            sc = scenes[int(rng.integers(len(scenes)))]
-            _restore(env, sc["state"], sc["ctrl"])
-            composed = True
-        else:                                                     # composed from what exploration reached
-            got_scene = compose(env, R, rng, _goal_poses_cached(lib, R, (task["run"], task["version"], tuple(sorted(lib)))))
-            composed = got_scene is not None
-        if not composed:                                          # (compose left a random layout: start again)
-            got = _setup(task)
-            env, R, lib, brain, s0, rng, poses = got
-        else:
-            s0 = brain.model.abstract(as_tuples(relation_graph(env, R)))
-            poses = object_poses(env)
-    g = _choose_goal(brain, s0, poses, R, rng)
-    if g is None:
-        return empty
-    req_l, n, pred = g
-    req = set(map(tuple, req_l))
-    cc, hc = {r.name for r in R.cc}, [r.name for r in R.hc]
-    forbid = {(q, u, v) for q in cc for u in env.cubes for v in env.cubes if u != v and (q, u, v) not in req}
-    goal = Goal(req, hc, True, forbid)
-    brain.set_goal(goal)
-    recs, starts = [], []
-    models = brain.model.models
-    for step in range(n + 2):
-        rels = as_tuples(relation_graph(env, R))
-        if goal.unmet(rels) == 0:
-            break
-        p0 = object_poses(env)
-        key, spot, info = brain.decide(rels, p0)
-        if key is None:
-            break
-        t, x, tt = key
-        target = Spot(float(spot[0]), float(spot[1]), 0.0) if tt == "spot" else tt
-        p_pred = float(models[t].p_ok(set(rels), p0, x, _tgt(target))) if t in models else None
-        rec, start = call_and_record(env, R, lib, t, x, target)
-        _tag(rec, "imagined", imagined_goal=sorted(map(list, req)), episode=task["seed"], step=step,
-             p_pred=None if p_pred is None else round(p_pred, 4), composed=composed)
-        recs.append(rec)
-        starts.append(start)
-        brain.observe(rels, key, rec["time"], as_tuples(relation_graph(env, R)), object_poses(env), rec["result"])
-    real = float(goal.unmet(as_tuples(relation_graph(env, R))) == 0)
-    return {"recs": recs, "starts": starts, "pred": pred, "real": real, "goal": sorted(map(list, req)),
-            "composed": composed}
-
-
-# ------------------------------------------------------------------ dream (worker side)
 def _context_record(env, R, lib, rec: dict, t: str, x: str, target) -> dict:
-    """A relabelled call's record: the original call's facts, its context at the start read for primitive t."""
+    """A relabelled call's record: the original call's facts, its context at the start read for primitive t.  It
+    finished as far as t goes (result "done"); its duration is the original call's, not the time t's relation
+    took, so it is marked unknown (``time_known``: the duration models leave it out)."""
     from ..babble.events import flags
     from ..play.play import _tgt
     prim, field, *_ = lib[t]
@@ -226,8 +136,9 @@ def _context_record(env, R, lib, rec: dict, t: str, x: str, target) -> dict:
     z0, m0 = rel0["z"], int(rel0["mode"])
     phi0, hop0 = float(field.value(z0, m0)), float(field.roadmap.near(z0, m0))
     out = {k: rec[k] for k in ("objects", "parts", "shapes", "before", "after", "pose_before", "pose_after",
-                               "relations", "result", "time", "state0", "ctrl0") if k in rec}
-    out.update(primitive=t, x=x, target=_tgt(target), success=True, flags0=[int(v) for v in flags(view0)],
+                               "relations", "rel_keys", "time", "state0", "ctrl0") if k in rec}
+    out.update(primitive=t, x=x, target=_tgt(target), success=True, result="done", time_known=False,
+               flags0=[int(v) for v in flags(view0)],
                phi0=round(phi0, 3), hop0=round(hop0, 3) if np.isfinite(hop0) else None)
     return out
 
@@ -237,7 +148,7 @@ def dream_state(task: dict) -> dict:
     the relation instances met (for recombination)."""
     from ..explore.field import covered
     from ..explore.library import bindings, resolve_target
-    from ..play.effect import made_instance
+    from ..play.effect import displacement, made_instance
     from ..play.play import _library, _tgt, call_and_record
     from ..world.relations import CC, HC
     env, R, lib, _ = _library(task["run"], task["version"], task["scene"])
@@ -251,17 +162,19 @@ def dream_state(task: dict) -> dict:
     _restore(env, rec["state0"], rec["ctrl0"])
     remember()
     origin = {"dream_of": [rec.get("epoch"), rec.get("episode"), rec.get("step")]}
-    # hindsight: what the call made of X instead of its goal
+    # hindsight: what the call made of X instead of its goal (an object-object relation only if X moved: one
+    # that appears while X stays put held but for the hand, bep.play.effect.call_succeeded)
     if not rec["success"]:
         before, after = {tuple(i) for i in rec["before"]}, {tuple(i) for i in rec["after"]}
         x = rec["x"]
+        moved = displacement(rec["pose_before"], rec["pose_after"], x, env.shape(x))
         for q, u, v in sorted(after - before):
             if q not in lib:
                 continue
             kind = lib[q][0].kind
             if kind == HC and v == x:
                 call = (q, x, None)
-            elif kind == CC and u == x:
+            elif kind == CC and u == x and moved >= PLAY["min_move"]:
                 call = (q, x, Spot(*rec["pose_after"][x][:2], 0.0) if v == TABLE else v)
             else:
                 continue
@@ -276,7 +189,7 @@ def dream_state(task: dict) -> dict:
     for t in lib:
         prim, field, *_ = lib[t]
         for x, y in bindings(env, prim):
-            target = resolve_target(env, y, rng)
+            target = resolve_target(env, y, rng, x)
             if made_instance(prim.kind, t, x, target) in rels:
                 continue
             if t == rec["primitive"] and x == rec["x"] and (_tgt(target) == rec["target"] or y == "spot"):
@@ -314,6 +227,12 @@ class DreamExtension:
 
     def __init__(self):
         self.scenes: list = []
+        self.replayed: list = []               # the start states the dreams replayed (play's executed calls)
+
+    def pool(self) -> list:
+        """The dream's states: its composed scenes and the starts it replayed (babble's and exploration's scene
+        starts)."""
+        return [{"state": sc["state"], "ctrl": sc["ctrl"]} for sc in self.scenes] + list(self.replayed)
 
     def sleep(self, loop) -> dict:
         import json
@@ -332,8 +251,10 @@ class DreamExtension:
         fails = [r for r in recent if not r["success"]]
         oks = [r for r in recent if r["success"]]
         n = MIND["dream_states"] * loop.pool.n
-        pick = [fails[i] for i in rng.permutation(len(fails))[:n]]
-        pick += [oks[i] for i in rng.permutation(len(oks))[:max(0, n - len(pick))]]
+        nf = min(len(fails), int(round(MIND["dream_fail_share"] * n)))   # failures and successes alike (a dream
+        pick = [fails[i] for i in rng.permutation(len(fails))[:nf]]       # of failures only would teach a world
+        pick += [oks[i] for i in rng.permutation(len(oks))[:n - len(pick)]]   # of failure contexts)
+        pick += [fails[i] for i in rng.permutation(len(fails))[nf:nf + max(0, n - len(pick))]]
         if not pick:
             return {"dream": {"replayed": 0}}
         version = library_version(loop.out)
@@ -345,7 +266,7 @@ class DreamExtension:
         for r in recs:
             r["epoch"] = epoch
         loop.player.add_mind(recs)
-        # recombination: scenes from the remembered relative poses, for the next epochs' imagine blocks
+        # recombination: scenes from the remembered relative poses (babble's and exploration's starts)
         poses: dict = {}
         for o in outs:
             for q, lst in o["poses"].items():
@@ -359,6 +280,11 @@ class DreamExtension:
         self.scenes = (self.scenes + scenes)[-MIND["scenes_cap"]:]
         with open(loop.out / "mind_scenes.pkl", "wb") as f:
             pickle.dump(self.scenes, f)
+        # the dream's states (its composed scenes and the starts it replayed): exploration's scene starts
+        self.replayed = (self.replayed + [{"state": np.asarray(r["state0"], float), "ctrl": np.asarray(r["ctrl0"], float)}
+                                          for r in pick])[-MIND["scenes_cap"]:]
+        with open(loop.out / "dream_states.pkl", "wb") as f:
+            pickle.dump(self.pool(), f)
         by = {}
         for r in recs:
             c = by.setdefault(r["source"], [0, 0])
@@ -377,15 +303,8 @@ class DreamExtension:
         if p.exists():
             with open(p, "rb") as f:
                 self.scenes = pickle.load(f)
+        p = loop.out / "dream_states.pkl"
+        if p.exists():
+            with open(p, "rb") as f:
+                self.replayed = pickle.load(f)[len(self.scenes):]
 
-
-def imagine_competence(outs) -> tuple[float | None, dict]:
-    """How well the effect models predicted the imagined calls (1 - mean |predicted - outcome|), and stats."""
-    calls = [r for o in outs for r in o["recs"] if r.get("p_pred") is not None]
-    err = [abs(r["p_pred"] - float(r["success"])) for r in calls]
-    st = {"calls": sum(len(o["recs"]) for o in outs), "predicted_calls": len(calls),
-          "composed": sum(bool(o.get("composed")) for o in outs),
-          "call_success": round(float(np.mean([r["success"] for o in outs for r in o["recs"]])), 3)
-          if any(o["recs"] for o in outs) else None,
-          "mean_abs_error": round(float(np.mean(err)), 3) if err else None}
-    return (1.0 - float(np.mean(err))) if err else None, st

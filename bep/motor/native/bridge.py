@@ -113,6 +113,40 @@ def _field(spec, field) -> None:
     spec.update(tau=float(field.tau), cap=float(field.cap), k=int(field.k), unexplored=float(FIELD["unexplored_s"]))
 
 
+def _terms(spec, cost, env, Rall) -> None:
+    """The spec of PrimitiveCost._terms_cost: Phi as the field or map gives it (no blending, the map's mean
+    only), the goal reward if listed, the keep term (its instances as PrimitiveCost.keep_inst, until the goal holds),
+    the barriers PrimitiveCost kept; no safety or leave-alone terms."""
+    from ...world.geometry import Spot
+    terms = cost.terms
+    spec.update(blend=0, keep_until_goal=1, safety_w=0.0, w_break=float(cost.w_break), w_step=float(cost.w_step),
+                leave_quat=np.zeros(0, np.int32), leave_vel=np.zeros(0, np.int32), leave_length=np.zeros(0),
+                barrier_d=np.asarray(cost.barrier_d, np.int32), barrier_t=np.asarray(cost.barrier_t, np.int32))
+    if "goal" not in terms:
+        spec["goal_reward"] = 0.0
+    if spec.get("net") is not None:
+        spec["net"] = dict(spec["net"], unc=0.0, support_pooled=None)
+        spec["net"].pop("support", None)
+    if "phi" not in terms:                         # no field: Phi 0 everywhere
+        spec.update(trees={}, pooled=None, net=None, cap=0.0)
+    names = [r.name for r in cost.prim.R.relations]
+    extra = [k.r for k in cost.keep_inst if k.r.name not in names]
+    extra = list({r.name: r for r in extra}.values())
+    rels = spec["rels"][:len(names)] + _relations_list(extra)
+    names = names + [r.name for r in extra]
+    keep_rel, keep_pair = [], []
+    for k in cost.keep_inst:
+        if k.kind == SC:
+            a, b = k.x, next(n for n in env.cubes if n != k.x)
+        elif k.kind == HC:
+            a, b = k.y, Spot(0.0, 0.0, 0.0)
+        else:
+            a, b = k.x, k.y
+        keep_rel.append(names.index(k.r.name))
+        keep_pair.append(_pair(env, a, b))
+    spec.update(rels=rels, keep_rel=np.array(keep_rel, np.int32), keep_pair=keep_pair)
+
+
 class Engine:
     """One fused evaluator (per thread count), the spec set lazily for whichever cost is evaluated."""
 
@@ -156,7 +190,7 @@ def attach(cost):
             spec["rels"] = spec["rels"] + _relations_list(extra)
             names = names + [r.name for r in extra]
         keep_rel, keep_pair = [], []
-        for k in cost.keep:
+        for k in (cost.keep if getattr(cost, "terms", None) is None else []):   # (the listed terms: _terms)
             r = Rall.get(k.rel)
             other = next(n for n in env.cubes if n != k.x) if r.kind == SC else k.y
             keep_rel.append(names.index(k.rel))
@@ -172,6 +206,8 @@ def attach(cost):
                     barrier_sigma=float(EXEC["barrier_sigma"]))
         spec.update(barrier_w=float(EXEC["barrier_weight"]),
                     goal_reward=float(EXEC["goal_reward"]))
+        if getattr(cost, "terms", None) is not None:     # only the listed terms (PrimitiveCost._terms_cost)
+            _terms(spec, cost, env, Rall)
     elif name == "LocalTargetCost":                   # reverse Go-Explore validation toward a node
         from ...config import CONTROL_DT
         spec = _base(cost.env, cost.prim, "A", "B")

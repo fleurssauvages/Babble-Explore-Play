@@ -13,16 +13,18 @@ works.  Two things are learned from play's calls:
   literal in role form, e.g. r0(O, X): something rests on X) splits it into *variants*, each with its own
   success statistics and its own practice: the arbiter can give exploration of a variant its own blocks, which
   start from that variant's failed calls (bep.explore.explore).  A split needs SCHEMA['split_gain'] bits of
-  information gain and SCHEMA['split_min'] calls on each side; variants whose rates no longer differ are
-  merged back, and two schemas whose goal relations fire on mostly the same states are merged (the one with
-  the better executor stays).
+  information gain, SCHEMA['split_min'] calls on each side, and to beat chance: its gain must exceed what the
+  best indicator reaches on outcomes shuffled among the calls (a permutation test at level SCHEMA['split_alpha'],
+  so that the maximum over dozens of indicators is not mistaken for structure); variants whose rates no longer
+  differ are merged back, and two schemas whose goal relations fire on mostly the same states are merged (the
+  one with the better executor stays, once both have been explored; the merge is remembered, so the relation
+  read again at the next sleep does not come back).
 
 Splits and merges happen only at sleep, between epochs.
 """
 from __future__ import annotations
 
 import json
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -52,29 +54,57 @@ def entropy(p: float) -> float:
     return float(-(p * np.log2(p) + (1 - p) * np.log2(1 - p)))
 
 
-def best_split(recs: list[dict]) -> dict | None:
-    """The indicator with the largest information gain about success (both sides >= split_min calls).  Records
-    count by their "weight" (simulated calls of imagine and dream less than executed ones)."""
+def _entropy_v(p) -> np.ndarray:
+    p = np.clip(p, 1e-9, 1 - 1e-9)
+    return -(p * np.log2(p) + (1 - p) * np.log2(1 - p))
+
+
+def _gains(B: np.ndarray, y: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """Information gain about y of every indicator column of B (records weighted by w); -inf where a side has
+    fewer than split_min calls."""
+    n1 = w @ B
+    n0 = w.sum() - n1
+    s1 = (w * y) @ B
+    s0 = (w * y).sum() - s1
+    with np.errstate(divide="ignore", invalid="ignore"):
+        p1, p0 = s1 / np.maximum(n1, 1e-12), s0 / np.maximum(n0, 1e-12)
+    share = n1 / w.sum()
+    g = _entropy_v(np.average(y, weights=w)) - (share * _entropy_v(p1) + (1 - share) * _entropy_v(p0))
+    g[(n1 < SCHEMA["split_min"]) | (n0 < SCHEMA["split_min"])] = -np.inf
+    return g
+
+
+def best_split(recs: list[dict], test: bool = True) -> dict | None:
+    """The indicator with the largest information gain about success (both sides >= split_min calls), with
+    its permutation p-value (``test``: the share of SCHEMA['split_perms'] outcome shuffles in which some
+    indicator gains as much).  Records count by their "weight" (the dream's simulated calls less than
+    executed ones)."""
     y = np.array([r["success"] for r in recs], float)
     w = np.array([float(r.get("weight", 1.0)) for r in recs])
     if w.sum() < SCHEMA["min_calls"] or y.min() == y.max():
         return None
-    H = entropy(np.average(y, weights=w))
     ind = [indicators(r) for r in recs]
-    cand = Counter(i for s in ind for i in s)
-    best = None
-    for name, n in cand.items():
-        has = np.array([name in s for s in ind])
-        n1, n0 = w[has].sum(), w[~has].sum()
-        if n1 < SCHEMA["split_min"] or n0 < SCHEMA["split_min"]:
-            continue
-        p1, p0 = np.average(y[has], weights=w[has]), np.average(y[~has], weights=w[~has])
-        share = n1 / (n1 + n0)
-        gain = H - (share * entropy(p1) + (1 - share) * entropy(p0))
-        if best is None or gain > best["gain"]:
-            best = {"indicator": name, "gain": round(float(gain), 4), "p_with": round(float(p1), 3),
-                    "p_without": round(float(p0), 3), "n_with": int(has.sum()), "n_without": int((~has).sum())}
-    return best
+    names = sorted({i for s in ind for i in s})
+    B = np.array([[name in s for name in names] for s in ind], float)
+    g = _gains(B, y, w)
+    if not np.isfinite(g).any():
+        return None
+    k = int(np.argmax(g))
+    has = B[:, k] > 0
+    p1, p0 = np.average(y[has], weights=w[has]), np.average(y[~has], weights=w[~has])
+    pval = None
+    if test:
+        rng = np.random.default_rng(0)
+        perm = [float(np.max(_gains(B, y[rng.permutation(len(y))], w))) for _ in range(SCHEMA["split_perms"])]
+        pval = (1 + sum(v >= g[k] for v in perm)) / (1 + len(perm))
+    return {"indicator": names[k], "gain": round(float(g[k]), 4), "p_with": round(float(p1), 3),
+            "p_without": round(float(p0), 3), "n_with": int(has.sum()), "n_without": int((~has).sum()),
+            "p_value": None if pval is None else round(float(pval), 4)}
+
+
+def significant(s: dict | None) -> bool:
+    return s is not None and s["gain"] >= SCHEMA["split_gain"] and (s["p_value"] is None
+                                                                       or s["p_value"] <= SCHEMA["split_alpha"])
 
 
 # ------------------------------------------------------------------ the precondition network
@@ -107,14 +137,27 @@ def load_preconditions(path) -> dict:
 
 
 def features(model: EffectModel, rec: dict) -> np.ndarray:
+    """Relational features (bep.play.effect), contact flags, Phi and the distance to the graph at the start (each
+    with an indicator of whether it is known: a state the field does not reach has none, and a value put in its
+    place would be read as one)."""
     rel = model.phi(rec)[:model.nrel]
     fl = np.zeros(len(FLAGS) + 1)                       # fingers as a count, the rest as booleans
     if rec.get("flags0"):
         fl[:len(FLAGS)] = rec["flags0"]
     phi = rec.get("phi0")
     hop = rec.get("hop0")
-    cont = np.array([phi if phi is not None else 30.0, min(hop, 10.0) if hop is not None else 10.0], float)
+    cont = np.array([phi if phi is not None else 0.0, float(phi is not None),
+                     min(hop, SCHEMA["hop_clip"]) if hop is not None else 0.0, float(hop is not None)], float)
     return np.concatenate([rel, fl, cont])
+
+
+def feature_matrix(model: EffectModel, recs: list[dict]) -> np.ndarray:
+    """features() of every record, relations a record did not know (or knew under another definition) imputed
+    by the mean over those that did (bep.play.effect.EffectModel._impute)."""
+    X = np.array([features(model, r) for r in recs])
+    if len(X):
+        X[:, :model.nrel] = model._impute(X[:, :model.nrel], recs)
+    return X
 
 
 class Precondition:
@@ -125,7 +168,15 @@ class Precondition:
 
     def fit(self, X: np.ndarray, y: np.ndarray, seed: int = 0, w: np.ndarray | None = None) -> "Precondition":
         import torch
+        threads = torch.get_num_threads()
         torch.set_num_threads(4)
+        try:
+            return self._fit(X, y, seed, w)
+        finally:
+            torch.set_num_threads(threads)
+
+    def _fit(self, X, y, seed, w):
+        import torch
         rng = np.random.default_rng(seed)
         self.mu, self.sd = X.mean(0), X.std(0) + 1e-6
         Xn = torch.tensor((X - self.mu) / self.sd, dtype=torch.float32)
@@ -179,24 +230,32 @@ def _logloss(y, p) -> float:
     return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
 
 
+def _origin(r) -> tuple:
+    return (r.get("epoch"), r.get("episode"), r.get("step"))
+
+
 def evaluate(model_of, recs: list[dict], k: int = 3, extra: list | None = None) -> dict:
     """Held-out (k-fold) log-loss of the precondition network, the original effect model's logistic success
     model, and the base rate, on executed calls ``recs``; ``extra`` (simulated calls, weighted) are added to
-    every training fold, never tested on."""
+    every training fold, never tested on, except those dreamed from a test call's own start (they would show the
+    fold its test states)."""
     extra = extra or []
     rng = np.random.default_rng(0)
     idx = rng.permutation(len(recs))
     y = np.array([r["success"] for r in recs], float)
+    m0 = model_of()
+    Xall = feature_matrix(m0, recs + extra)
     out = {"net": [], "effect": [], "base": []}
     for f in np.array_split(idx, k):
         test = set(f.tolist())
-        tr = [recs[i] for i in idx if i not in test] + extra
+        held = {_origin(recs[i]) for i in f}
+        ex = [j for j, r in enumerate(extra) if tuple(r.get("dream_of") or (None,) * 3) not in held]
+        tri = [i for i in idx if i not in test] + [len(recs) + j for j in ex]
+        tr = [recs[i] for i in idx if i not in test] + [extra[j] for j in ex]
         te = [recs[i] for i in f]
         if len({r["success"] for r in tr}) < 2:
             continue
-        m = model_of()
-        Xtr = np.array([features(m, r) for r in tr])
-        Xte = np.array([features(m, r) for r in te])
+        Xtr, Xte = Xall[tri], Xall[list(f)]
         ytr, yte = np.array([r["success"] for r in tr], float), y[f]
         wtr = np.array([float(r.get("weight", 1.0)) for r in tr])
         pn, _ = Precondition().fit(Xtr, ytr, w=wtr).predict(Xte)
@@ -212,12 +271,70 @@ def evaluate(model_of, recs: list[dict], k: int = 3, extra: list | None = None) 
     return {k: round(float(np.mean(v)), 4) if v else None for k, v in out.items()}
 
 
+def context_now(task: dict) -> dict:
+    """Phi and the distance to the graph at each record's start, read with the schemas' current fields (worker
+    side): a record keeps what the field said when it was made, while the fields are rebuilt every sleep."""
+    from ..world.geometry import Spot
+    from ..world.objects import VIEW_S
+    from .play import _library
+    import mujoco
+    env, R, lib, _ = _library(task["run"], task["version"], task["scene"])
+    out = []
+    for r in task["recs"]:
+        t = r["primitive"]
+        if t not in lib or r.get("state0") is None or np.size(r["state0"]) != env.nstate:
+            out.append(None)
+            continue
+        prim, field, _ = lib[t]
+        env.set_state(np.asarray(r["state0"], float), np.asarray(r["ctrl0"], float))
+        mujoco.mj_forward(env.model, env.data)
+        tg = r["target"]
+        target = None if tg is None else (tg if isinstance(tg, str) else Spot(float(tg[0]), float(tg[1]), 0.0))
+        rel = prim.rel(env, env.pair_view(env.sensors(), r["x"], prim.reference(env, r["x"], target)), VIEW_S)
+        z, m = rel["z"], int(rel["mode"])
+        phi, hop = float(field.value(z, m)), float(field.roadmap.near(z, m))
+        out.append((phi if np.isfinite(phi) else None, hop if np.isfinite(hop) else None))
+    return {"ctx": out}
+
+
+def refresh_contexts(loop, recs: list[dict]) -> None:
+    """Re-read phi0 / hop0 of the records with the current fields (on the pool), in place."""
+    from ..play.play import library_version
+    todo = [r for r in recs if r.get("state0") is not None]
+    if not todo:
+        return
+    version = library_version(loop.out)
+    chunks = [todo[k::loop.pool.n] for k in range(loop.pool.n)]
+    tasks = [{"run": str(loop.out), "version": version, "scene": loop.scene_name,
+              "recs": [{k: r.get(k) for k in ("primitive", "x", "target", "state0", "ctrl0")} for r in c]}
+             for c in chunks if c]
+    outs = loop.pool.map("bep.play.schemas:context_now", tasks)
+    for c, o in zip([c for c in chunks if c], outs):
+        for r, v in zip(c, o["ctx"]):
+            if v is not None:
+                r["phi0"], r["hop0"] = v
+
+
 # ------------------------------------------------------------------ the loop extension
 class SchemaExtension:
     """Sleep: fit the preconditions, split or merge schemas; activities: exploration of each variant."""
 
     def __init__(self):
         self.variants: dict[str, dict] = {}            # "t|indicator" -> {"target", "indicator", "with": bool, ...}
+        self.merged: list = []                         # definitions of relations merged away (Relation.key())
+
+    def load(self, loop) -> None:
+        """Resume: the variants and the merges of the run so far."""
+        p = loop.out / "schemas.json"
+        if p.exists():
+            st = json.loads(p.read_text())
+            self.variants = st.get("variants", {})
+            self.merged = [tuple(json.loads(k)) if isinstance(k, str) else k for k in st.get("merged_keys", [])]
+
+    def keep_prims(self, prims: list, R) -> list:
+        """The schemas read at a sleep, without those whose relation was merged into another."""
+        gone = {json.dumps(k) for k in self.merged}
+        return [p for p in prims if json.dumps(R.get(p["target"]).key()) not in gone]
 
     def _context(self, v: dict):
         name, want = v["indicator"], v["with"]
@@ -229,8 +346,10 @@ class SchemaExtension:
         if not path.exists() or not loop.prims:
             return {}
         # the latest calls only (as the play models): a schema that improved is not judged by its old failures
-        play = [r for r in load(path)[-PLAY["history_cap"]:] if "flags0" in r]
+        from .play import cap_per_primitive
+        play = [r for r in cap_per_primitive(load(path), PLAY["history_cap"]) if "flags0" in r]
         mind = [r for r in loop.player.mind if "flags0" in r] if MIND["enabled"] else []   # simulated, weighted
+        refresh_contexts(loop, play + mind)
         R = RelationSet.load(loop.out / "relations")
         report, states = {"splits": [], "merged": [], "preconditions": {}}, {}
         targets = {p["target"] for p in loop.prims}
@@ -239,7 +358,7 @@ class SchemaExtension:
             recs = [r for r in play + mind if r["primitive"] == v["target"]]
             s = best_split(recs)
             if v["target"] not in targets or s is None or s["indicator"] != v["indicator"] \
-                    or s["gain"] < SCHEMA["split_gain"] / 2:
+                    or s["gain"] < SCHEMA["split_gain"] / 2 or (s["p_value"] or 0.0) > SCHEMA["split_alpha"]:
                 report["merged"].append(key)
                 del self.variants[key]
         for t in sorted(targets):
@@ -249,7 +368,7 @@ class SchemaExtension:
                 continue
             model_of = lambda t=t: EffectModel.for_relations(R, t)              # noqa: E731
             m = model_of()
-            X = np.array([features(m, r) for r in recs + sim])
+            X = feature_matrix(m, recs + sim)
             y = np.array([r["success"] for r in recs + sim], float)
             w = np.array([float(r.get("weight", 1.0)) for r in recs + sim])
             pre = Precondition().fit(X, y, w=w)
@@ -258,7 +377,7 @@ class SchemaExtension:
                                           "success": round(float(np.mean([r["success"] for r in recs])), 3),
                                           "held_out_logloss": evaluate(model_of, recs, extra=sim)}
             s = best_split(recs + sim)
-            if s is not None and s["gain"] >= SCHEMA["split_gain"]:
+            if significant(s):
                 worse = s["p_with"] < s["p_without"]
                 key = f"{t}|{s['indicator']}" if worse else f"{t}|not {s['indicator']}"
                 if key not in self.variants:
@@ -271,33 +390,52 @@ class SchemaExtension:
         report["merged"] += self._merge_schemas(loop)
         np.savez_compressed(loop.out / "preconditions.npz",
                             **{f"{t}__{k}": v for t, st in states.items() for k, v in st.items()})
-        (loop.out / "schemas.json").write_text(json.dumps({"variants": self.variants, "report": report}, indent=1,
-                                                          default=float))
+        (loop.out / "schemas.json").write_text(json.dumps({"variants": self.variants, "report": report,
+                                                           "merged_keys": [json.dumps(k) for k in self.merged]},
+                                                          indent=1, default=float))
         report["variants"] = sorted(self.variants)
         return {"schemas": report}
 
     def _merge_schemas(self, loop) -> list:
         from ..world.objects import VIEW_S
         from ..world.relations import cc_features
+        from ..world.relations import hc_features
         R = loop.R_all
-        prims = [p for p in loop.prims if p["kind"] == "object-object"]
-        if len(prims) < 2:
-            return []
         f = np.load(loop.out / "probes.npz")
-        fc = cc_features(f["s2"], VIEW_S, "AB")
-        fires = {p["target"]: R.get(p["target"]).holds_f(fc) for p in prims}
+        # the stored states each kind of relation is read on: rest states (object-object), the hand's event
+        # states (hand-object: near-duplicate grasps compete as much as near-duplicate contacts)
+        views = {"object-object": cc_features(f["s2"], VIEW_S, "AB"),
+                 "hand-object": hc_features(f["ev_s"], VIEW_S, rotation=False) if len(f["ev_s"]) else None}
+        pairs = []
+        for kind, fv in views.items():
+            same = [p for p in loop.prims if p["kind"] == kind]
+            if fv is not None and len(same) >= 2:
+                pairs += [(a, b, fv) for i, a in enumerate(same) for b in same[i + 1:]]
+        if not pairs:
+            return []
+        fires = {}
+        for a, b, fv in pairs:
+            for p in (a, b):
+                if p["target"] not in fires:
+                    fires[p["target"]] = R.get(p["target"]).holds_f(fv)
         merged = []
-        for i, a in enumerate(prims):
-            for b in prims[i + 1:]:
-                fa, fb = fires[a["target"]], fires[b["target"]]
-                small = min(fa.sum(), fb.sum())
-                if small and (fa & fb).sum() >= SCHEMA["merge_overlap"] * small:
-                    sa = loop.explorers[a["target"]].history[-1]["success"] if loop.explorers[a["target"]].history else 0
-                    sb = loop.explorers[b["target"]].history[-1]["success"] if loop.explorers[b["target"]].history else 0
-                    drop = b if sa >= sb else a
-                    if drop in loop.prims:
-                        loop.prims.remove(drop)
-                        merged.append(f"{drop['target']} into {(a if drop is b else b)['target']}")
+        dropped: set = set()
+        for a, b, _ in pairs:
+            if a["target"] in dropped or b["target"] in dropped:     # (compared with one already merged away)
+                continue
+            fa, fb = fires[a["target"]], fires[b["target"]]
+            small = min(fa.sum(), fb.sum())
+            if small and (fa & fb).sum() >= SCHEMA["merge_overlap"] * small:
+                ha = loop.explorers[a["target"]].history if a["target"] in loop.explorers else []
+                hb = loop.explorers[b["target"]].history if b["target"] in loop.explorers else []
+                if not ha or not hb:                 # judged once both have been explored, not before
+                    continue
+                drop = b if ha[-1]["success"] >= hb[-1]["success"] else a
+                if drop in loop.prims:
+                    loop.prims.remove(drop)
+                    dropped.add(drop["target"])
+                    self.merged.append(R.get(drop["target"]).key())
+                    merged.append(f"{drop['target']} into {(a if drop is b else b)['target']}")
         if merged:
             (loop.out / "primitives.json").write_text(json.dumps(loop.prims, indent=1))
             loop._explorers()
@@ -310,7 +448,7 @@ class SchemaExtension:
         key = name.split(":", 1)[1]
         v = self.variants[key]
         ex = loop.explorers[v["target"]]
-        st = ex.run_block(loop.pool, focus=self._context(v))
+        st = ex.run_block(loop.pool, focus=self._context(v), deadline=getattr(loop, "deadline", None))
         st["variant"] = key
         return st, st["competence"]
 

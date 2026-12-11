@@ -145,6 +145,48 @@ class Hop:
         return "done" if self.t_grip >= HOG["grip_s"] else "gripping"
 
 
+class MacroHop:
+    """Replay a forward-arm edge's recorded motor command (bep.explore.explore._forward): a straight move of the
+    hand (stored in X's yaw frame, turned into X's current frame when the replay starts) with its turn, at
+    babble's speed, or a finger command; then the scene settles as it did when the edge was found.  This is how
+    a push found forward is executed: the hand moves through where X is, which no hop to a hand pose relative to
+    X can say."""
+
+    def __init__(self, env, motor, cmd):
+        from ..config import BABBLE
+        from ..babble.probe import _steps
+        self.env, self.motor, self.cmd = env, motor, np.asarray(cmd, float)
+        self.kind = int(round(self.cmd[0]))
+        self.n_cmd = _steps(BABBLE["move_s"] if self.kind == 1 else BABBLE["grip_s"])
+        self.n_settle = max(1, int(round(EXPLORE["fwd_settle_s"] / motor.dt)))
+        self.k, self.path = 0, None
+
+    def step(self, view, rel) -> str:
+        """One control step: "moving", "done" or "unreachable"."""
+        if self.path is None:
+            if self.kind == 1:
+                from ..world.hog import HAND_MIN_Z
+                _, yawA = _frame(view, "A")
+                p0, R0 = self.motor.p.copy(), self.motor.R.copy()
+                p1 = p0 + yaw_rot(yawA) @ self.cmd[1:4]
+                p1[2] = max(p1[2], HAND_MIN_Z + 0.005)
+                R1 = rotvec_mat(np.array([0.0, 0.0, self.cmd[4]])) @ R0
+                if not bool(reach_map().reachable(p1, R1)):
+                    return "unreachable"
+                self.path = (p0, p1, R0)
+            else:
+                self.env.data.ctrl[self.env.gi] = float(self.cmd[5])
+                self.path = ()
+        self.k += 1
+        if self.k <= self.n_cmd and self.kind == 1:
+            p0, p1, R0 = self.path
+            a = self.k / self.n_cmd
+            self.motor.step_toward(p0 + a * (p1 - p0), rotvec_mat(np.array([0.0, 0.0, a * self.cmd[4]])) @ R0)
+            return "moving"
+        self.motor.hold()
+        return "done" if self.k >= self.n_cmd + self.n_settle else "moving"
+
+
 def make_hop(env, motor, prim, cfg, rel, transit: str | None = None):
     """The hop toward a node: the hand to the node's configuration (see Hop); ``transit``: X's name, the way
     there planned around the bodies (a graph entry: no validated edge leads there)."""
@@ -162,7 +204,8 @@ def hog_validate(prim, env, rel0, task, out, view_fn):
     by_mode = {}
     m0 = int(rel0["mode"])
     motor = HandMotor(env)
-    hop = make_hop(env, motor, prim, task["cfg_target"], rel0)
+    macro = task.get("cmd") is not None and int(round(task["cmd"][0])) > 0
+    hop = MacroHop(env, motor, task["cmd"]) if macro else make_hop(env, motor, prim, task["cfg_target"], rel0)
     traj_z, traj_m = [rel0["z"]], [m0]
     goal_hold, dt = 0, motor.dt
     best, since = np.inf, 0
@@ -205,6 +248,8 @@ def hog_validate(prim, env, rel0, task, out, view_fn):
         if st == "done":                                     # the hop is over and nothing was reached
             out["status"] = "fail:missed"
             return out
+        if macro:                                            # a replayed command has its own length: no stall test
+            continue
         d = float(prim.goal_gap(rel["z"], task["z_target"])) if task["m_target"] == prim.goal_mode else \
             float(prim.distance(rel["z"], task["z_target"], task["m_target"]))
         d += 1.0 * (m != task["m_target"])
@@ -250,9 +295,11 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
     until a node of lower cost-to-go is reached; a hop that does not reach one within EXEC['hop_stall'] typical
     edge times ends the recovery, and Phi takes over again."""
     from .costs import PrimitiveCost
-    graph = {i for i in relation_graph(env, R) if i.y != TABLE}      # (the table instances are the brain's: the
+    full = relation_graph(env, R)
+    graph = {i for i in full if i.y != TABLE}      # (the table instances are the brain's: the
     watch = BreakWatch([i for i in graph if i.rel in [r.name for r in R.cc] and i.x != x])  # executor keeps and
-    cost = PrimitiveCost(env, prim, field, x, target, keep=sorted(graph, key=str))           # watches bodies)
+    kept = full if EXEC["cost_terms"] is not None else graph       # watches bodies; the listed terms' keep: all)
+    cost = PrimitiveCost(env, prim, field, x, target, keep=sorted(kept, key=str))
     pair = prim.role_pair(env, x, target)
     ref = prim.reference(env, x, target)
     g_cmd = float(env.data.ctrl[env.gi] * GRIP_MAX / 255.0)
@@ -266,6 +313,7 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
     stall = int(round(EXEC["stall_s"] / dt))
     best, since, hold, recoveries = np.inf, 0, 0, 0
     aim, aim_entry, recovery_entry, failed_entries = None, -1, -1, set()
+    macro = None                                      # a forward edge's command being replayed (floating hand)
     nav = field.roadmap
     hop_s = EXEC["hop_stall"] * (nav.edge_s + 0.5)
     for k in range(int(round(timeout / dt))):
@@ -287,6 +335,8 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
                 else:
                     aim = (j, k)
                     cost.set_waypoint(*nav.aim(j))
+                    if env.floating and nav.command(j) is not None:     # a forward edge: replay its command
+                        macro = MacroHop(env, HandMotor(env), nav.command(j))
                 if log is not None:
                     log.append((round(k * dt, 2), "node", int(j), round(float(nav.D[j]), 2)))
             elif (k - k_hop) * dt > hop_s:
@@ -319,10 +369,16 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
                 if log is not None:
                     log.append((round(k * dt, 2), "stalled", int(rel["mode"]), round(phi, 2)))
                 return {"result": "stalled", "time": (k + 1) * dt}
-        a, info = ctl.step(env.data, cost)
-        ctl.apply(env.data, a)
-        if log is not None and k % 20 == 0:
-            log.append((round(k * dt, 2), int(rel["mode"]), round(phi, 2), round(info["best_cost"], 1)))
+        if macro is not None:                                 # a recorded command replayed, the planner idle
+            st = macro.step(env.pair_view(sensors, x, ref), rel)
+            if st != "moving":
+                macro = None
+                ctl.reset(g_cmd=float(env.data.ctrl[env.gi] * GRIP_MAX / 255.0))
+        else:
+            a, info = ctl.step(env.data, cost)
+            ctl.apply(env.data, a)
+            if log is not None and k % 20 == 0:
+                log.append((round(k * dt, 2), int(rel["mode"]), round(phi, 2), round(info["best_cost"], 1)))
         if on_step is not None:
             on_step(k)
         if stop is not None and stop():
@@ -389,7 +445,9 @@ def run_primitive_hop(env, R, prim, field, x: str, target, *, timeout: float = E
             joining = True
             hop = make_hop(env, motor, prim, prim.retarget(nav.cfg(cur), pair), rel, transit=x)
         if hop is None:
-            hop = make_hop(env, motor, prim, prim.retarget(nav.aim_cfg(cur), pair), rel)
+            cmd = nav.command(cur)
+            hop = MacroHop(env, motor, cmd) if cmd is not None else \
+                make_hop(env, motor, prim, prim.retarget(nav.aim_cfg(cur), pair), rel)
         st = hop.step(view, rel)
         t_hop += dt
         if st == "unreachable":

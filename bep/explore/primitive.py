@@ -421,6 +421,11 @@ class DiscoveredPrimitive:
     def sample_ctx(self, rng, pair=None):
         pair = tuple(pair or self.kinds)
         fx = next((k for k in pair if is_fixture(k)), None)
+        if pair[1] == "spot":              # the table as Y: one of the bodies' designated spots (home_spots), unturned
+            from ..world.scenes import home_spots
+            homes = sorted(home_spots(self.world()).values())
+            hx, hy = homes[int(rng.integers(len(homes)))]
+            return np.r_[hx, hy, 0.0, TYPES.index(pair[0]), TYPES.index(pair[1])]
         if fx:
             reg = FIXTURES[fx].region
             anchor = np.array([rng.uniform(*reg[0]), rng.uniform(*reg[1]), rng.uniform(*reg[2])])
@@ -583,7 +588,7 @@ class DiscoveredPrimitive:
             v = rng.normal(size=3)
             v /= np.linalg.norm(v)
             key = "pXY" if op == "XY" else "pEX"
-            step = self.steps[op] * self.step_length(op, c.pair)
+            step = self.steps.get(f"{op}|{'-'.join(c.pair)}", self.steps[op]) * self.step_length(op, c.pair)
             setattr(c, key, getattr(c, key) + v * step * rng.uniform(0.3, 1.0))
             if op == "XY":
                 c.yawXY = float(c.yawXY + rng.normal(0, 0.2))
@@ -618,7 +623,7 @@ class DiscoveredPrimitive:
         if gap > 1e-6:
             d = (t - x) / gap + 0.3 * rng.normal(size=3)
             d /= np.linalg.norm(d)
-            step = self.steps[op] * self.step_length(op, c.pair)
+            step = self.steps.get(f"{op}|{'-'.join(c.pair)}", self.steps[op]) * self.step_length(op, c.pair)
             setattr(c, key, x + d * min(gap, step * rng.uniform(0.3, 1.0)))
         if op == "EX":                                   # and turn the hand toward the target's orientation
             v = mat_rotvec(target.rEX @ c.rEX.T)
@@ -670,15 +675,14 @@ class DiscoveredPrimitive:
 
     def _stacked_start(self, rng):
         """A start with the table as Y: a state where X (A) rests on another body (an end state of the chained
-        primitives, or a scene composed by dreams, the hand at home), the table spot under X's support within
-        reach; None when none is at hand.  The configuration carries the state and the spot (exact restarts)."""
-        from ..world.scenes import table_spot_fn
+        primitives, or a scene composed by dreams, the hand at home), the reference a designated table spot (as
+        every table goal, ``sample_ctx``); None when none is at hand.  The configuration carries the state and the
+        spot (exact restarts)."""
         env = self.world()
         sources = [(None, S, C) for _, S, C in self.chain] + \
             [(sc, None, None) for sc in self.composed if np.size(sc["state"]) == env.nstate]
         if not sources:
             return None
-        spot_fn = table_spot_fn(env)
         for _ in range(30):
             sc, S, C = sources[int(rng.integers(len(sources)))]
             if sc is not None:
@@ -692,12 +696,9 @@ class DiscoveredPrimitive:
                 env.set_state(S[k], C[k])
             mujoco.mj_forward(env.model, env.data)
             sens = env.sensors()
-            pA, hA = sens[env.sidx["A_pos"]], env.shape("A").half
-            top = env.support_top(pA, hA, sens)
-            if top <= 0.0 or pA[2] - hA[2] - top > 0.01:      # X does not rest on another body
+            if not self._rests_on_body(env, "A", sens):        # X does not rest on another body
                 continue
-            sx, sy, *_ = spot_fn(rng)
-            ctx = np.r_[sx, sy, rng.uniform(-np.pi, np.pi), TYPES.index(self.kinds[0]), TYPES.index("spot")]
+            ctx = self.sample_ctx(rng, (self.kinds[0], "spot"))
             set_reference(env, ctx)
             rel = self.rel(env, sens)
             if bool(self.is_goal(rel)) or int(rel["raw_mode"]) & self.carry_mask:   # (on the table, or held)
@@ -705,6 +706,45 @@ class DiscoveredPrimitive:
             cfg = self.cfg_from_view(env.pair_view(sens, "A", env.ref), env.data.ctrl, (self.kinds[0], "spot"))
             cfg.backdrop, cfg.ctx = (env.get_state(), env.data.ctrl.copy()), ctx
             return cfg, env, rel["z"], rel["mode"]
+        return None
+
+    @staticmethod
+    def _rests_on_body(env, n, sens) -> bool:
+        p, h = sens[env.sidx[f"{n}_pos"]], env.shape(n).half
+        top = env.support_top(p, h, sens)
+        return top > 0.0 and p[2] - h[2] - top <= 0.01
+
+    def _scene_start(self, rng, sc):
+        """A start from a scene (one of babble's restart states, bep.learn.Learner.schema_bases) with the hand at
+        home, its bodies in random roles: X and (object-object) the target drawn among the bodies of their kinds,
+        moved into the roles A and B (relabel); None when no draw leaves the target relation unmet."""
+        env = self.world()
+        if np.size(sc["state"]) != env.nstate:
+            return None
+        xs = [n for n in env.free if env.kinds[n] == self.kinds[0]]
+        two = self.kind == CC and not self.y_spot
+        for _ in range(10):
+            x = xs[int(rng.integers(len(xs)))]
+            ys = [n for n in env.free if n != x and env.kinds[n] == self.kinds[1]] if two else [None]
+            if not ys:
+                return None
+            st = self.relabel(sc["state"], sc["ctrl"], x, ys[int(rng.integers(len(ys)))])
+            if st is None:
+                continue
+            env.set_state(*st)
+            env.ref = "B"
+            if env.floating:
+                env.set_hand(*HAND_HOME)
+            env.turn_home_hand(rng)
+            env.data.ctrl[env.gi] = 255.0
+            mujoco.mj_forward(env.model, env.data)
+            if env.bad_penetration():
+                continue
+            rel = self.rel(env, env.sensors())
+            if bool(self.is_goal(rel)):
+                continue
+            view = env.pair_view(env.sensors(), "A", self.reference(env))
+            return self.cfg_from_view(view, env.data.ctrl, self.kinds), env, rel["z"], rel["mode"]
         return None
 
     def _set_end_state(self, env, source_pair, state, ctrl) -> bool:
@@ -764,7 +804,8 @@ class DiscoveredPrimitive:
     def sample_start(self, rng, chain: bool | None = None):
         """A start configuration: with probability composed_p (in a scene, once dreams composed some), a scene
         recombined from memory with the hand at home; else with probability chain_p (when earlier primitives
-        exist), an end state of one of their executed calls (``_start_from_end``); otherwise the hand at home and
+        exist), an end state of one of their executed calls (``_start_from_end``; an ordinary start when none can
+        be set up); otherwise the hand at home and
         the roles as in a probe rest state in which the target does not hold.
         Returns (cfg, pair world, z, mode)."""
         from ..world.hog import _place
@@ -779,21 +820,15 @@ class DiscoveredPrimitive:
             if got is not None:
                 return got
         if self.composed and chain is None and rng.random() < EXPLORE["composed_p"]:
-            sc = self.composed[int(rng.integers(len(self.composed)))]
-            if np.size(sc["state"]) == env.nstate:           # a scene recombined by a dream, the hand at home
-                env.set_state(sc["state"], sc["ctrl"])
-                env.ref = "B"
-                if env.floating:
-                    env.set_hand(*HAND_HOME)
-                env.turn_home_hand(rng)
-                env.data.ctrl[env.gi] = 255.0
-                mujoco.mj_forward(env.model, env.data)
-                if not env.bad_penetration():
-                    rel = self.rel(env, env.sensors())
-                    view = env.pair_view(env.sensors(), "A", self.reference(env))
-                    return self.cfg_from_view(view, env.data.ctrl, pair), env, rel["z"], rel["mode"]
+            got = self._scene_start(rng, self.composed[int(rng.integers(len(self.composed)))])
+            if got is not None:                              # one of babble's restart states, roles drawn
+                return got
         if self.chain and (rng.random() < EXPLORE["chain_p"] if chain is None else chain):
-            return self._start_from_end(rng)                # where an earlier primitive actually ended
+            try:
+                return self._start_from_end(rng)            # where an earlier primitive actually ended
+            except RuntimeError:                            # none could be set up: an ordinary start (unless
+                if chain:                                   # a chained one was required)
+                    raise
         ctx = self.sample_ctx(rng, pair)
         if self.kind == HC and not self.x_is_part:          # X resting on the table under the reference
             sx = kind_shape(pair[0])

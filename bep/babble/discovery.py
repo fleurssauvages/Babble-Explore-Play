@@ -27,11 +27,12 @@ def scene_info(scene: str) -> dict:
 
 
 def babble_block(pool, ev: Events, rng, seed: int, n: int | None = None, schema_bases=None,
-                 table_dir: Path | None = None) -> dict:
+                 table_dir: Path | None = None, deadline: float | None = None) -> dict:
     """One block of probes; returns its statistics (novelty: share of its events with rarely seen keys).
     ``schema_bases(k)``: k states the schemas reached, a share BABBLE['schema_p'] of the restarts start there.
     ``table_dir``: where the cell archive's bandit table is written for the workers (None: commands drawn from
-    the prior only)."""
+    the prior only).  ``deadline``: the time.time() at which the workers stop starting probes (each still makes
+    its chunk's first)."""
     n = n or BABBLE["block"]
     start_row, t0 = len(ev), time.time()
     first = len(ev.recs)
@@ -54,13 +55,17 @@ def babble_block(pool, ev: Events, rng, seed: int, n: int | None = None, schema_
     tasks = []
     for a in range(0, n, per):
         chunk = ids[a:a + per]
-        tasks.append({"seed": seed, "ids": chunk, "bandit": table,
+        tasks.append({"seed": seed, "ids": chunk, "bandit": table, "deadline": deadline,
                       "bases": [next(it, None) if r else None for r in restart[a:a + per]]})
     recs = [r for out in pool.map("bep.babble.probe:probe", tasks) for r in out]
     ev.add(recs)
     return {"probes": len(recs), "events": len(ev) - start_row, "novelty": round(ev.novelty(start_row), 4),
             "cells": len(ev.cells), "cells_kept": len(ev.cells.states),
             "wall_s": round(time.time() - t0, 2), "sim_s": round(sum(r["sim_s"] for r in recs), 1)}
+
+
+VIABLE: set = set()            # (learning directory, schema relations' keys) whose goal states were reproduced
+TRIES: dict = {}               # ... and how many checks each had
 
 
 def read_vocabulary(ev: Events, out: Path, scene: dict, old: RelationSet | None = None, *, check_goals: bool = True):
@@ -72,7 +77,10 @@ def read_vocabulary(ev: Events, out: Path, scene: dict, old: RelationSet | None 
     from ..explore.primitive import DiscoveredPrimitive
     out.mkdir(parents=True, exist_ok=True)
     save_probes(ev, out / "probes.npz")
-    R, report = relations_from_events(ev, old)
+    names = out / "relation_names.json"                 # every name given and the definition it names
+    registry = json.loads(names.read_text()) if names.exists() else {}
+    R, report = relations_from_events(ev, old, registry)
+    names.write_text(json.dumps(registry, indent=1))
     R.save(out / "relations_all")
     (out / "learning.json").write_text(json.dumps({"scene": scene["name"], "pairs": scene["pairs"],
                                                    "explore_world": "scene"}, indent=1))   # archives hold scene states
@@ -81,12 +89,19 @@ def read_vocabulary(ev: Events, out: Path, scene: dict, old: RelationSet | None 
     while prims and check_goals:                        # keep primitives whose goal states can be reproduced
         viable = []
         for p in prims:
-            prim = DiscoveredPrimitive(primitive_relations(vocabulary, p["target"]), p["target"], kinds=p["kinds"],
-                                       probes=out / "probes.npz", scene=scene["name"])
+            rels = primitive_relations(vocabulary, p["target"])
+            tag = (str(out), json.dumps([r.key() for r in rels]))
+            if tag in VIABLE:                           # reproduced before: stays viable
+                viable.append(p)
+                continue
+            prim = DiscoveredPrimitive(rels, p["target"], kinds=p["kinds"], probes=out / "probes.npz",
+                                       scene=scene["name"])
+            tries = TRIES[tag] = TRIES.get(tag, 0) + 1       # a failed check is retried with another seed
             try:
-                seed_goals(Archive(), prim, np.random.default_rng(0), limit=1)
+                seed_goals(Archive(), prim, np.random.default_rng(tries - 1), limit=1)
             except NoGoalSeed:
                 continue
+            VIABLE.add(tag)
             viable.append(p)
         if len(viable) == len(prims):
             break

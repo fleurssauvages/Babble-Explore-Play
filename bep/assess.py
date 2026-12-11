@@ -48,7 +48,7 @@ def executor(d: Path) -> dict:
 
 def executor_fixed(d: Path, n: int, pool) -> dict:
     """Each schema's executor (bep.motor.hog_motor.run_primitive_hop) from n fixed fresh starts."""
-    from .config import EXPLORE, task_seed
+    from .config import EXEC, task_seed
     specs = json.loads((d / "primitives.json").read_text())
     out = {}
     for p in specs:
@@ -62,7 +62,7 @@ def executor_fixed(d: Path, n: int, pool) -> dict:
         mt = folder / "metric.json"
         metric = {int(m): w for m, w in json.loads(mt.read_text()).items()} if mt.exists() else {}
         tasks = [dict(spec=spec, archive=str(folder / "archive.npz"), metric=metric, seed=task_seed(999, i),
-                      timeout=EXPLORE["exec_timeout_s"], start=None) for i in range(n)]
+                      timeout=EXEC["timeout_s"], start=None) for i in range(n)]
         res = [r["exec"] for r in pool.map("bep.explore.explore:exec_test", tasks) if r["exec"] is not None]
         out[t] = round(float(np.mean(res)), 3) if res else None
     return out

@@ -37,6 +37,7 @@ states it is chained to change.
 """
 from __future__ import annotations
 
+import time
 import json
 import os
 import queue
@@ -46,7 +47,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from ..config import BABBLE, CONTROL_DT, EXPLORE, LOOP, SUBSTEPS, task_seed
+from ..config import BABBLE, CONTROL_DT, EXEC, EXPLORE, LOOP, SUBSTEPS, task_seed
 from ..world.relations import HC, RelationSet
 from .archive import Archive, Node
 from .field import ModeField, field_for, learned_metric, save_field
@@ -104,6 +105,9 @@ def _test(task: dict) -> dict:
         return out
     out.update(state=state, ctrl=ctrl)
     if prim.is_goal(rel0):
+        if not task.get("keep_goal", True) and int(rel0["raw_mode"]) in task.get("goal_raws", ()):
+            out["status"] = "redundant"                      # a goal state the graph would not keep: no robustness test
+            return out
         if not prim.robust(state, ctrl, task["ctx"], rng):
             out["status"] = "invalid:fragile"                # a goal that a nudge undoes is not one to aim at
             return out
@@ -152,9 +156,10 @@ def seed_goals(archive: Archive, prim, rng, *, limit: int = EXPLORE["n_goal_seed
     ctrl0 = np.zeros(prim.world().model.nu)
     ctrl0[-1] = 255.0                                  # the gripper open
     per_pair = Counter()
-    share = max(1, int(np.ceil(limit / len(prim.training_pairs))))
+    share = limit                                      # every pair of kinds gets its own goal seeds (a pair seeded
+    total = limit * len(prim.training_pairs)           # with few would start its search trapped in the goal basin)
     for i in cand:
-        if len(archive.nodes) >= limit:
+        if len(archive.nodes) >= total:
             break
         pair = source = pairs[i]
         if prim.y_spot:                    # a table spot as Y: the observed state re-expressed in the spot's units
@@ -259,20 +264,29 @@ def directed(archive: Archive, prim, rng):
     return i, op, cfg
 
 
+def step_key(op: str, pair) -> str:
+    """Steps adapt per operator and pair of kinds (a transport toward the table and a nudge on a body differ)."""
+    return f"{op}|{'-'.join(pair)}"
+
+
 def adapt_steps(steps: dict, window: dict) -> None:
     lo, hi = EXPLORE["target_rate"]
     g = EXPLORE["step_gain"]
-    for op in ("XY", "EX"):
-        w = window[op][-EXPLORE["window"]:]
+    for key in list(window):
+        op = key.split("|")[0]
+        if op not in ("XY", "EX"):
+            continue
+        w = window[key][-EXPLORE["window"]:]
         if len(w) < EXPLORE["min_window"]:
             continue
         rate = float(np.mean(w))
+        cur = steps.get(key, steps[op])
         if rate > hi:
-            steps[op] = min(EXPLORE["step_bounds"][1], steps[op] * g)
+            steps[key] = min(EXPLORE["step_bounds"][1], cur * g)
         elif rate < lo:
-            steps[op] = max(EXPLORE["step_bounds"][0], steps[op] / g)
+            steps[key] = max(EXPLORE["step_bounds"][0], cur / g)
         if rate > hi or rate < lo:
-            window[op] = window[op][-6:]
+            window[key] = window[key][-6:]
 
 
 def predicted_redundant(prim, op: str, cfg, parent_mode: int, solved) -> bool:
@@ -413,7 +427,13 @@ def _forward(task: dict) -> dict:
     rng = np.random.default_rng(int(task.get("seed", 0)))
     out = {"parent": -1, "op": "fwd", "arm": "fwd", "sim_steps": 0, "edge": None, "B_pose": prim.sample_ctx(rng)}
     try:
-        cfg, env, _, _ = prim.sample_start(rng)
+        if task.get("start") is not None:                # a failed call's start (its scene state when it has one)
+            cfg, env = _start_env(prim, task["start"], rng)
+            if env is None:
+                out["status"] = "invalid:start"
+                return out
+        else:
+            cfg, env, _, _ = prim.sample_start(rng)
     except RuntimeError:                                 # no start state could be set up
         out["status"] = "invalid:start"
         return out
@@ -454,14 +474,18 @@ def _forward(task: dict) -> dict:
         traj_m.append(TRANSIENT if prim.transient(r) else int(r["mode"]))
 
     settle = max(1, int(round(EXPLORE["fwd_settle_s"] / dt)))
+    cmds = []
     for _ in range(EXPLORE["fwd_commands"]):
         nodes.append((rel["z"], int(rel["mode"]), env.get_state().copy(), env.data.ctrl.copy(), int(rel["raw_mode"])))
         traj_z[:], traj_m[:] = [rel["z"]], [int(rel["mode"])]
         cls = str(rng.choice([_grip_class(env), "move-up", "move-down", "move-flat"]))
-        _, fn = _command(rng, env, L, cls, on_step=record)
+        _, yawA = _yaw_of(env, "A")
+        info: dict = {}
+        _, fn = _command(rng, env, L, cls, on_step=record, info=info)
         if not fn():                                      # out of reach: nothing happened
             nodes.pop()
             continue
+        cmds.append(_cmd_vector(info, yawA))
         for _ in range(settle):
             mujoco.mj_step(env.model, env.data, nstep=SUBSTEPS)
             record()
@@ -476,6 +500,13 @@ def _forward(task: dict) -> dict:
         view = env.pair_view(sens, "A", prim.reference(env))
         reached = -1
         if bool(prim.is_goal(rel)) and bool(at_rest(view, in_hand=True)):
+            st, ct = env.get_state().copy(), env.data.ctrl.copy()
+            if not prim.robust(st, ct, ctx, rng):         # a goal that a nudge undoes is not one to aim at
+                out["status"] = "fail:fragile"
+                return out
+            env.set_state(st, ct)
+            mujoco.mj_forward(env.model, env.data)
+            out["end"] = (rel["z"], int(rel["mode"]), st, ct, int(rel["raw_mode"]))
             reached = -2
         elif m != prim.goal_mode and not prim.transient(rel):
             sel = np.nonzero(Ms == m)[0]
@@ -485,12 +516,47 @@ def _forward(task: dict) -> dict:
                 if len(hit):
                     reached = int(ids[sel[hit[np.argmin(Ds[sel[hit]])]]])
         if reached != -1:
-            out.update(status="success", reached=reached, nodes=nodes, segs=segs, dt=dt)
+            out.update(status="success", reached=reached, nodes=nodes, segs=segs, cmds=cmds, dt=dt)
             return out
         if prim.transient(rel):                           # still moving after the settle: not a node
             break
     out["status"] = "fail:missed"
     return out
+
+
+def _yaw_of(env, name: str):
+    from ..world.geometry import quat_to_mat
+    a = env.cube_qadr[name]
+    R = quat_to_mat(np.asarray(env.data.qpos[a + 3:a + 7], float))
+    return np.asarray(env.data.qpos[a:a + 3], float), float(np.arctan2(R[1, 0], R[0, 0]))
+
+
+def _cmd_vector(info: dict, yawA: float) -> np.ndarray:
+    """A babble command's parameters as an edge's recorded command (bep.explore.archive.CMD_DIM): a move in X's
+    yaw frame (replayed in X's frame wherever X is), or a finger command."""
+    from ..world.env import yaw_rot
+    from .archive import CMD_DIM
+    c = np.zeros(CMD_DIM)
+    if "move" in info:
+        c[0], c[1:4], c[4] = 1.0, yaw_rot(-yawA) @ np.asarray(info["move"], float), float(info["turn"])
+    else:
+        c[0], c[5] = 2.0, float(info["grip"])
+    return c
+
+
+def _start_env(prim, start, rng):
+    """(configuration, world) set to a failed call's start: its own scene state when it has one, else the
+    configuration realised; (cfg, None) when it cannot be."""
+    if start.backdrop is not None and prim.scene is not None:
+        env = prim.world()
+        env.set_state(*start.backdrop)
+        set_reference(env, start.ctx if start.ctx is not None else prim.sample_ctx(rng, start.pair))
+        mujoco.mj_forward(env.model, env.data)
+        return start, env
+    r = prim.realize(None, start, prim.sample_ctx(rng, start.pair), rng=rng)
+    if isinstance(r, str):
+        return start, None
+    return start, prim.world(start.pair)
 
 
 def _worker_field(prim, path: str, metric):
@@ -515,18 +581,10 @@ def exec_test(task: dict) -> dict:
     rng = np.random.default_rng(task["seed"])
     if task.get("start") is None:
         _, env, _, _ = prim.sample_start(rng)
-    elif task["start"].backdrop is not None and prim.scene is not None:   # the start's own scene state
-        env = prim.world()
-        env.set_state(*task["start"].backdrop)
-        start = task["start"]
-        set_reference(env, start.ctx if start.ctx is not None else prim.sample_ctx(rng, start.pair))
-        mujoco.mj_forward(env.model, env.data)
-    else:
-        cfg = task["start"]
-        r = prim.realize(None, cfg, prim.sample_ctx(rng, cfg.pair), rng=rng)
-        if isinstance(r, str):
+    else:                                             # a failed call's start (its own scene state when it has one)
+        _, env = _start_env(prim, task["start"], rng)
+        if env is None:
             return {"exec": None}
-        env = prim.world(cfg.pair)                    # realize left the start in this (cached) world
     out = run_primitive_hop(env, prim.R, prim, field, "A", call_target(prim, env), timeout=task["timeout"])
     ok = out["result"] == "done"
     return {"exec": ok, "time": out["time"], "from_failure": task.get("start") is not None,
@@ -552,13 +610,15 @@ class Explorer:
         self.window = defaultdict(list)
         self.steps = dict(EXPLORE["step0"])
         self.metric: dict = {}
+        self._version, self._dirty = 0, False
+        self._solved_cache = (None, None, {})
         self.load()
 
     # --------------------------------------------------------- state
     def task_spec(self) -> dict:
         return {"folder": str(self.folder), "target": self.target, "kinds": list(self.spec_in["kinds"]),
                 "probes": str(self.run / "probes.npz"), "chain": {t: str(p) for t, p in self.chain.items()},
-                "scene": self.spec_in.get("scene"), "composed": str(self.run / "mind_scenes.pkl")}
+                "scene": self.spec_in.get("scene"), "composed": str(self.run / "dream_states.pkl")}
 
     def load(self) -> None:
         """The primitive (main process) and the archive (resumed from disk, or seeded from goal states)."""
@@ -605,6 +665,10 @@ class Explorer:
                 continue
             changed += m != int(nd.mode)
             nd.mode, nd.raw = m, int(rel["raw_mode"])
+            nd.goal = bool(self.prim.is_goal(rel))        # the goal itself may be read differently now
+            if nd.goal:
+                nd.D = 0.0
+        self.archive.dijkstra()                          # costs-to-go from the goal set as it is now
         self.remoded = changed
 
     def _wrap_starts(self) -> None:
@@ -669,33 +733,67 @@ class Explorer:
         (self.folder / "executor.json").write_text(json.dumps({"success": succ, "history": self.history[-50:]}))
 
     # --------------------------------------------------------- one block
+    def _solved(self):
+        """The archive's solved arrays, computed once per change of the graph (every task ships them)."""
+        key = (len(self.archive.nodes), self._version)
+        if self._solved_cache[0] != key:
+            self._solved_cache = (key, self.archive.solved_arrays(), {})
+        return self._solved_cache[1]
+
+    def _solved_for(self, pair):
+        self._solved()
+        per = self._solved_cache[2]
+        pair = tuple(pair)
+        if pair not in per:
+            per[pair] = solved_for_pair(self.archive, self.prim, self._solved_cache[1], pair)
+        return per[pair]
+
+    def _changed(self) -> None:
+        """The graph's costs changed (Dijkstra): cached solved sets are stale."""
+        self._version += 1
+
+    def _path_edges(self) -> np.ndarray:
+        best = self.archive.best_edges()
+        return best[(best >= 0) & np.array([np.isfinite(nd.D) for nd in self.archive.nodes])]
+
+    def _keep_goal(self) -> bool:
+        """Whether a new goal state would be kept whatever its contact mode (goals still few)."""
+        a = self.archive
+        n_goal = sum(nd.goal for nd in a.nodes)
+        return n_goal < max(EXPLORE["n_goal_seeds"], EXPLORE["goal_share"] * (len(a.nodes) - n_goal))
+
     def _task(self):
         archive, prim = self.archive, self.prim
-        solved = archive.solved_arrays()
+        solved = self._solved()
         prim.steps.update(self.steps)
-        base = dict(max_steps=150, steps=dict(self.steps), metric=self.metric, seed=task_seed(17, self.n_sub),
-                    spec=self.task_spec())
+        base = dict(max_steps=EXPLORE["max_steps"], steps=dict(self.steps), metric=self.metric,
+                    seed=task_seed(17, self.n_sub), spec=self.task_spec())
         self.n_sub += 1
         if archive.edges and self.rng.random() < EXPLORE["revalidate_p"]:
-            w = 1.0 / np.array(archive.e_tries, float)
-            k = int(self.rng.choice(len(archive.edges), p=w / w.sum()))
-            i, j, _ = archive.edges[k]
-            ni, nj = archive.nodes[i], archive.nodes[j]
-            if np.isfinite(nj.D):
+            # the edges shortest paths run through, where a re-validation teaches most (Beta posterior variance)
+            ks = self._path_edges()
+            if len(ks):
+                w = np.array([archive.uncertainty(k) for k in ks])
+                k = int(ks[int(self.rng.choice(len(ks), p=w / w.sum()))])
+                i, j, _ = archive.edges[k]
+                ni, nj = archive.nodes[i], archive.nodes[j]
                 aim = ni.parent if ni.parent >= 0 else j
-                return dict(base, solved=solved_for_pair(archive, prim, solved, ctx_pair(ni.B_pose)), edge=k, parent=i,
+                cmd = archive.e_cmd[k] if k < len(archive.e_cmd) and int(round(archive.e_cmd[k][0])) > 0 else None
+                return dict(base, solved=self._solved_for(ctx_pair(ni.B_pose)), edge=k, parent=i,
                             op="revalidate", arm=None, state=ni.state, ctrl=ni.ctrl, ctx=ni.B_pose,
-                            z_target=archive.nodes[aim].z, m_target=archive.nodes[aim].mode, D_max=nj.D,
+                            z_target=archive.nodes[aim].z, m_target=archive.nodes[aim].mode, D_max=nj.D, cmd=cmd,
                             cfg_target=prim.retarget(self.node_cfg(aim), ctx_pair(ni.B_pose)))
         arm = self.arms.pick(self.rng)
+        goal_info = dict(keep_goal=self._keep_goal(), goal_raws=sorted({nd.raw for nd in archive.nodes if nd.goal}))
         if arm == "fwd":                                  # the start is sampled in the worker: every pair's solved set
-            return dict(base, op="fwd", arm="fwd", parent=-1, D_max=np.inf,
-                        solved={tuple(pr): solved_for_pair(archive, prim, solved, tuple(pr))
-                                for pr in prim.training_pairs})
+            pool = self.focus_starts()                    # (or a failed call's start, as the directed arm aims at)
+            start = pool[int(self.rng.integers(len(pool)))] if pool and self.rng.random() < LOOP["fail_p"] else None
+            return dict(base, op="fwd", arm="fwd", parent=-1, D_max=np.inf, start=start,
+                        solved={tuple(pr): self._solved_for(tuple(pr)) for pr in prim.training_pairs})
         i, op, cfg, ctx = proposal(arm, prim, self.rng, archive, solved)
         nd = archive.nodes[i]
         nd.tries += 1
-        return dict(base, solved=solved_for_pair(archive, prim, solved, cfg.pair), cfg=cfg, ctx=ctx, parent=i, op=op,
+        return dict(base, **goal_info, solved=self._solved_for(cfg.pair), cfg=cfg, ctx=ctx, parent=i, op=op,
                     arm=arm, z_target=nd.z, m_target=nd.mode, D_max=np.inf, q_hint=nd.state[1:8],
                     backdrop=(cfg.backdrop if cfg.backdrop is not None else (nd.state, nd.ctrl))
                     if prim.scene is not None else None,
@@ -706,7 +804,7 @@ class Explorer:
         st = res["status"]
         if res.get("edge") is not None:
             archive.record_validation(res["edge"], st == "success", res.get("cost"))
-            archive.dijkstra()
+            self._dirty = True                        # Dijkstra once per round (_run_block), not per result
             return
         self.stats[res["op"]][st] += 1
         ps = self.pair_stats[ctx_pair(res["B_pose"])]
@@ -722,7 +820,7 @@ class Explorer:
             return
         base_op = res["op"].rstrip("*").split(":")[0]
         if st == "success" or st.startswith("fail:"):
-            w = self.window[base_op]
+            w = self.window[step_key(base_op, ctx_pair(res["B_pose"]))]
             w.append(st == "success")
             del w[:-EXPLORE["window"]]                # adapt_steps reads only the last window
         gain = 0.0
@@ -730,9 +828,8 @@ class Explorer:
             # new goal states while goals are few, and any goal state in a contact mode no goal node has (the goal
             # relation with other relations holding, e.g. X gripped where it was placed): the goal's contexts are
             # where the backward search leaves the goal from
-            n_goal = sum(nd.goal for nd in archive.nodes)
             new_raw = res.get("raw0", -1) >= 0 and all(nd.raw != res["raw0"] for nd in archive.nodes if nd.goal)
-            if new_raw or n_goal < max(EXPLORE["n_goal_seeds"], EXPLORE["goal_share"] * (len(archive.nodes) - n_goal)):
+            if new_raw or self._keep_goal():
                 archive.add_node(Node(res["z0"], int(res["m0"]), res["state"], res["ctrl"], res["B_pose"], res["op"],
                                       res["parent"], goal=True, D=0.0, raw=int(res.get("raw0", -1))))
                 gain = 1.0
@@ -741,7 +838,7 @@ class Explorer:
             if reached == -2:
                 pair = ctx_pair(res["B_pose"])
                 reached = next((k for k, nd in enumerate(archive.nodes) if nd.goal and ctx_pair(nd.B_pose) == pair), -1)
-            if reached >= 0 and self._crowded(res["z0"], int(res["m0"])):
+            if reached >= 0 and self._crowded(res["z0"], int(res["m0"]), ctx_pair(res["B_pose"])):
                 reached = -1                          # beyond the node cap: too close to what the graph has
             if reached >= 0:
                 k = archive.add_node(Node(res["z0"], int(res["m0"]), res["state"], res["ctrl"], res["B_pose"], res["op"],
@@ -759,17 +856,22 @@ class Explorer:
         if res["status"] == "success":
             reached = res["reached"]
             pair = ctx_pair(res["B_pose"])
-            if reached == -2:
-                reached = next((k for k, nd in enumerate(archive.nodes) if nd.goal and ctx_pair(nd.B_pose) == pair), -1)
             z0, m0 = res["nodes"][0][0], res["nodes"][0][1]
-            if reached >= 0 and not self._crowded(z0, int(m0)):
+            if (reached >= 0 or reached == -2) and not self._crowded(z0, int(m0), pair):
+                if reached == -2:                         # the goal state the rollout reached joins the goal set
+                    z, m, state, ctrl, raw = res["end"]
+                    reached = archive.add_node(Node(z, int(m), state, ctrl, res["B_pose"], "fwd", -1, goal=True,
+                                                    D=0.0, raw=int(raw)))
                 nxt = reached
                 stride = max(1, int(round(0.04 / res["dt"])))
-                for (z, m, state, ctrl, raw), (cost, tz, tm) in zip(reversed(res["nodes"]), reversed(res["segs"])):
+                cmds = res.get("cmds") or [None] * len(res["segs"])
+                for (z, m, state, ctrl, raw), (cost, tz, tm), cmd in zip(reversed(res["nodes"]), reversed(res["segs"]),
+                                                                         reversed(cmds)):
                     k = archive.add_node(Node(z, int(m), state, ctrl, res["B_pose"], "fwd", nxt, raw=int(raw)))
-                    archive.add_transition(k, nxt, cost, tz, tm, dt=res["dt"], stride=stride)
+                    archive.add_transition(k, nxt, cost, tz, tm, dt=res["dt"], stride=stride, cmd=cmd)
                     archive.nodes[k].D = archive.nodes[nxt].D + archive.edge_cost(len(archive.edges) - 1)
                     nxt = k
+                self._changed()
                 gain = 1.0
         self.arms.update("fwd", gain, res.get("sim_steps", 0) * res.get("dt", CONTROL_DT) + EXPLORE["realize_cost_s"])
 
@@ -782,30 +884,33 @@ class Explorer:
                                    "gap": round(c["gap_sum"] / c["gap_n"], 3) if c["gap_n"] else None}
         return out
 
-    def _crowded(self, z, mode: int) -> bool:
+    def _crowded(self, z, mode: int, pair=None) -> bool:
         """Beyond EXPLORE['node_cap'] nodes, a new node must lie sqrt(nodes / cap) times farther than the novelty
-        radius from the solved nodes of its mode (the graph grows where it is sparse, not everywhere)."""
+        radius from the solved nodes of its mode and pair of kinds (the graph grows where it is sparse, not
+        everywhere; a rare context, e.g. the table as Y from a stack, is not crowded out by a frequent one)."""
         cap = EXPLORE["node_cap"]
         n = len(self.archive.nodes)
         if not cap or n <= cap:
             return False
-        same = [nd.z for nd in self.archive.nodes if nd.mode == mode and np.isfinite(nd.D)]
+        same = [nd.z for nd in self.archive.nodes if nd.mode == mode and np.isfinite(nd.D)
+                and (pair is None or ctx_pair(nd.B_pose) == tuple(pair))]
         if not same:
             return False
         d = self.prim.distance(z, np.array(same), mode).min()
         return bool(d < EXPLORE["novelty"] * self.prim.eps[mode] * np.sqrt(n / cap))
 
-    def run_block(self, pool, rounds: int | None = None, focus=None) -> dict:
+    def run_block(self, pool, rounds: int | None = None, focus=None, deadline: float | None = None) -> dict:
         """``rounds`` rounds of the asynchronous search (a round = one result per worker), then the field, the
         learned metric, the executor tests (half from failed play calls' starts) and the end states.  ``focus``:
-        a predicate on failure contexts (a schema variant): directed proposals and tests use those failures."""
+        a predicate on failure contexts (a schema variant): directed proposals and tests use those failures.
+        ``deadline``: no rounds are submitted after it, less the last executor tests' time (the first batch is)."""
         self.focus = focus
         try:
-            return self._run_block(pool, rounds)
+            return self._run_block(pool, rounds, deadline)
         finally:
             self.focus = None
 
-    def _run_block(self, pool, rounds: int | None = None) -> dict:
+    def _run_block(self, pool, rounds: int | None = None, deadline: float | None = None) -> dict:
         rounds = rounds or LOOP["explore_rounds"]
         n0 = len(self.archive.nodes)
         self.pair_stats = defaultdict(Counter)
@@ -821,7 +926,8 @@ class Explorer:
         for _ in range(min(total, pool.n * EXPLORE["inflight_per_worker"])):
             submit()
         submitted, processed, sim = inflight, 0, 0
-        while processed < total:
+        stop = None if deadline is None else deadline - getattr(self, "test_s", 0.0)   # the tests fit too
+        while processed < submitted:
             res = done.get()
             inflight -= 1
             if "error" in res:
@@ -831,17 +937,28 @@ class Explorer:
             processed += 1
             if processed % pool.n == 0:
                 adapt_steps(self.steps, self.window)
-            if submitted < total:
+                if self._dirty:
+                    self.archive.dijkstra()
+                    self._dirty = False
+                    self._changed()
+            if submitted < total and (stop is None or time.time() < stop):
                 submit()
                 submitted += 1
-        if self.archive.prune_to(EXPLORE["node_budget"], self.prim.distance, EXPLORE["goal_share"]):  # constant size
+        if self._dirty:
+            self.archive.dijkstra()
+            self._dirty = False
+        if self.archive.prune_to(EXPLORE["node_budget"], self.prim.distance, EXPLORE["goal_share"],
+                                 group=lambda nd: ctx_pair(nd.B_pose)):                   # constant size
             self.cfgs.clear()                                 # node indices changed
+        self._changed()
         field = ModeField(self.archive, self.prim, learning=True)
         self.metric = learned_metric(field, self.prim)
         self.prim.set_metric(self.metric)
         self.save()
         save_field(field, self.folder / "archive.npz", self.prim, learning=True)   # the workers' executor tests read it
+        t_test = time.time()
         competence, ends = self.executor_tests(pool)
+        self.test_s = time.time() - t_test
         if getattr(self, "focus", None) is None:      # a variant's tests (its own context's failures) are its own:
             self.history.append({"success": competence, "nodes": len(self.archive.nodes)})   # not the schema's record
             del self.history[:-50]                    # only the latest is read (executor.json keeps 50)
@@ -860,12 +977,12 @@ class Explorer:
             for k in range(share):
                 starts[k] = pool_starts[int(self.rng.integers(len(pool_starts)))]
         tasks = [dict(spec=self.task_spec(), archive=str(self.folder / "archive.npz"), metric=self.metric,
-                      seed=task_seed(29, self.n_sub * 101 + k), timeout=EXPLORE["exec_timeout_s"], start=s)
+                      seed=task_seed(29, self.n_sub * 101 + k), timeout=EXEC["timeout_s"], start=s)
                  for k, s in enumerate(starts)]
         self.n_sub += 1
         pending = pool.map_async("bep.explore.explore:exec_test", tasks)
         # meanwhile (the main process waits for the workers): the tasks' field of the new archive, compacted once
-        # here for play, imagine and the solver (field_for writes it next to the archive)
+        # here for play and the solver (field_for writes it next to the archive)
         field_for(self.folder / "archive.npz", self.prim, learning=False, archive=self.archive)
         res = pending.get()
         res = [r for r in res if r["exec"] is not None]

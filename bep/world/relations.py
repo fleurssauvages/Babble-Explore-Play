@@ -401,6 +401,25 @@ class Relation:
     kinds = None                    # (X kind, Y kind) pairs of the learning it comes from (None: any)
     covered = frozenset()           # pairs any merged learning saw (bep.explore.library.load_library)
 
+    def key(self) -> tuple:
+        """The relation's definition, independent of its name: kind, faces and required flags (an object-state
+        relation: the range of its joint values).  Two readings of the vocabulary with the same key are the same
+        relation."""
+        if self.kind == SC and self.members is not None and len(self.members):
+            lo, hi = np.round(np.quantile(self.members, [0.0, 1.0]), 2).tolist()
+            return (self.kind, float(lo), float(hi))
+        return (self.kind, *self.faces, *sorted((k, bool(v)) for k, v in self.flags.items()))
+
+    def key_hash(self) -> str:
+        """The relation's identity tag, which play and mind records keep for each relation they read: "name#v"
+        as the vocabulary reading gave it (bep.babble.events._name: it changes only when the relation's meaning
+        does, i.e. it holds on other states), else a short hash of ``key()``."""
+        if "tag" in self.stats:
+            return str(self.stats["tag"])
+        import hashlib
+        import json
+        return hashlib.md5(json.dumps(self.key()).encode()).hexdigest()[:8]
+
     @property
     def carries(self) -> bool:
         """A hand-object relation that persists while the hand moves X (bep.babble.events: the share of the hand's

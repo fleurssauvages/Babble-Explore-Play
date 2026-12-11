@@ -86,8 +86,9 @@ def _frame(env, n):
     return env.data.xpos[bid].copy(), float(np.arctan2(R[1, 0], R[0, 0]))
 
 
-def _place(env, cfg: GConfig, ctx):
-    """Place both roles (and fixtures' joints) in env.data; return (pA, yawA) of X's frame."""
+def _place(env, cfg: GConfig, ctx, lift: float = 0.0):
+    """Place both roles (and fixtures' joints) in env.data; return (pA, yawA) of X's frame.  ``lift``: a free
+    Y stands this much above the table (on what supports it in the backdrop, _lift)."""
     tx, ty = cfg.pair
     sx, sy = kind_shape(tx), kind_shape(ty)
     x0, y0, yaw0 = ctx[:3]
@@ -139,7 +140,7 @@ def _place(env, cfg: GConfig, ctx):
     elif is_fixture(ty):
         pB, yawB = _frame(env, "B")
     else:
-        pB, yawB = np.array([x0, y0, sy.floor_clearance(cfg.tilt_y)]), yaw0
+        pB, yawB = np.array([x0, y0, sy.floor_clearance(cfg.tilt_y) + lift]), yaw0
         place_free("B", sy, pB, yawB, cfg.tilt_y)
     pXY = np.array(cfg.pXY, float)
     pA = pB + yaw_rot(yawB) @ pXY
@@ -251,6 +252,23 @@ def lay_bystanders(env, roles, rng, backdrop=None, *, clearance: float = 0.03) -
     return True
 
 
+def _lift(env, cfg: GConfig, ctx, backdrop) -> float:
+    """How far above the table a free Y stood in the backdrop where the context puts it (resting on another
+    body: a proposal keeps the target on its support), 0 elsewhere."""
+    ty = cfg.pair[1]
+    if ty == "spot" or is_fixture(ty) or cfg.virtual_y or "B" not in env.free:
+        return 0.0
+    scratch = getattr(env, "_backdrop", None)
+    if scratch is None:
+        scratch = env._backdrop = mujoco.MjData(env.model)
+    env.set_state(backdrop[0], backdrop[1], data=scratch)
+    pB = scratch.qpos[env.cube_qadr["B"]:env.cube_qadr["B"] + 3]
+    if np.hypot(pB[0] - ctx[0], pB[1] - ctx[1]) > 0.005:
+        return 0.0
+    lift = float(pB[2] - kind_shape(ty).floor_clearance(cfg.tilt_y))
+    return lift if lift > 0.005 else 0.0
+
+
 def realize(cfg: GConfig, ctx, *, q_hint=None, settle_s: float = 0.15, check_speed: bool = True, world=None,
             backdrop=None, rng=None):
     """Return (env, state, ctrl, pair-view sensors) or a failure string.  ``world``: the scene to realise cfg in
@@ -261,7 +279,8 @@ def realize(cfg: GConfig, ctx, *, q_hint=None, settle_s: float = 0.15, check_spe
     env = world if world is not None else pair_world(*cfg.pair)
     d, m = env.data, env.model
     mujoco.mj_resetData(m, d)
-    pA, yawA = _place(env, cfg, ctx)
+    lift = _lift(env, cfg, ctx, backdrop) if world is not None and backdrop is not None else 0.0
+    pA, yawA = _place(env, cfg, ctx, lift)
     if not (REACH[0] < np.hypot(pA[0], pA[1]) < REACH[1] + 0.1):
         return "out_of_reach"
     pE = pA + yaw_rot(yawA) @ np.asarray(cfg.pEX, float)

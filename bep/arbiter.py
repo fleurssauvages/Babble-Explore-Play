@@ -1,15 +1,15 @@
 """The arbiter: which activity gets the next block of the epoch, by learning progress.
 
 Every activity reports a competence in [0, 1] after each of its blocks (babble: 1 - the share of new event
-keys; explore k: the schema's executor success; play: 1 - prequential log-loss / log 2; imagine: agreement of
-imagined and real outcomes).  Its learning progress is the absolute change of competence between its last
+keys, or how well the event predictor foresaw them; explore k: the schema's executor success; play:
+1 - prequential log-loss / log 2).  Its learning progress is the absolute change of competence between its last
 ARBITER['window'] blocks and the window before (Oudeyer, Kaplan & Hafner 2007: progress, not error, drives
 curiosity; absolute, so that a competence that drops also attracts attention).  An activity tried fewer than
 2 x window times has an optimistic progress.  The choice is a softmax over progress mixed with a floor, so
 that every activity is revisited.
 
-An activity that cannot run for now (``na``: e.g. nothing to
-imagine yet) is set aside until the next sleep instead of being scored 0.
+An activity that cannot run for now (``na``: e.g. no executed test
+yet) is set aside until the next sleep instead of being scored 0.
 """
 from __future__ import annotations
 

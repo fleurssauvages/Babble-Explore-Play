@@ -16,7 +16,7 @@ import numpy as np
 from ..world.geometry import Spot
 from ..world.objects import is_fixture
 from ..world.relations import CC, HC, SC, RelationSet
-from ..world.scenes import table_spot_fn
+from ..world.scenes import home_spots
 from .archive import Archive
 from .field import ModeField
 from ..babble.select import primitive_relations
@@ -269,16 +269,17 @@ def learning_dirs(spec, given: str | None = None, scenes: list[str] | None = Non
 def load_play(scene, R=None) -> list[dict]:
     """Play records of one learning directory, or of several (relation and primitive names as load_library;
     ``R``: the merged relation set, whose aliases rename merged relations and drop unused primitives).  Of
-    each directory, the latest PLAY['history_cap'] records, as play's own models and the schemas'
+    each directory, the latest PLAY['history_cap'] records of each primitive, as play's own models and the schemas'
     preconditions: a schema that improved during learning is not judged by its early failures."""
     from ..config import MIND, PLAY
     from ..play.effect import load as _load
 
-    def load(d):                         # executed calls, then the simulated ones (imagine, dream: weighted)
+    def load(d):                         # executed calls, then the simulated ones (the dream's: weighted)
         d = Path(d)
-        out = _load(d / "play.jsonl")[-PLAY["history_cap"]:] if (d / "play.jsonl").exists() else []
+        from ..play.play import cap_per_primitive
+        out = cap_per_primitive(_load(d / "play.jsonl"), PLAY["history_cap"]) if (d / "play.jsonl").exists() else []
         if MIND["enabled"] and (d / "mind.jsonl").exists():
-            out += _load(d / "mind.jsonl")[-MIND["cap"]:]
+            out += cap_per_primitive(_load(d / "mind.jsonl"), MIND["cap"])
         return out
     if not isinstance(scene, (list, tuple)) or len(scene) == 1:
         return load(Path(scene[0] if isinstance(scene, (list, tuple)) else scene))
@@ -328,8 +329,8 @@ def bindings(env, prim) -> list[tuple]:
     return out
 
 
-def resolve_target(env, target, rng):
-    """'spot' -> a random table spot clear of fixtures; otherwise unchanged."""
+def resolve_target(env, target, rng=None, x: str | None = None):
+    """'spot' -> X's designated table spot (bep.world.scenes.home_spots); otherwise unchanged."""
     if target == "spot":
-        return Spot(*table_spot_fn(env)(rng), 0.0)
+        return Spot(*home_spots(env)[x], 0.0)
     return target

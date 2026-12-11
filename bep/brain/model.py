@@ -23,8 +23,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..config import BRAIN, table_spot
-from ..play.effect import call_succeeded, made_instance
+from ..config import BRAIN
+from ..play.effect import call_succeeded, displacement, made_instance
 
 
 def name(key) -> str:
@@ -33,12 +33,12 @@ def name(key) -> str:
 
 
 class WorldModel:
-    def __init__(self, models: dict, actions: list[tuple], objects, goal, *, spot_fn=None, seed: int = 0):
+    def __init__(self, models: dict, actions: list[tuple], objects, goal, *, homes=None, seed: int = 0):
         """models: primitive -> EffectModel (with the world's shapes set); actions: (primitive, X, target) with
-        target a body, "spot" or None."""
+        target a body, "spot" or None; homes: each body's designated table spot (bep.world.scenes.home_spots)."""
         self.models, self.objects, self.goal = models, list(objects), goal
         self.keys = [a for a in actions if a[0] in models]
-        self.spot_fn = spot_fn or table_spot
+        self.homes = dict(homes or {})
         self.rng = np.random.default_rng(seed)
         self.names = set(models) | {i[0] for i in goal.require | goal.forbid}
         self.real: dict = {}                      # (state, call) -> (successes, tries) in reality
@@ -54,15 +54,8 @@ class WorldModel:
         return frozenset(tuple(i) for i in rels if i[0] in self.names)
 
     def spot(self, poses: dict, x: str) -> list[float]:
-        """The table spot, among a few candidates, farthest from the other bodies."""
-        others = [np.asarray(p)[:2] for n, p in poses.items() if n != x]
-        best, bd = None, -1.0
-        for _ in range(12):
-            sp = self.spot_fn(self.rng)
-            d = min([np.hypot(sp[0] - o[0], sp[1] - o[1]) for o in others], default=1.0)
-            if d > bd:
-                best, bd = list(sp), d
-        return best
+        """X's designated table spot: every placement of X on the table aims there."""
+        return list(self.homes[x])
 
     def made(self, key) -> tuple | None:
         t, x, tt = key
@@ -111,10 +104,14 @@ class WorldModel:
         (p, _, t_ok, _), (_, _, t_fail, _) = outs
         return (p * t_ok + (1 - p) * t_fail) / p
 
-    def observe(self, rels, key, dur: float, rels2, poses, result: str, spot=None) -> bool:
-        """A real call: success test, effect model refit, real success count.  Returns success."""
+    def observe(self, rels, key, dur: float, rels2, poses, result: str, spot=None, poses2=None) -> bool:
+        """A real call: success test, effect model refit, real success count.  Returns success.  ``poses``: the
+        bodies' positions at the call's start; ``poses2``: after it (X must have moved, bep.play.effect)."""
         t, x, tt = key
-        ok = call_succeeded(result, self.made(key), rels, rels2)
+        moved = None
+        if poses is not None and poses2 is not None and x in poses and x in self.models[t].shapes:
+            moved = displacement(poses, poses2, x, self.models[t].shapes[x])
+        ok = call_succeeded(result, self.made(key), rels, rels2, moved=moved)
         s = self.abstract(rels)
         n_ok, n = self.real.get((s, key), (0, 0))
         self.real[(s, key)] = (n_ok + ok, n + 1)

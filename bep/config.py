@@ -14,6 +14,8 @@ No constant below names a relation, a mode or a task.
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from .world.env import GRIPPER_MAX_WIDTH
@@ -88,10 +90,11 @@ EXPLORE = dict(
     # resting flat or side by side, and a firm grip, stay)
     robust_trials=4, robust_tilt=0.15, robust_settle_s=0.5,
     chain_p=1.0,                     # a chained primitive starts where the earlier ones end (composition)
-    composed_p=0.25,                 # ... or (before that) from a scene the dreams composed (bep.brain.mind)
+    composed_p=0.25,                 # ... or (before that) from one of the dream's states (its composed scenes, the
+                                     # starts it replayed: bep.brain.mind), its bodies in random roles
     table_goal=True,                 # object-object relations that can hold with the table are also explored with the
     table_p=0.4,                     # table as Y, from X resting on another body (a share table_p of the starts)
-    exec_timeout_s=12.0,             # simulated seconds per executor test
+    max_steps=150,                   # control steps of one forward validation (a hop, or a replayed command)
     goal_share=0.33,                 # new goal states are added only while goals are < this share of the rest
     settle_s=0.3,
     knock_factor=3.0,                # Y counts as knocked over beyond this multiple of the resting tilt
@@ -155,6 +158,16 @@ EXEC = dict(
                                      # weight and the averaged command mostly cancels (transport ~0.06 m/s; 128: ~0.18 m/s)
     goal_reward=20.0,                # reward scaled by the share of rollout steps in the primitive's goal state, at rest
                                      # (50 made letting go above the goal pay: tested 50 / 20 / 10, 20 keeps grasps closing)
+    # the task cost's terms (environment variable BEP_COST_TERMS, comma-separated; "full": the full cost above),
+    # by default phi, goal and barrier, of: phi (the schema's Phi at the rollout's last state, as the field or map gives it: no
+    # blending across mode edges, no ensemble spread or out-of-range penalty), goal (goal_reward), keep (every
+    # relation holding at the call's start costs while broken, until the goal holds, except those the schema's
+    # validated paths break before reaching the goal: bep.motor.costs.free_patterns), barrier (bodies), table
+    # (the table's barrier)
+    cost_terms=(None if os.environ.get("BEP_COST_TERMS") == "full" else
+                tuple(t for t in (os.environ.get("BEP_COST_TERMS") or "phi,goal,barrier").split(",") if t)),
+    keep_free=0.5,                   # keep: a relation pattern is free when at least this share of the solved nodes it
+    keep_min=5,                      # holds in (and at least this many) break it on their path before the goal
 )
 
 # ------------------------------------------------------------------ the Hand-of-God motor (learning's body)
@@ -188,32 +201,34 @@ PLAY = dict(
     chain_max=8,                     # executed calls chained per episode (each from where the previous ended)
     timeout_s=12.0,
     random_frac=0.3,                 # executed calls chosen uniformly; the rest where the models disagree most
-    ensemble=5,                      # bootstrap success models per primitive (their disagreement = what to try)
+    scene_p=0.3,                     # episodes that start from a scene the dreams composed (bep.brain.mind), not a layout
     min_fit=10,                      # executed calls of a primitive before it has a success model
+    min_move=0.2,                    # an object-object relation made while X moved less than this many characteristic
+                                     # lengths is not a success: it held but for the hand touching X (bep.play.effect)
     min_per_prim=20,                 # calls of primitives with fewer calls than this come first ...
     min_per_context=4,               # ... and calls in relational contexts (bep.play.play.context) met fewer times
     rare_p=0.7,                      # (calls in rarer contexts are chosen first, this often)
     pre_filter=0.1,                  # calls the schema's precondition predicts below this success are not tried
     pre_bypass=0.1,                  # ... except in this share of the play steps (a precondition learned while a schema
                                      # failed would otherwise keep it from ever being tried again)
-    history_cap=4000,                # the most recent executed calls the effect models of an episode, and the schemas'
-                                     # preconditions at sleep (bep.play.schemas), are fitted on
+    history_cap=1500,                # per primitive: the most recent executed calls of each schema the effect models and
+                                     # the schemas' preconditions at sleep (bep.play.schemas) are fitted on
 )
 
-# ------------------------------------------------------------------ ALGORITHM: imagine and dream (bep.brain.mind)
-# Calls run in a simulated copy rather than in play's world: imagine (an activity, during epochs) from composed
-# scenes, dream (at sleep) from remembered starts.  Their records (mind.jsonl) are tagged by source and weighted
-# below play's executed calls in every model fit; competences and held-out checks use executed calls only.
+# ------------------------------------------------------------------ ALGORITHM: dream (bep.brain.mind)
+# Calls run in a simulated copy rather than in play's world, at sleep, from remembered starts.  Their records
+# (mind.jsonl) are tagged by source and weighted below play's executed calls in every model fit; competences and
+# held-out checks use executed calls only.
 MIND = dict(
-    enabled=True,                    # learn --mind off: the previous imagine activity, no dream (the baseline)
-    weight=dict(imagined=0.5, dreamed=0.5, relabeled=0.5),    # a simulated call counts as this share of a real one
-    cap=4000,                        # the most recent simulated records fitted on (as PLAY['history_cap'])
-    compose_p=0.7,                   # imagine starts from a composed scene this often (else a random layout)
+    enabled=True,                    # learn --mind off: no dream
+    weight=dict(dreamed=0.5, relabeled=0.5),    # a simulated call counts as this share of a real one
+    cap=1500,                        # per primitive: the most recent simulated records fitted on (as PLAY['history_cap'])
     compose_tries=12,                # compositions tried per scene before falling back to a random layout
     compose_settle_s=0.5,            # a composed scene must keep its relations, at rest, after this long
-    dream_states=2,                  # remembered starts replayed per pool worker at each sleep (failures first)
+    dream_states=2,                  # remembered starts replayed per pool worker at each sleep
+    dream_fail_share=0.5,            # ... this share of them failed calls' starts, the rest successful ones
     dream_alternatives=3,            # other calls tried from each remembered start (counterfactuals)
-    scenes_cap=200,                  # composed scenes kept from dreams for the next epochs' imagine blocks
+    scenes_cap=200,                  # composed scenes (and replayed starts) kept from dreams: babble's and explore's starts
 )
 
 
@@ -244,6 +259,8 @@ BABBLE = dict(
     cell_open=(0.5, 1.1),        # cell: the gripper's opening relative to X's grasp width is cut here
     schema_p=0.3,                # share of the restarts from states the schemas reached (once there are schemas)
     block=512,                   # probes per babble block
+    gate_novelty=0.05,           # below this novelty a babble block shrinks in proportion (time for explore)
+    gate_min=0.25,               # ... to at least this share of a block
     max_probes=30000,            # the event store keeps the most recent probes (memory over long runs)
     min_probes=1024,             # probes before the first relations are read (2 blocks: epoch 0 also explores and plays)
 )
@@ -254,8 +271,13 @@ EVENTS = dict(
     min_members=15,              # minimum events of a key
     min_context=20,              # minimum events of a precondition context to measure a rate in it
     min_in_context=5,            # ... and at least this many events of the key in that context
-    lift=3.0,                    # contingent: some context raises the key's rate this many times above its base rate
-    precision=0.01,              # ... to at least this rate
+    lift=3.0,                    # contingent: in some context the key's odds are this many times its odds outside it
+    alpha=1e-3,                  # ... and a one-sided binomial test there rejects chance at this level
+    precision=0.01,              # ... and its rate there is at least this
+    keep_frac=0.5,               # hysteresis: a key or relation kept before stays with its counts relaxed by this
+    jaccard=0.5,                 # a new relation keeps an old one's name when they hold on mostly the same states
+    same_states=0.9,             # ... and its identity (records stay valid) when they hold on these same states
+    report_chunks=False,         # also report chunks of consecutive keys (report only)
     constant=0.95,               # a contact flag enters a signature when this share of the states agree
     mirror=0.5,                  # two keys are mirrors when this share of one's events are the other's swapped
     chunk_p=0.6,                 # a pair of consecutive keys is a chunk when the second follows the first this often
@@ -287,11 +309,17 @@ QMAP = dict(
     goals=32,                    # goal states per schema kept for Phi (farthest-point subsample)
     tau=0.05,                    # soft minimum over goal states (seconds)
     traj_w=0.5,                  # weight of the trajectory upper bounds d(s_t, s_t') <= t' - t
+    hind_w=0.0,                  # weight of hindsight targets d(s_t, s_t') = t' - t along a validated motion (0: off;
+                                 # tried on 2 seeds: no better held out)
+    hind_max=20000,              # hindsight pairs kept per schema (random subset)
     spread_w=0.05,               # weight of pushing unrelated pairs apart (up to the label cap)
     threads=12,                  # torch threads at sleep (the pool's workers are idle then)
     compile=True,                # torch.compile the training step (falls back to eager when unavailable)
-    uncertainty=0.0,             # Phi = mean + uncertainty * std over the ensemble
+    uncertainty=1.0,             # Phi = mean + uncertainty * std over the ensemble (pessimism where the data is thin)
+    bootstrap=True,              # each network fits its own Poisson(1) resample of the labelled samples
     holdout=0.15,                # share of each schema's samples held out to judge the map against its field
+    held_min=60,                 # ... raised (up to holdout_max) for a small graph, to hold out about this many samples
+    holdout_max=0.4,
     max_samples=60000,           # labelled samples per schema used per fit (subsampled: long runs)
     support_q=0.005,             # the data's extent per mode: the [q, 1 - q] quantiles of each coordinate (0: off);
                                  # outside it Phi is the map at the state clipped into it + kappa x the clipped
@@ -303,6 +331,9 @@ SCHEMA = dict(
     min_calls=24,                # calls of a schema before a split is considered
     split_gain=0.08,             # information gain (bits) a discrete indicator needs to split a schema
     split_min=8,                 # calls on each side of a split
+    split_perms=50,              # outcome shuffles of a split's permutation test ...
+    split_alpha=0.05,            # ... whose p-value it must not exceed (a gain chance would give is not a split)
+    hop_clip=10.0,               # the distance to the graph (typical hops) a precondition reads is clipped here
     merge_overlap=0.8,           # schemas whose goal relations fire on mostly the same states are merged
     ensemble=5, hidden=32, steps=300,
 )
@@ -314,9 +345,8 @@ BRAIN = dict(
     max_states=20000,            # most scene states expanded per search
     goal_weight_s=40.0,          # planning priority penalty per unmet goal literal (in expected execution seconds)
     min_p=0.05,                  # calls less likely than this to succeed are not considered
+    retry_max=2,                 # a call that failed this many times from the same state, never succeeding, is dropped
     habit_trust=3,               # a cached decision is used after this many successes in a row
-    spots=8,                     # table spots sampled per placement on a spot (scored by Phi)
-    phi_spots=True,              # choose a placement's table spot by Phi (else the clearest spot)
     heuristic="learned",         # the search's estimate of the time to the goal (bep.brain.heuristic): "learned" literal
                                  # costs from play's records, or "count" (goal_weight_s per unmet literal)
     h_expectile=0.3,             # < 1/2: the learned costs follow the quicker ways play reached a literal, not its detours

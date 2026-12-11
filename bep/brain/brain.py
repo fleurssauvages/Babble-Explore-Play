@@ -30,6 +30,14 @@ from ..brain.model import WorldModel, name
 from ..config import BRAIN, HAND
 
 HABITS: dict = {}
+_HABITS_KEY: list = [None]
+
+
+def reset_habits(key) -> None:
+    """Forget the habits when the library they were formed with changes (``key``: its version)."""
+    if _HABITS_KEY[0] != key:
+        HABITS.clear()
+        _HABITS_KEY[0] = key
 
 
 class LoopWorldModel(WorldModel):
@@ -54,6 +62,9 @@ class LoopWorldModel(WorldModel):
         n_ok, n = self.real.get(ck, (0, 0))
         p = (p * B["real_prior"] + n_ok) / (B["real_prior"] + n)
         out = []
+        if n >= B["retry_max"] and n_ok == 0:        # it failed every time it was tried from here: not again
+            self._cache[ck] = out
+            return out
         if p >= B["min_p"] and not self.holds(s, key):
             s_ok = self.next_state(s, key, True, self.abstract(m.most_likely(s, self.objects, x, tgt, True)))
             if s_ok != s:
@@ -65,9 +76,9 @@ class LoopWorldModel(WorldModel):
 
 
 class LoopBrain:
-    def __init__(self, models: dict, actions: list[tuple], objects, goal, *, spot_fn=None, seed: int = 0, env=None,
+    def __init__(self, models: dict, actions: list[tuple], objects, goal, *, homes=None, seed: int = 0, env=None,
                  lib=None, R=None, pre=None, heuristic=None, backward=None, **_):
-        self.model = LoopWorldModel(models, actions, objects, goal, spot_fn=spot_fn, seed=seed)
+        self.model = LoopWorldModel(models, actions, objects, goal, homes=homes, seed=seed)
         self.goal, self.env, self.lib, self.R = goal, env, lib, R
         self.pre = pre or {}
         self.heuristic = heuristic          # learned cost of the unmet literals (bep.brain.heuristic), else a count
@@ -256,22 +267,8 @@ class LoopBrain:
 
     # --------------------------------------------------------- the first call: parameters, preconditions
     def _spot(self, poses, x, t):
-        """Among clear table spots, the one the schema's Phi says is quickest from the current state."""
-        from ..world.geometry import Spot
-        from ..world.objects import VIEW_S
-        if self.env is None or t not in self.lib or not BRAIN["phi_spots"]:
-            return self.model.spot(poses, x)
-        prim, field, _ = self.lib[t]
-        cands = [self.model.spot(poses, x) for _ in range(BRAIN["spots"])]
-        sens = self.env.sensors()
-        best, bv = cands[0], np.inf
-        for c in cands:
-            sp = Spot(float(c[0]), float(c[1]), 0.0)
-            rel = prim.rel(self.env, self.env.pair_view(sens, x, prim.reference(self.env, x, sp)), VIEW_S)
-            v = float(field.value(rel["z"], int(rel["mode"])))
-            if v < bv:
-                best, bv = c, v
-        return best
+        """X's designated table spot (bep.world.scenes.home_spots)."""
+        return self.model.spot(poses, x)
 
     def _precondition(self, s0, poses, key) -> None:
         """Blend the first call's success probability with the schema's precondition network."""
@@ -316,7 +313,9 @@ class LoopBrain:
         key = M.keys[path[0]] if path else None
         spot = self._spot(poses, key[1], key[0]) if key is not None and key[2] == "spot" else None
         keys = [M.keys[i] for i in path]
+        first = M.outcomes(s0, poses, keys[0]) if keys else []
         info = {"plan": [name(k) for k in keys], "plan_keys": keys, "plans": self.plans, "states": self.n_found,
+                "p_first": round(float(first[0][0]), 3) if first else None,
                 "state_limit_reached": self.search_limited,
                 "V": round(cost, 1) if np.isfinite(cost) else None, "plan_s": round(time.time() - t0, 3)}
         if not path:
@@ -325,8 +324,9 @@ class LoopBrain:
         self.last_spot = spot
         return keys[0], spot, info
 
-    def observe(self, rels, key: tuple, dur: float, rels2, poses=None, result: str = "done") -> dict:
-        ok = self.model.observe(rels, key, dur, rels2, poses, result, getattr(self, "last_spot", None))
+    def observe(self, rels, key: tuple, dur: float, rels2, poses=None, result: str = "done", poses2=None) -> dict:
+        """A real call from ``rels`` (bodies at ``poses``) that ended in ``rels2`` (at ``poses2``)."""
+        ok = self.model.observe(rels, key, dur, rels2, poses, result, getattr(self, "last_spot", None), poses2)
         s1 = self.model.abstract(rels2)
         progress = ok and s1 not in self.visited        # not back in a state of this episode: no cycle
         self.visited.add(s1)

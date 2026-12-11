@@ -24,6 +24,7 @@ archive can restart from it).  Nothing here names a relation.
 """
 from __future__ import annotations
 
+import time
 import mujoco
 import numpy as np
 
@@ -152,12 +153,15 @@ def _grip_class(env) -> str:
     return "close" if env.data.ctrl[env.gi] > 127 else "open"
 
 
-def _command(rng, env, L: float, cls: str, on_step=None):
+def _command(rng, env, L: float, cls: str, on_step=None, info: dict | None = None):
     """(kind, function) of a motor command of class ``cls`` (bep.babble.cells.CLASSES): a finger command, or a move
     of random direction and length whose direction falls in the class (up, down, flat).  ``on_step()``: called
-    after each control step of the command."""
+    after each control step of the command.  ``info``: filled with the command's parameters ("grip": the finger
+    command; "move", "turn": the hand's displacement in the world, metres, and its turn) so it can be replayed."""
     if cls in ("open", "close"):
         ctrl = CLOSE if cls == "close" else OPEN
+        if info is not None:
+            info["grip"] = float(ctrl)
         return cls, lambda: (_grip(env, ctrl, BABBLE["grip_s"], on_step), True)[1]
     for _ in range(100):                                # rejection: a random direction of the class
         v = rng.normal(size=3)
@@ -166,6 +170,8 @@ def _command(rng, env, L: float, cls: str, on_step=None):
             break
     v *= rng.uniform(*BABBLE["move_len"]) * L / max(np.linalg.norm(v), 1e-9)
     turn = float(rng.normal(0.0, 0.3))
+    if info is not None:
+        info["move"], info["turn"] = v.copy(), turn
     return "move", lambda: _move(env, v, turn, BABBLE["move_s"], on_step)
 
 
@@ -216,7 +222,10 @@ def probe(task) -> list[dict]:
     scene = CACHE["scene"]
     table = _bandit(task)
     out = []
-    for i, base in zip(task["ids"], task["bases"]):
+    deadline = task.get("deadline")
+    for k, (i, base) in enumerate(zip(task["ids"], task["bases"])):
+        if k and deadline is not None and time.time() >= deadline:     # the epoch's budget is spent
+            break
         rng = np.random.default_rng(task_seed(task["seed"], i))
         env = _start(rng, scene, base)
         if env is None:

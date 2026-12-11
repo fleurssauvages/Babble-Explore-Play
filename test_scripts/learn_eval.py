@@ -10,7 +10,7 @@ the de-stack DCBA>D/C/B/A (the tower taken apart onto the table), all seeds in p
 <root>/<task>_s<seed>.json.
 Summary: per seed, the solved episodes; the calls onto the table (r0(X, table)) made without a grasp of X just
 before (pushes) or after one; the solved episodes in which a call broke the stack (a topple by accident, not a
-skill); from learning, the forward and backward hit rates of r0's exploration toward the table and the play and
+skill), and the solved ones without; from learning, the forward and backward hit rates of r0's exploration toward the table and the play and
 mind calls onto the table from a stack -> <root>/summary.json.
 
 Every stage skips what is already done: a stopped script is relaunched with the same command.  Long: launch it
@@ -42,7 +42,7 @@ def epochs_done(d: Path) -> int:
 
 # ------------------------------------------------------------------ stages
 def learn(args) -> None:
-    for s in range(args.seeds):
+    for s in (args.only or range(args.seeds)):
         d = args.root / f"s{s}"
         if epochs_done(d) >= args.epochs:
             continue
@@ -58,12 +58,14 @@ def learn(args) -> None:
 
 def evaluate(args) -> None:
     jobs = []
-    for s in range(args.seeds):
-        snap = args.root / f"s{s}" / f"epoch_{args.epochs - 1}"
+    for s in (args.only or range(args.seeds)):
+        snap = (args.learned or args.root) / f"s{s}" / f"epoch_{args.epochs - 1}"
         if not snap.exists():
             log(f"seed {s}: no snapshot {snap}, not evaluated")
             continue
         for name, (task, param) in TASKS.items():
+            if name not in args.tasks:
+                continue
             out = args.root / f"{name}_s{s}.json"
             if out.exists():
                 continue
@@ -104,8 +106,10 @@ def solve_stats(path: Path) -> dict:
                     push += 1
             held = None
         broken += bool(e["success"]) and any(a["result"] == "broken" for a in e["actions"])
-    return {"solved": sum(bool(e["success"]) for e in eps), "episodes": len(eps), "table_calls_push": push,
-            "table_calls_after_grasp": grasp, "solved_with_broken_call": broken}
+    solved = sum(bool(e["success"]) for e in eps)
+    return {"solved": solved, "episodes": len(eps), "table_calls_push": push,
+            "table_calls_after_grasp": grasp, "solved_with_broken_call": broken,
+            "solved_without_broken_call": solved - broken}
 
 
 def onto_table(path: Path) -> dict:
@@ -121,7 +125,7 @@ def onto_table(path: Path) -> dict:
         x = r["x"]
         if not any(f[0] == "r0" and f[1] == x and f[2] != "table" for f in before):
             continue
-        kind = "grasp" if ("g1", "hand", x) in before or ("g0", "hand", x) in before else "push"
+        kind = "grasp" if any(f[0].startswith("g") and f[1] == "hand" and f[2] == x for f in before) else "push"
         out[kind]["calls"] += 1
         out[kind]["success"] += bool(r.get("success"))
     return {k: dict(v) for k, v in out.items()}
@@ -146,8 +150,8 @@ def explore_hits(d: Path) -> dict:
 
 def summary(args) -> None:
     out = {}
-    for s in range(args.seeds):
-        d = args.root / f"s{s}"
+    for s in (args.only or range(args.seeds)):
+        d = (args.learned or args.root) / f"s{s}"
         row = {"epochs": epochs_done(d), "explore_r0": explore_hits(d),
                "play_onto_table": onto_table(d / "play.jsonl"), "mind_onto_table": onto_table(d / "mind.jsonl")}
         for name in TASKS:
@@ -168,7 +172,7 @@ def summary(args) -> None:
         rows = [r[name] for r in out.values() if name in r]
         if rows:
             print(f"{name}: {sum(r['solved'] for r in rows)}/{sum(r['episodes'] for r in rows)} solved over "
-                  f"{len(rows)} seeds")
+                  f"{len(rows)} seeds ({sum(r['solved_without_broken_call'] for r in rows)} without a broken call)")
     (args.root / "summary.json").write_text(json.dumps(out, indent=1))
 
 
@@ -181,6 +185,10 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=None, help="learning worker processes (default: every core)")
     ap.add_argument("--threads", type=int, default=3, help="threads per evaluation (every seed and task in parallel)")
     ap.add_argument("--stage", choices=("all", "learn", "eval", "summary"), default="all")
+    ap.add_argument("--learned", type=Path, default=None,
+                    help="evaluate the seeds learned under this root (default: --root); results go to --root")
+    ap.add_argument("--tasks", nargs="+", choices=tuple(TASKS), default=list(TASKS))
+    ap.add_argument("--only", type=int, nargs="+", default=None, help="these seeds only (default: 0 .. --seeds - 1)")
     args = ap.parse_args()
     args.root.mkdir(parents=True, exist_ok=True)
     if args.stage in ("all", "learn"):

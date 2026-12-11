@@ -13,8 +13,9 @@ and the settled state after it.  It is read for every ordered pair of bodies (X,
 Keys are not chosen in advance: every key observed often enough is a candidate.  A candidate is kept when
 the hand caused it (the hand touched X or Y around the command) and it is reproducible: in some
 precondition context (the settled flags before the command and a discrete class of the command) raises its
-rate well above its base rate (``EVENTS['lift']``), as infants keep the effects that are contingent on their
-own actions.
+odds well above its odds outside that context, beyond chance (``EVENTS['lift']``, ``EVENTS['alpha']``), as
+infants keep the effects that are contingent on their own actions.  A key or relation kept before stays with
+relaxed counts (hysteresis: the event store is a sliding window).
 
 Relations are read from the kept keys by which pair of roles the change concerns:
 
@@ -387,20 +388,24 @@ class Events:
         self.recs = self.recs[cut:]
         for k, r in enumerate(self.recs):
             r["uid"] = k
+        if getattr(self, "_seen", None) is not None:
+            self._seen_upto = len(self)                      # the counts stay (novelty: what was seen)
 
     def novelty(self, start: int) -> float:
         """Share of the events since row ``start`` whose key had been seen fewer than min_members times before
-        them (what is still new)."""
+        them (what is still new).  The counts are kept between calls (``_seen`` up to row ``_seen_upto``);
+        trimmed rows stay counted (they were seen)."""
         keys = self.rows["key"]
-        seen = Counter(k for k in keys[:start] if k is not None)
+        seen, upto = getattr(self, "_seen", None), getattr(self, "_seen_upto", -1)
+        if seen is None or upto != start:
+            seen = Counter(k for k in keys[:start] if k is not None)
         new = [k for k in keys[start:] if k is not None]
-        if not new:
-            return 0.0
         rare = 0
         for k in new:
             rare += seen[k] < EVENTS["min_members"]
             seen[k] += 1
-        return rare / len(new)
+        self._seen, self._seen_upto = seen, len(keys)
+        return rare / len(new) if new else 0.0
 
 
 def _convert_rows(old: dict) -> Rows:
@@ -515,7 +520,14 @@ def place_bin(v: np.ndarray) -> np.ndarray:
 def key_table(ev: Events) -> list[dict]:
     """Every key: its count, its best precondition context and rate there, and whether it is kept.  A
     precondition context is the settled flags before the command and the command's class, alone or with X's
-    coarse place relative to Y (place_bin): whether lowering a held X makes it touch Y depends on where X is."""
+    coarse place relative to Y (place_bin): whether lowering a held X makes it touch Y depends on where X is.
+
+    Contingency: in some context the key's odds are ``EVENTS['lift']`` times its odds outside that context, and
+    a one-sided binomial test of its count there against its rate outside rejects chance at ``EVENTS['alpha']``
+    (no ceiling: an effect the hand masters, frequent everywhere babble goes, stays contingent where it is
+    made).  Hysteresis: a key kept at an earlier reading (``ev.kept_keys``) stays with its counts relaxed by
+    ``EVENTS['keep_frac']`` (the event store is a sliding window)."""
+    from scipy.stats import binom
     R = ev.rows
     if not len(ev):
         return []
@@ -535,26 +547,38 @@ def key_table(ev: Events) -> list[dict]:
             if a:
                 for k in fk:
                     n_kc[(k, c)] += 1
+    prev = getattr(ev, "kept_keys", set())
+    kf = EVENTS["keep_frac"]
     by_key = defaultdict(list)
     for (k, c), n in n_kc.items():
-        if n_ctx[c] >= EVENTS["min_context"] and n >= EVENTS["min_in_context"]:
-            by_key[k].append((n / n_ctx[c], c))
+        f = kf if k in prev else 1.0
+        if n_ctx[c] >= f * EVENTS["min_context"] and n >= f * EVENTS["min_in_context"]:
+            by_key[k].append((n, n_ctx[c], c))
     total = len(base_ctx)
     out = []
     for k, n in n_key.most_common():
-        base = n / total
-        # contingency: some context (flags before + command, with or without X's place) raises the effect's rate
-        # well above its base rate, on enough events there to tell
-        best = max(by_key[k]) if by_key[k] else (0.0, None)
-        lift = best[0] / base if base > 0 else 0.0
+        f = kf if k in prev else 1.0
+        need_or = 1.0 + (EVENTS["lift"] - 1.0) * f
+        best = (0.0, 0.0, 1.0, None, False)                          # rate, odds ratio, p-value, context, passes
+        if by_key[k]:
+            a = np.array([t[0] for t in by_key[k]], float)            # the key's events in the context
+            m = np.array([t[1] for t in by_key[k]], float)            # the context's events
+            c, m0 = n - a, total - m                                  # ... outside it
+            p_out = (c + 0.5) / (m0 + 1.0)
+            odds = ((a + 0.5) / (m - a + 0.5)) / ((c + 0.5) / (m0 - c + 0.5))
+            pval = binom.sf(a - 1, m, p_out)
+            rate = a / m
+            ok = (odds >= need_or) & (pval <= EVENTS["alpha"]) & (rate >= EVENTS["precision"])
+            j = int(np.argmax(np.where(ok, rate, -1.0))) if ok.any() else int(np.argmax(rate))
+            best = (float(rate[j]), float(odds[j]), float(pval[j]), by_key[k][j][2], bool(ok[j]))
         ctx = None
-        if best[1]:
-            ctx = {**dict(zip(FLAGS, best[1][:len(FLAGS)])), "command": best[1][len(FLAGS)]}
-            if len(best[1]) > len(FLAGS) + 1:
-                ctx["place"] = list(best[1][-1])
-        out.append({"key": k, "n": n, "base_rate": round(base, 4), "best_rate": round(best[0], 3),
-                    "lift": round(lift, 2), "best_context": ctx,
-                    "kept": n >= EVENTS["min_members"] and lift >= EVENTS["lift"] and best[0] >= EVENTS["precision"]})
+        if best[3]:
+            ctx = {**dict(zip(FLAGS, best[3][:len(FLAGS)])), "command": best[3][len(FLAGS)]}
+            if len(best[3]) > len(FLAGS) + 1:
+                ctx["place"] = list(best[3][-1])
+        out.append({"key": k, "n": n, "base_rate": round(n / total, 4), "best_rate": round(best[0], 3),
+                    "odds_ratio": round(best[1], 2), "p_value": float(f"{best[2]:.3g}"), "best_context": ctx,
+                    "kept": n >= f * EVENTS["min_members"] and best[4]})
     return out
 
 
@@ -586,30 +610,46 @@ def _at_rest(v) -> np.ndarray:
     return at_rest(v)
 
 
-def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[RelationSet, dict]:
+def relations_from_events(ev: Events, old: RelationSet | None = None,
+                          registry: dict | None = None) -> tuple[RelationSet, dict]:
     """The relations of the kept keys (see the module docstring), and a report.  ``old``: the relations of
-    the previous sleep; a new relation that fires on mostly the same states as an old one keeps its name."""
+    the previous sleep; ``registry``: every name given so far and the definition (Relation.key) it was last
+    given to (updated in place).  A relation keeps the name of its definition; otherwise of an old relation
+    that holds on mostly the same states; a new relation takes a name never given before.
+
+    Hysteresis: a contact or grasp read at an earlier sleep (``ev.kept_faces``) stays with
+    ``EVENTS['keep_frac']`` of the members a new one needs (the event store is a sliding window)."""
     R = ev.rows
     table = key_table(ev)
     kept = {t["key"] for t in table if t["kept"]}
     keys = R["key"]
     has = lambda k: np.array([k in fk for fk in R["factors"]], bool) if len(keys) else np.zeros(0, bool)   # noqa: E731
-    rels, report = [], {"keys": table, "chunks": chunks(ev, kept), "relations": []}
+    rels, report = [], {"keys": table, "relations": []}
+    if EVENTS["report_chunks"]:
+        report["chunks"] = chunks(ev, kept)
+    prev_faces = getattr(ev, "kept_faces", set())
+    need = lambda kind, faces: EVENTS["min_members"] * (EVENTS["keep_frac"] if (kind, faces) in prev_faces else 1.0)  # noqa: E731
+    new_faces = set()
     # ---------- object-object: X now touches Y, read at rest after letting go (both role orders), grouped by the
     # faces of the contact
-    groups = defaultdict(set)                            # faces -> {(uid, order)}
-    rest = R["v_rest"]
-    fr = cc_features(rest, VIEW_S, "AB")
-    canon = canonical_faces(fr["c_face"], CC, fr["symA"], fr["symB"])
-    stable = (canon >= 0).all(-1) & _hand_free_at_rest(rest) & _at_rest(rest)
-    if "xy=1" in kept:              # the hand can make X touch Y: the contact's states, wherever it holds at rest
-        for i in np.flatnonzero(stable):
-            groups[tuple(int(f) for f in canon[i])].add((int(R["uid"][i]), int(R["order"][i])))
     first_row = {}
     for i, (u, o) in enumerate(zip(R["uid"], R["order"])):
         first_row.setdefault((int(u), int(o)), i)
+    i_rest = np.asarray(dict.__getitem__(R, "i_rest")) if len(keys) else np.zeros(0, int)
+    u_rest, inv = np.unique(i_rest, return_inverse=True)        # one rest view per probe and role order
+    rest = R.views[u_rest]
+    fr = cc_features(rest, VIEW_S, "AB")
+    canon = canonical_faces(fr["c_face"], CC, fr["symA"], fr["symB"])
+    free_rest = _hand_free_at_rest(rest) & _at_rest(rest)
+    stable = (canon >= 0).all(-1) & free_rest
+    groups = defaultdict(set)                            # faces -> {(uid, order)}
+    if "xy=1" in kept:              # the hand can make X touch Y: the contact's states, wherever it holds at rest
+        for m in first_row:
+            j = inv[first_row[m]]
+            if stable[j]:
+                groups[tuple(int(f) for f in canon[j])].add(m)
     clusters = [{"faces": k, "members": m} for k, m in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-                if len(m) >= EVENTS["min_members"]]
+                if len(m) >= need(CC, k)]
     # mirrors: the same probes with X and Y exchanged; keep the order in which X moved more
     def mobility(c):
         d = [float(np.linalg.norm(R.view("v_rest", first_row[m])[VIEW_S.A_pos] - R.view("v_pre", first_row[m])[VIEW_S.A_pos]))
@@ -624,12 +664,13 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
             continue
         keep.append(c)
     for c in keep:
-        idx = np.array([first_row[m] for m in sorted(c["members"])])
+        idx = inv[np.array([first_row[m] for m in sorted(c["members"])])]
         flags = {}                                       # the hand's contacts on X and Y, where constant at rest
         for k in CC_FLAGS:
             share = float(np.asarray(fr[k], bool)[idx].mean())
             if share >= EVENTS["constant"] or share <= 1 - EVENTS["constant"]:
                 flags[k] = share >= EVENTS["constant"]
+        new_faces.add((CC, c["faces"]))
         rels.append(Relation("r?", CC, c["faces"], flags=flags,
                              stats={"members": len(c["members"]), "probes": len({m[0] for m in c["members"]}),
                                     "from": "X touches Y, kept at rest after letting go"}))
@@ -646,8 +687,11 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
             if (hcanon[j] >= 0).any():                   # X followed the hand without touching it: not the hand's
                 hgroups[tuple(int(f) for f in hcanon[j])].append(i)
         for faces, members in sorted(hgroups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-            if len(members) >= EVENTS["min_members"]:
-                rels.append(Relation("g?", HC, faces, stats={"members": int(len(members)), "from": "X followed the hand",
+            # counted per command (a scene probe reads one row per partner Y of the same grasp)
+            n = len({(int(R["uid"][i]), int(R["cmd"][i])) for i in members})
+            if n >= need(HC, faces):
+                new_faces.add((HC, faces))
+                rels.append(Relation("g?", HC, faces, stats={"members": n, "from": "X followed the hand",
                                                              "subjects": dict(Counter(R["pair"][i][0] for i in members))}))
     # ---------- object-state: a joint moved, per direction
     for direction in (-1, 1):
@@ -662,7 +706,7 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
     # holds on the same stored states without it (at rest, where object-object relations were read, and every
     # stored state: a relation only ever seen with the hand away keeps "hand away" if it would otherwise claim
     # states babble saw with the hand on X or Y); relations that then coincide merge
-    f_rest = cc_features(rest[_hand_free_at_rest(rest) & _at_rest(rest)], VIEW_S, "AB")
+    f_rest = cc_features(rest[free_rest], VIEW_S, "AB")
     f_all = cc_features(R.views, VIEW_S, "AB")
     fv = hc_features(R.views, VIEW_S, rotation=False)
     for rel in (r for r in rels if r.kind in (CC, HC)):
@@ -707,10 +751,11 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
         n = int(before.sum())
         rel.stats.update(persistence_n=n, persistence=round(float((h[R["i_set"]] & changed)[before].mean()), 3)
                          if n >= EVENTS["min_members"] else 0.0)
-    _name(rels, old, ev)
+    _name(rels, old, ev, registry, f_all=f_all, fv=fv)
+    ev.kept_keys, ev.kept_faces = kept, new_faces
     # ---------- resting tilt: bodies at rest touching nothing but the table
-    alone = ~fr["c_xy"] & _hand_free_at_rest(rest) & _at_rest(rest)
-    tilts = cc_features(rest[alone], VIEW_S, "AB")["tilt_x"]
+    alone = ~fr["c_xy"] & free_rest
+    tilts = fr["tilt_x"][alone]
     low = lower_mode(tilts) if len(tilts) else tilts
     low = low if len(low) else tilts
     rest_tilt = float(np.quantile(low, 0.995) + PROBE["tilt_margin"]) if len(low) else 0.05
@@ -722,17 +767,43 @@ def relations_from_events(ev: Events, old: RelationSet | None = None) -> tuple[R
     return out, report
 
 
-def _name(rels, old, ev) -> None:
-    """r0, r1, ... / g0, ... / s0, ...; a relation that fires on mostly the same rest states (object-object) or
-    settled states (hand-object) as a relation of ``old`` keeps that name."""
+def _name(rels, old, ev, registry=None, f_all=None, fv=None) -> None:
+    """r0, r1, ... / g0, ... / s0, ...: a relation whose definition (Relation.key) was named before keeps that
+    name; otherwise one that holds on mostly the same stored states as a relation of ``old`` (Jaccard index
+    above ``EVENTS['jaccard']``: a subset or a superset is another relation) takes its name; otherwise the lowest
+    name never given (``registry``: name -> {"key": the definition it was last given to, "tag", "v"}, updated).
+
+    Identity (``stats["tag"]``, "name#v", kept by play and mind records): the same definition, or one holding on
+    the same stored states as before (Jaccard >= ``EVENTS['same_states']``: e.g. a flag Occam now keeps that
+    changes no state), keeps the tag; a relation that now means something else gets a new version, and the
+    records made under the old one no longer speak for it."""
+    import json
     prefix = {CC: "r", HC: "g", SC: "s"}
-    used = set()
+    registry = {} if registry is None else registry
+    for n, e in list(registry.items()):                         # (the earlier layout: name -> key)
+        if not isinstance(e, dict):
+            registry[n] = {"key": e, "tag": f"{n}#0", "v": 0}
+    by_key = {e["key"]: n for n, e in registry.items()}
+    used, tags = set(), {}
+    for r in rels:
+        n = by_key.get(json.dumps(r.key()))
+        if n is not None and n not in used:
+            r.name = n
+            used.add(n)
+            tags[id(r)] = registry[n]["tag"]
     if old is not None and len(ev):
-        views = {CC: cc_features(ev.rows["v_rest"], VIEW_S, "AB"),
-                 HC: hc_features(ev.rows["v_set"], VIEW_S, rotation=False),
-                 SC: None}
+        views = {CC: f_all if f_all is not None else cc_features(ev.rows.views, VIEW_S, "AB"),
+                 HC: fv if fv is not None else hc_features(ev.rows.views, VIEW_S, rotation=False)}
         for r in rels:
-            if r.kind == SC:
+            if not r.name.endswith("?"):
+                continue
+            if r.kind == SC:                                     # a joint's range: the same joint and direction
+                o = next((o for o in old.relations if o.kind == SC and o.name not in used and
+                          o.stats.get("joint_direction") == r.stats.get("joint_direction")), None)
+                if o is not None:
+                    r.name = o.name
+                    used.add(o.name)
+                    tags[id(r)] = registry.get(o.name, {}).get("tag", o.stats.get("tag", f"{o.name}#0"))
                 continue
             fr = r.holds_f(views[r.kind])
             best, score = None, 0.0
@@ -740,20 +811,32 @@ def _name(rels, old, ev) -> None:
                 if o.kind != r.kind or o.name in used:
                     continue
                 fo = o.holds_f(views[o.kind])
-                small = min(fr.sum(), fo.sum())
-                s = (fr & fo).sum() / small if small else 0.0
+                union = (fr | fo).sum()
+                s = (fr & fo).sum() / union if union else 0.0
                 if s > score:
                     best, score = o, s
-            if best is not None and score > 0.5:
+            if best is not None and score >= EVENTS["jaccard"]:
                 r.name = best.name
                 used.add(best.name)
+                if score >= EVENTS["same_states"]:
+                    tags[id(r)] = registry.get(best.name, {}).get("tag", best.stats.get("tag", f"{best.name}#0"))
     for r in rels:
         if r.name.endswith("?"):
             k = 0
-            while f"{prefix[r.kind]}{k}" in used:
+            while f"{prefix[r.kind]}{k}" in used or f"{prefix[r.kind]}{k}" in registry:
                 k += 1
             r.name = f"{prefix[r.kind]}{k}"
             used.add(r.name)
+    for r in rels:
+        e = registry.get(r.name)
+        tag = tags.get(id(r))
+        if tag is None:                                  # a new relation, or one whose meaning changed
+            v = e["v"] + 1 if e is not None else 0
+            tag = f"{r.name}#{v}"
+        else:
+            v = int(tag.rsplit("#", 1)[1])
+        r.stats["tag"] = tag
+        registry[r.name] = {"key": json.dumps(r.key()), "tag": tag, "v": max(v, e["v"] if e else 0)}
     rels.sort(key=lambda r: ({CC: 0, HC: 1, SC: 2}[r.kind], r.name))
 
 

@@ -22,8 +22,10 @@ Everything below is fitted from the play log; no transition rule is written:
                loses its support drops to the table.
 
 A call *succeeds* when it finished (the primitive reported its goal) and made the relation instance it
-is meant to make (``made_instance``; a placement on a table spot: the goal held relative to the spot).  Play
-labels its records with ``call_succeeded`` and the brains learn from real calls with the same test.
+is meant to make (``made_instance``; a placement on a table spot: the goal held relative to the spot), and,
+for an object-object relation, moved X: a relation that appears while X stays where it was was already
+there but for the hand touching X (withdrawing the hand is not making it).  Play labels its records with
+``call_succeeded`` and the brains learn from real calls with the same test.
 """
 from __future__ import annotations
 
@@ -34,7 +36,7 @@ from pathlib import Path
 import numpy as np
 from scipy.special import expit
 
-from ..config import EXEC, HAND, TABLE
+from ..config import EXEC, HAND, PLAY, TABLE
 from ..world.objects import SPOT, kind_shape
 from ..world.relations import CC, HC
 
@@ -53,13 +55,27 @@ def made_instance(kind: str, t: str, x: str, target) -> tuple | None:
     return (t, x, target) if isinstance(target, str) and target != "spot" else (t, x, TABLE)
 
 
-def call_succeeded(result: str, made, before, after) -> bool:
+def call_succeeded(result: str, made, before, after, moved: float | None = None) -> bool:
     """The call finished and made its relation (with the table for a placement on a table spot).  Without a
-    relation instance to check, finishing is the test."""
+    relation instance to check, finishing is the test.  ``moved``: X's displacement during the call in its
+    characteristic lengths; an object-object relation made while X moved less than PLAY['min_move'] does
+    not count (it held but for the hand)."""
     before, after = set(map(tuple, before)), set(map(tuple, after))
     if result != "done":
         return False
-    return (tuple(made) in after) if made is not None else True
+    if made is None:
+        return True
+    made = tuple(made)
+    if made not in after:
+        return False
+    if moved is not None and made[1] != HAND and made[2] != "" and moved < PLAY["min_move"]:
+        return False
+    return True
+
+
+def displacement(poses0: dict, poses1: dict, x: str, shape) -> float:
+    """How far X moved between two pose sets, in its characteristic lengths."""
+    return float(np.linalg.norm(np.asarray(poses1[x], float)[:3] - np.asarray(poses0[x], float)[:3]) / shape.length)
 
 
 # ------------------------------------------------------------------ helpers
@@ -179,7 +195,16 @@ class Logistic:
             if np.abs(step).max() < 1e-8:
                 break
         self.w = w
+        p = expit(Z @ w)                                      # Laplace posterior covariance of the weights
+        H = (Z * (sw * p * (1 - p))[:, None]).T @ Z + self.l2 * np.diag(np.r_[np.ones(len(w) - 1), 1e-6])
+        self.cov = np.linalg.inv(H)
         return self
+
+    def logit_var(self, X):
+        """Posterior variance of the logit at X (Laplace): it grows where the inputs leave what was seen, e.g. a
+        feature that was always 0 in training, whose weight only the prior constrains."""
+        Z = np.hstack([(np.atleast_2d(X) - self.mu) / self.sd, np.ones((len(np.atleast_2d(X)), 1))])
+        return np.einsum("ij,jk,ik->i", Z, self.cov, Z)
 
     def predict(self, X):
         Z = np.hstack([(np.atleast_2d(X) - self.mu) / self.sd, np.ones((len(np.atleast_2d(X)), 1))])
@@ -203,8 +228,8 @@ class Ridge:
 
 
 class _Constant:
-    def __init__(self, p):
-        self.p, self.w = p, np.zeros(1)
+    def __init__(self, p, n: float = 0.0):
+        self.p, self.w, self.n = p, np.zeros(1), float(n)
 
     def predict(self, X):
         return np.full(len(np.atleast_2d(X)), self.p)
@@ -218,8 +243,25 @@ class EffectModel:
     @classmethod
     def for_relations(cls, R, prim_rel: str) -> "EffectModel":
         rel = prim_rel
-        return cls([r.name for r in R.cc], [r.name for r in R.hc], rel, sc_names=[r.name for r in R.sc],
-                   prim_kind=R.get(rel).kind)
+        m = cls([r.name for r in R.cc], [r.name for r in R.hc], rel, sc_names=[r.name for r in R.sc],
+                prim_kind=R.get(rel).kind)
+        m.keys = {r.name: r.key_hash() for r in R}
+        return m
+
+    def known(self, r: dict) -> set:
+        """The relations a record knew as they mean now: those it read (``relations``) with the same identity tag
+        (``rel_keys``: a relation redefined but holding on the same states keeps its tag; a record without tags: as
+        named)."""
+        names = set(r.get("relations", self.cc + self.hc + self.sc))
+        keys, now = r.get("rel_keys"), getattr(self, "keys", None)
+        if keys is None or now is None:
+            return names
+
+        def same(a, b):                 # identity tags ("name#v") differ only when the meaning changed; a record
+            if a is None or b is None or "#" not in str(a) or "#" not in str(b):    # from before tags: as named
+                return True
+            return a == b
+        return {q for q in names if same(keys.get(q), now.get(q))}
 
     # ---------------------------------------------------------------- fit
     def fit(self, recs: list[dict]) -> "EffectModel":
@@ -231,7 +273,8 @@ class EffectModel:
         # records that knew it; its instances are left out of the relation tables)
         y = np.array([r["success"] for r in ex], float)
         X = self._impute(np.array([self.phi(r) for r in ex]), ex) if ex else None
-        t = np.array([r["time"] for r in ex], float)
+        # a relabelled call's duration is the whole original call, not the time its relation took: unknown
+        t = np.array([r["time"] if r.get("time_known", True) else np.nan for r in ex], float)
         sw = np.array([float(r.get("weight", 1.0)) for r in ex])
         self._data = (X, y, t, sw)                                 # executed calls: refit when reality adds more
         self._fit_outcomes()
@@ -243,7 +286,7 @@ class EffectModel:
             before = {tuple(i) for i in r["before"]}
             after = {tuple(i) for i in r["after"]}
             tgt = r["target"]
-            known = set(r.get("relations", self.cc + self.hc + self.sc))
+            known = self.known(r)
             for inst in candidate_instances(r["objects"], self.cc, self.hc, self.sc, r.get("parts", [])):
                 q, u, v = inst
                 if q not in known:
@@ -280,8 +323,9 @@ class EffectModel:
     def _impute(self, X: np.ndarray, recs: list[dict]) -> np.ndarray:
         """Relational features of relations a record did not know yet: the mean over the records that knew them."""
         X = np.array(X, float)
+        kn = [self.known(r) if "relations" in r else None for r in recs]
         for j, q in enumerate(self._feature_names()):
-            known = np.array([q in r.get("relations", [q]) for r in recs])
+            known = np.array([k is None or q in k for k in kn])
             if known.any() and not known.all():
                 X[~known, j] = X[known, j].mean()
         return X
@@ -293,15 +337,16 @@ class EffectModel:
         if len(y) and len(set(y)) == 2:
             self.success = Logistic(standardize=False).fit(X[:, :self.nrel], y, sw)
         else:
-            self.success = _Constant(self.p_success_base)
+            self.success = _Constant(self.p_success_base, float(np.sum(sw)))
 
     def _fit_outcomes(self) -> None:
         """Success probability and duration from the executed calls (play, plus real calls if any)."""
         X, y, t, sw = self._data
         self.fit_success(X, y, sw)
-        ok = y > 0
+        timed = np.isfinite(t)
+        ok, bad = (y > 0) & timed, (y <= 0) & timed
         self.duration = Ridge(3.0).fit(X[ok], t[ok], sw[ok]) if ok.sum() > 5 else None
-        self.t_fail = float(np.average(t[~ok], weights=sw[~ok])) if (~ok).any() else EXEC["timeout_s"]
+        self.t_fail = float(np.average(t[bad], weights=sw[bad])) if bad.any() else EXEC["timeout_s"]
         self.t_mean = float(np.average(t[ok], weights=sw[ok])) if ok.any() else EXEC["timeout_s"] / 2
         self.t_range = (float(t[ok].min()), float(t[ok].max())) if ok.any() else (0.0, EXEC["timeout_s"])
 
@@ -321,21 +366,16 @@ class EffectModel:
         self.shapes, self.parts = dict(shapes), list(parts)
         return self
 
-    def ensemble(self, n: int, rng) -> list:
-        """Success models fitted on bootstrap resamples of the executed calls (their disagreement measures
-        what the model does not know yet, not what is merely uncertain)."""
-        X, y, _, sw = self._data
-        out = []
-        for _ in range(n):
-            if not len(y):
-                out.append(_Constant(0.5))
-                continue
-            i = rng.integers(len(y), size=len(y))
-            yi, wi = y[i], sw[i]
-            p0 = float((np.sum(wi * yi) + 1.0) / (np.sum(wi) + 2.0))
-            out.append(Logistic(standardize=False).fit(X[i][:, :self.nrel], yi, wi) if len(set(yi)) == 2
-                       else _Constant(p0))
-        return out
+    def p_var(self, phi) -> float:
+        """What the success model does not know yet at a call (its epistemic variance of P(success)): the Laplace
+        posterior variance of the logit carried to the probability, p (1 - p) squared times it; with one outcome
+        seen so far, the Beta posterior's variance."""
+        m = self.success
+        if isinstance(m, Logistic):
+            p = float(m.predict(phi)[0])
+            return float((p * (1 - p)) ** 2 * m.logit_var(phi)[0])
+        a, n = m.p * (m.n + 2.0), m.n + 2.0
+        return float(a * (n - a) / (n * n * (n + 1.0)))
 
     def phi_now(self, rels, poses, x, t) -> np.ndarray:
         """Success-model input (the relational features) of a call from the given state, as a 1-row matrix."""
@@ -432,9 +472,9 @@ def record_shapes(r) -> dict:
     return {n: kind_shape(r.get("shapes", {}).get(n, "cube")) for n in r["objects"]}
 
 
-# the records a model is fitted on: play's executed calls, the robot's validation calls, and the simulated calls of
-# imagine and dream (bep.brain.mind); every record carries its "weight" (1 when absent)
-FIT_SOURCES = ("executed", "robot", "imagined", "dreamed", "relabeled")
+# the records a model is fitted on: play's executed calls, the robot's validation calls, and the dream's simulated
+# calls (bep.brain.mind); every record carries its "weight" (1 when absent)
+FIT_SOURCES = ("executed", "robot", "dreamed", "relabeled")
 
 
 def load(path) -> list[dict]:

@@ -15,12 +15,18 @@ Training (at sleep, warm-started from the previous epoch's weights), on every sc
 * labels: the schema's Dijkstra time-to-goal of every node and trajectory sample, L_i ~ Phi_k(z_i) =
   softmin over the schema's goal states g of d(z_i, g)  (Huber);
 * trajectory upper bounds: d(z_t, z_t') <= t' - t along every validated motion;
+* hindsight targets: d(z_t, z_t') = t' - t between any two states of the same validated motion (a reached
+  state is a goal: every motion supervises the map, not only near the schema's goals);
 * triangle lower bounds: d(z_i, z_j) >= L_i - L_j for random pairs of the same schema (Phi_k(z_i) <=
   d(z_i, z_j) + Phi_k(z_j));
-* the bodies' yaw symmetries: every sample also stands for its symmetric images (bep.explore.field).
+* the bodies' yaw symmetries: every sample also stands for its symmetric images (bep.explore.field);
+* bootstrap: each network of the ensemble weighs the samples by its own random counts, so their spread grows
+  where the data is thin, and Phi = mean + QMAP['uncertainty'] x spread makes unfamiliar states look costly
+  (a state the graphs never reached is not a shortcut).
 
 Trust (arbitration by certainty): at every sleep the map and each schema's own field are scored on held-out
-samples (rank correlation with the time-to-goal labels); the map's Phi is used only for the schemas where it
+nodes (the same nodes at every sleep, split before the symmetric images; the field rebuilt without them; rank
+correlation with the time-to-goal labels outside the goal mode); the map's Phi is used only for the schemas where it
 is the better predictor (``QMap.trusted``), the others keep their field.
 
 ``NetField`` replaces a trusted schema's field: same interface as bep.explore.field.ModeField (the validated graph
@@ -35,7 +41,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .field import ModeField, symmetry_images, field_for
+from .field import ModeField, symmetry_images
 from .primitive import W as W_FIXED
 from ..world.relations import ZDIM
 from ..config import QMAP
@@ -172,9 +178,22 @@ def schema_data(archive, prim, nb: int = 0) -> dict | None:
     ok = np.isfinite(L) & (M >= 0)
     if ok.sum() < 20:
         return None
-    Zi, src = symmetry_images(Z[ok], prim)
-    Zi = with_bits(Zi, M[ok][src], nb)
-    Li = L[ok][src]
+    # held out by node (a node and the trajectory samples leading to it), before the symmetric images, and the
+    # same nodes at every sleep (a hash of the node's state: the warm-started map has never fit them)
+    # (a small graph holds out a larger share, up to QMAP['holdout_max'], so that its map can be judged at all; as
+    # the graph grows the share falls and held nodes join the training set, never the reverse)
+    n_judged = int((ok & (M != int(prim.goal_mode))).sum())
+    frac = float(np.clip(QMAP["held_min"] / max(n_judged, 1), QMAP["holdout"], QMAP["holdout_max"]))
+    hn = np.array([_unit_hash(nd.z) < frac for nd in archive.nodes], bool)
+    node_of = np.concatenate([np.arange(len(archive.nodes)), np.asarray(archive.sT, int)]).astype(int)
+    held = hn[node_of] if len(hn) else np.zeros(len(L), bool)
+    tr = ok & ~held
+    hs = ok & held & (M != int(prim.goal_mode))           # scored as the field is: outside the goal mode
+    if tr.sum() < 20:
+        return None
+    Zi, src = symmetry_images(Z[tr], prim)
+    Zi = with_bits(Zi, M[tr][src], nb)
+    Li = L[tr][src]
     if len(Li) > QMAP["max_samples"]:                     # long runs: a random subset per fit
         keep = np.random.default_rng(len(Li)).choice(len(Li), QMAP["max_samples"], replace=False)
         Zi, Li = Zi[keep], Li[keep]
@@ -188,11 +207,39 @@ def schema_data(archive, prim, nb: int = 0) -> dict | None:
     sZ, sT, sR = np.array(archive.sZ), np.array(archive.sT), np.array(archive.sR)
     sZ = with_bits(sZ.reshape(len(sZ), -1), np.array(archive.sM), nb) if len(sZ) else sZ
     pairs = np.zeros((0, 2, ZDIM + nb)), np.zeros(0)
+    hind = np.zeros((0, 2, ZDIM + nb)), np.zeros(0)
     if len(sZ) > 1:
+        s_held = held[len(archive.nodes):]                # (the held nodes' motions are not trained on)
         dR = sR[:-1] - sR[1:]
-        i = np.flatnonzero((sT[1:] == sT[:-1]) & (dR > 0) & (dR < 0.5))
+        i = np.flatnonzero((sT[1:] == sT[:-1]) & (dR > 0) & (dR < 0.5) & ~s_held[:-1])
         pairs = np.stack([sZ[i], sZ[i + 1]], axis=1), dR[i]
-    return {"Z": Zi, "L": Li, "G": G, "P": pairs[0], "dP": pairs[1], "cap": float(Li.max() + 3.0)}
+        # hindsight: any later state of the same validated motion is a goal reached in the time between them
+        # (d(s_t, s_t') = t' - t, a target: every motion's states supervise the map, not only those of the goals)
+        a, b = [], []
+        cut = np.flatnonzero(sT[1:] != sT[:-1]) + 1
+        for lo, hi in zip(np.r_[0, cut], np.r_[cut, len(sT)]):
+            if hi - lo < 2 or s_held[lo]:
+                continue
+            u, v = np.triu_indices(hi - lo, 1)
+            a.append(lo + u)
+            b.append(lo + v)
+        if a:
+            a, b = np.concatenate(a), np.concatenate(b)
+            d = sR[a] - sR[b]
+            k = np.flatnonzero(d > 0)
+            if len(k) > QMAP["hind_max"]:
+                k = np.random.default_rng(len(k)).choice(k, QMAP["hind_max"], replace=False)
+            hind = np.stack([sZ[a[k]], sZ[b[k]]], axis=1), d[k]
+    return {"Z": Zi, "L": Li, "G": G, "P": pairs[0], "dP": pairs[1], "H": hind[0], "dH": hind[1],
+            "cap": float(Li.max() + 3.0),
+            "Zh": with_bits(Z[hs], M[hs], nb), "Zh_raw": Z[hs], "Mh": M[hs], "Lh": L[hs], "held": held}
+
+
+def _unit_hash(z) -> float:
+    """A number in [0, 1) fixed by the state z (a stable split of the nodes)."""
+    import hashlib
+    b = np.round(np.asarray(z, float).ravel(), 4).tobytes()
+    return int.from_bytes(hashlib.md5(b).digest()[:4], "little") / 2.0 ** 32
 
 
 # ------------------------------------------------------------------ training
@@ -242,22 +289,15 @@ class QMap:
         names = [n for n, d in data.items() if d is not None]
         if not names:
             return {"fitted": False}
-        rng0 = np.random.default_rng(1)
-        held = {}
-        for n in names:                                   # held-out samples to judge the map against the field
-            d = data[n]
-            mask = rng0.random(len(d["L"])) < QMAP["holdout"]
-            held[n] = (d["Z"][mask], d["L"][mask])
-            data[n] = dict(d, Z=d["Z"][~mask], L=d["L"][~mask])
-        allZ = np.concatenate([data[n]["Z"] for n in names])
-        X = feat(allZ)
-        if not self.fitted:
+        held = {n: (data[n]["Zh"], data[n]["Lh"]) for n in names}   # held-out nodes (schema_data)
+        new_schema = any(n not in self.goals for n in names)     # a schema the map has not learned yet: a full fit
+        if not self.fitted or new_schema:                 # the inputs' scale, over every schema it now learns
+            X = feat(np.concatenate([data[n]["Z"] for n in names]))
             self.net.mu = torch.tensor(X.mean(0), dtype=torch.float32)
             self.net.sd = torch.tensor(X.std(0) + 1e-3, dtype=torch.float32)
-        new_schema = any(n not in self.goals for n in names)     # a schema the map has not learned yet: a full fit
         steps = steps or (QMAP["warm_steps"] if self.fitted and not new_schema else QMAP["steps"])
         opt = torch.optim.Adam(self.net.params(), lr=QMAP["lr"])
-        (loss_fn, rng), hist = self._loss(data, names), []
+        (loss_fn, _), hist = self._loss(data, names), []
         for step in range(steps):
             loss = loss_fn()
             opt.zero_grad()
@@ -277,7 +317,7 @@ class QMap:
             Zh, Lh = held[n]
             if len(Lh) < 20:
                 continue
-            sel = rng.choice(len(Lh), size=min(2000, len(Lh)), replace=False)
+            sel = np.random.default_rng(len(Lh)).choice(len(Lh), size=min(2000, len(Lh)), replace=False)
             v, _ = np_phi(st, np_embed(st, feat(data[n]["G"])), Zh[sel], QMAP["tau"])
             cal[n] = {"spearman": round(float(spearmanr(v, Lh[sel])[0]), 3),
                       "mae_s": round(float(np.mean(np.abs(v - Lh[sel]))), 3)}
@@ -296,61 +336,95 @@ class QMap:
         blocks, segs, off = [], [], 0
         for n in names:                                   # one table of inputs: per schema X, G, P0, P1
             d = data[n]
+            H = d.get("H", np.zeros((0, 2, d["Z"].shape[1])))
             parts = [feat(d["Z"]), feat(d["G"]),
-                     feat(d["P"][:, 0]) if len(d["P"]) else empty, feat(d["P"][:, 1]) if len(d["P"]) else empty]
+                     feat(d["P"][:, 0]) if len(d["P"]) else empty, feat(d["P"][:, 1]) if len(d["P"]) else empty,
+                     feat(H[:, 0]) if len(H) else empty, feat(H[:, 1]) if len(H) else empty]
             o = np.cumsum([off] + [len(q) for q in parts])
-            segs.append({"X": o[0], "G": o[1], "P0": o[2], "P1": o[3], "nX": len(parts[0]), "nG": len(parts[1]),
-                         "nP": len(parts[2]), "L": np.asarray(d["L"], np.float32),
-                         "dP": np.asarray(d["dP"], np.float32)})
+            segs.append({"X": o[0], "G": o[1], "P0": o[2], "P1": o[3], "H0": o[4], "H1": o[5],
+                         "nX": len(parts[0]), "nG": len(parts[1]), "nP": len(parts[2]), "nH": len(parts[4]),
+                         "L": np.asarray(d["L"], np.float32), "dP": np.asarray(d["dP"], np.float32),
+                         "dH": np.asarray(d.get("dH", np.zeros(0)), np.float32)})
             blocks += parts
-            off = int(o[4])
+            off = int(o[6])
         table = torch.tensor(np.concatenate(blocks), dtype=torch.float32)
+        # bootstrap: each network of the ensemble weighs every labelled sample by its own Poisson(1) count (fixed for
+        # the fit), so the networks agree where the data is dense and disagree where it is thin (their spread is
+        # the map's uncertainty, QMAP['uncertainty'])
+        E = self.net.W1.shape[0]
+        boot = [rng.poisson(1.0, size=(E, s["nX"])).astype(np.float32) if QMAP["bootstrap"]
+                else np.ones((E, s["nX"]), np.float32) for s in segs]
 
-        cuts = [[B, s["nG"], B] + ([B, B] if s["nP"] else []) for s in segs]      # rows of each schema, in order
+        cuts = [[B, s["nG"], B] + ([B, B] if s["nP"] else []) + ([B, B] if s["nH"] else []) for s in segs]
+        has = [(bool(s["nP"]), bool(s["nH"])) for s in segs]                       # rows of each schema, in order
+        hw = QMAP["hind_w"]
         net = self.net
 
-        def core(x, Li, Lj, dP, W):
+        def core(x, Li, Lj, dP, dH, Wb, W):
             """The loss from the drawn rows (pure tensor code: what torch.compile fuses)."""
             mu, sd, W1, b1, W2, b2, W3, b3 = W
             h = (x - mu) / sd
             h = torch.relu(torch.bmm(h.unsqueeze(0).expand(W1.shape[0], -1, -1), W1) + b1)
             h = torch.relu(torch.bmm(h, W2) + b2)
             e = torch.bmm(h, W3) + b3                                                # (E, N, 2k)
-            loss, at, ab, ap = 0.0, 0, 0, 0
-            for c in cuts:
+            loss, at, ab, ap, ah = 0.0, 0, 0, 0, 0
+            for c, (hp, hh) in zip(cuts, has):
                 pieces = torch.split(e[:, at:at + sum(c)], c, dim=1)
                 at += sum(c)
                 es, eg, ej = pieces[0], pieces[1], pieces[2]
-                li, lj = Li[ab:ab + B], Lj[ab:ab + B]
+                li, lj, wb = Li[ab:ab + B], Lj[ab:ab + B], Wb[:, ab:ab + B]
                 ab += B
                 d = net.dist(es.unsqueeze(2), eg.unsqueeze(1))                       # (E, B, G)
                 phi = -tau * torch.logsumexp(-d / tau, dim=-1)                          # (E, B)
-                loss = loss + torch.nn.functional.huber_loss(phi, li.expand(phi.shape[0], -1), delta=1.0)
+                hub = torch.nn.functional.huber_loss(phi, li.expand(phi.shape[0], -1), delta=1.0, reduction="none")
+                loss = loss + (wb * hub).mean()
                 # triangle lower bound on random pairs of the same schema
-                loss = loss + sw * torch.relu(li - lj - net.dist(es, ej)).pow(2).mean()
-                if len(c) > 3:                            # trajectory upper bounds
-                    dp = net.dist(pieces[3], pieces[4])
+                loss = loss + sw * (wb * torch.relu(li - lj - net.dist(es, ej)).pow(2)).mean()
+                j = 3
+                if hp:                                    # trajectory upper bounds
+                    dp = net.dist(pieces[j], pieces[j + 1])
                     loss = loss + tw * torch.relu(dp - dP[ap:ap + B]).pow(2).mean()
                     ap += B
+                    j += 2
+                if hh:                                    # hindsight targets
+                    dh = net.dist(pieces[j], pieces[j + 1])
+                    loss = loss + hw * torch.nn.functional.huber_loss(dh, dH[ah:ah + B].expand(dh.shape[0], -1),
+                                                                      delta=1.0)
+                    ah += B
             return loss
-        step = _compiled(core) if QMAP["compile"] else core
+        # compiled once per shape of the batch (the schemas' row counts): not at every sleep
+        sig = (tuple(tuple(c) for c in cuts), tuple(has), B, tau, sw, tw, hw)
+        cache = self.__dict__.setdefault("_steps", {})
+        if not QMAP["compile"]:
+            step = core
+        elif sig in cache:                                # (core reads only these and the same network)
+            step = cache[sig]
+        else:
+            step = cache[sig] = _compiled(core)
 
         def loss_fn():
-            rows, li, lj, dp = [], [], [], []
-            for s in segs:                                # same draws, in the same order, as one schema at a time
+            rows, li, lj, dp, dh, wb = [], [], [], [], [], []
+            for s, bw in zip(segs, boot):                 # same draws, in the same order, as one schema at a time
                 idx = rng.integers(s["nX"], size=B)
+                wb.append(bw[:, idx])
                 j = rng.integers(s["nX"], size=B)
                 p = rng.integers(s["nP"], size=B) if s["nP"] else None
                 rows += [s["X"] + idx, s["G"] + np.arange(s["nG"]), s["X"] + j]
                 if p is not None:
                     rows += [s["P0"] + p, s["P1"] + p]
                     dp.append(s["dP"][p])
+                if s["nH"]:
+                    h = rng.integers(s["nH"], size=B)
+                    rows += [s["H0"] + h, s["H1"] + h]
+                    dh.append(s["dH"][h])
                 li.append(s["L"][idx])
                 lj.append(s["L"][j])
             x = table[torch.from_numpy(np.concatenate(rows))]
             dP = torch.from_numpy(np.concatenate(dp)) if dp else torch.zeros(0)
+            dH = torch.from_numpy(np.concatenate(dh)) if dh else torch.zeros(0)
             W = (net.mu, net.sd, *net.params())
-            return step(x, torch.from_numpy(np.concatenate(li)), torch.from_numpy(np.concatenate(lj)), dP, W)
+            return step(x, torch.from_numpy(np.concatenate(li)), torch.from_numpy(np.concatenate(lj)), dP, dH,
+                        torch.from_numpy(np.concatenate(wb, axis=1)), W)
         return loss_fn, rng                               # rng: the calibration draws after the batches
 
     def goal_embed(self, name: str) -> np.ndarray:
@@ -437,6 +511,17 @@ class NetField:
         out[mf == self.base.goal_mode] = 0.0     # any instance of the target relation is the goal
         return np.minimum(out, self.cap).reshape(shape)
 
+    def raw_value(self, z, mode):
+        """The map's Phi as it is: the ensemble mean at z (no spread, no clipping into the data's extent)."""
+        z = np.asarray(z, float)
+        shape = z.shape[:-1]
+        zf = z.reshape(-1, z.shape[-1])
+        mf = np.broadcast_to(np.asarray(mode), shape).reshape(-1)
+        out, _ = np_phi(self.st, self.goal_emb, with_bits(zf, mf, self.nb), self.tau)
+        out = np.array(out, float)
+        out[mf == self.base.goal_mode] = 0.0
+        return np.minimum(out, self.cap).reshape(shape)
+
     def explored(self, mode):
         return np.ones(np.shape(mode), bool)
 
@@ -499,26 +584,32 @@ class MapExtension:
         data = {t: schema_data(ex.archive, ex.prim) for t, ex in loop.explorers.items()}
         info = self.qmap.fit(data)
         if info.get("fitted"):
-            info["field_held_out"] = self._field_spearman(loop)
+            info["field_held_out"] = self._field_spearman(loop, data)
             self.qmap.trusted = {t for t, c in self.qmap.calibration.items()
                                  if c["spearman"] > info["field_held_out"].get(t, -1.0)}
             info["trusted"] = sorted(self.qmap.trusted)
             self.qmap.save(path)
         return {"map": info}
 
-    def _field_spearman(self, loop) -> dict:
+    def _field_spearman(self, loop, data: dict) -> dict:
         """Rank correlation of each schema's own field (bep.explore.field.ModeField, as used in tasks) with its
-        time-to-goal labels, on a sample of its archive's non-goal samples."""
+        time-to-goal labels, on the map's held-out samples (schema_data: the same nodes, outside the goal mode;
+        the same subsample as the map's calibration when there are more than 2000), the field built without
+        them (as the map was fit without them)."""
+        import copy
         from scipy.stats import spearmanr
-        out, rng = {}, np.random.default_rng(2)
+        out = {}
         for t, ex in loop.explorers.items():
-            Z, M, L = ex.archive.samples()
-            ok = np.isfinite(L) & (M >= 0) & (M != ex.prim.goal_mode)
-            if ok.sum() < 20:
+            d = data.get(t)
+            if d is None or len(d["Lh"]) < 20:
                 continue
-            idx = rng.choice(np.flatnonzero(ok), size=min(2000, int(ok.sum())), replace=False)
-            v = field_for(ex.folder / "archive.npz", ex.prim, archive=ex.archive).value(Z[idx], M[idx])
-            out[t] = round(float(spearmanr(v, L[idx])[0]), 3)
+            Z, M, L = ex.archive.samples()
+            keep = ~d["held"]
+            a = copy.copy(ex.archive)
+            a.samples = lambda Z=Z[keep], M=M[keep], L=L[keep]: (Z, M, L)
+            sel = np.random.default_rng(len(d["Lh"])).choice(len(d["Lh"]), size=min(2000, len(d["Lh"])), replace=False)
+            v = ModeField(a, ex.prim).value(d["Zh_raw"][sel], d["Mh"][sel])
+            out[t] = round(float(spearmanr(v, d["Lh"][sel])[0]), 3)
         return out
 
     def activities(self, loop) -> list:

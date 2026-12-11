@@ -1,12 +1,14 @@
 """Play: chained executed calls of the schemas, in blocks the arbiter schedules, to learn what each one does.
 
-Each episode starts from a random layout of the scene; calls then follow each other, each from where the
-previous one ended (so stacks, held bodies, ... arise by themselves).  A candidate call must lie where its
-schema has validated experience (bep.explore.field.covered), must not try to make a relation that already
-holds, and, once the schema has an effect model, must be predicted to change the relation graph.  Calls in a
+Each episode starts from a random layout of the scene, or (PLAY['scene_p'] of them) from a scene the dreams
+composed (stacks, rows: bep.brain.mind); calls then follow each other, each from where the previous one ended
+(so stacks, held bodies, ... arise by themselves).  A candidate call must lie where its schema has validated
+experience (bep.explore.field.covered) and must not try to make a relation that already holds.  Calls in a
 relational context tried fewer than ``min_per_context`` times come first; otherwise calls are chosen where the
-bootstrap ensemble of success models disagrees most; a share is chosen at random.  Calls run with the
-learning's executor on the floating hand (bep.motor.execute.execute_call).
+success model knows least (its posterior variance, bep.play.effect.EffectModel.p_var: it grows in contexts it
+never met); a share is chosen at random.  Calls run with the learning's executor on the floating hand
+(bep.motor.execute.execute_call).  The effect models are fitted once per block in the main process
+(``write_models``) and read by the workers.
 
 Each call is recorded (schema, roles, relation graph and poses before and after, outcome, time, labelled with
 bep.play.effect.call_succeeded) together with its context at the start: the contact flags of its roles
@@ -19,6 +21,7 @@ over log 2: how well play already predicts what its calls do.
 """
 from __future__ import annotations
 
+import time
 import json
 from collections import Counter
 from pathlib import Path
@@ -34,7 +37,7 @@ from ..world.geometry import Spot
 from ..world.graph import as_tuples, object_poses, relation_graph
 from ..world.objects import VIEW_S, apply_layout
 from ..world.scenes import random_layout
-from .effect import EffectModel, call_succeeded, load, made_instance
+from .effect import EffectModel, call_succeeded, displacement, load, made_instance
 
 
 # ------------------------------------------------------------------ helpers
@@ -59,33 +62,75 @@ def context(proto, rels, poses, call) -> tuple:
     return (t, tuple(np.round(proto[t].phi_now(rels, poses, x, _tgt(y))[0], 3).tolist()))
 
 
-def _models(R, lib, history, env) -> dict:
-    """One effect model per primitive with at least min_fit executed calls."""
+def fit_models(R, targets, history) -> dict:
+    """One effect model per primitive with at least min_fit calls (simulated ones counted by their weight)."""
     out = {}
-    for t in lib:
+    for t in targets:
         recs = [h for h in history if h["primitive"] == t]
-        if len(recs) >= PLAY["min_fit"]:
-            out[t] = EffectModel.for_relations(R, t).fit(recs).set_shapes(
-                {n: env.shape(n) for n in env.cubes}, sorted(env.fixtures))
+        if sum(float(h.get("weight", 1.0)) for h in recs) >= PLAY["min_fit"]:
+            out[t] = EffectModel.for_relations(R, t).fit(recs)
     return out
+
+
+def _models(R, lib, history, env) -> dict:
+    """fit_models with the world's shapes set."""
+    return {t: m.set_shapes({n: env.shape(n) for n in env.cubes}, sorted(env.fixtures))
+            for t, m in fit_models(R, lib, history).items()}
+
+
+def write_models(run: Path, R, targets, history) -> dict:
+    """Fit the effect models once (main process) and write them for the workers (``read_models``); returns the
+    tasks' reference to them."""
+    import pickle
+    models = fit_models(R, targets, history)
+    path = Path(run) / "effect_models.pkl"
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as f:
+        pickle.dump(models, f)
+    tmp.replace(path)
+    count = Counter(h["primitive"] for h in history)
+    ctx = Counter(tuple((h["context"][0], tuple(h["context"][1]))) for h in history if "context" in h)
+    return {"path": str(path), "mtime": path.stat().st_mtime_ns, "count": count, "ctx_count": ctx}
+
+
+def read_models(ref: dict, env) -> dict:
+    """The models ``write_models`` wrote (cached per file version), with this world's shapes."""
+    import copy
+    import pickle
+    from ..workers import CACHE
+    key = (ref["path"], ref["mtime"])
+    if CACHE.get("models_key") != key:
+        with open(ref["path"], "rb") as f:
+            CACHE["models"], CACHE["models_key"] = pickle.load(f), key
+    return {t: copy.copy(m).set_shapes({n: env.shape(n) for n in env.cubes}, sorted(env.fixtures))
+            for t, m in CACHE["models"].items()}
+
+
+def cap_per_primitive(recs: list, cap: int) -> list:
+    """The latest ``cap`` records of each primitive, in their order (a rarely called schema is not forgotten
+    because others are called often)."""
+    seen: Counter = Counter()
+    keep = []
+    for r in reversed(recs):
+        seen[r["primitive"]] += 1
+        if seen[r["primitive"]] <= cap:
+            keep.append(r)
+    return keep[::-1]
 
 
 def _tgt(target):
     return target if isinstance(target, str) or target is None else [target.x, target.y]
 
 
-def _chainable(env, lib, models, rels, call) -> bool:
+def _chainable(env, lib, call, sens=None) -> bool:
     """A call that can follow from here: the primitive's experience covers the current state (apart from what
-    it is meant to change), and, once a model exists, it is predicted to change the relation graph."""
+    it is meant to change).  (A success makes the call's relation, which does not hold yet: every candidate is
+    predicted to change the graph.)"""
     t, x, target = call
     prim, field, _ = lib[t]
     ref = prim.reference(env, x, target)
-    rel = prim.rel(env, env.pair_view(env.sensors(), x, ref), VIEW_S)
-    if not covered(prim, field, rel["z"], int(rel["mode"]), pair=prim.role_pair(env, x, target)):
-        return False
-    if t in models and models[t].most_likely(rels, env.cubes, x, _tgt(target), True) == set(rels):
-        return False
-    return True
+    rel = prim.rel(env, env.pair_view(env.sensors() if sens is None else sens, x, ref), VIEW_S)
+    return bool(covered(prim, field, rel["z"], int(rel["mode"]), pair=prim.role_pair(env, x, target)))
 
 
 def prequential(R, history, recs) -> list[tuple]:
@@ -175,9 +220,11 @@ def call_and_record(env, R, lib, t: str, x: str, target) -> tuple[dict, dict]:
     hop0 = float(field.roadmap.near(z0, m0))                         # how far its validated graph is (typical hops)
     out = execute_call(env, R, prim, field, None, x, target, timeout=PLAY["timeout_s"], learning=True)
     g1, p1 = relation_graph(env, R), object_poses(env)
-    ok = call_succeeded(out["result"], made_instance(prim.kind, t, x, target), as_tuples(g0), as_tuples(g1))
+    ok = call_succeeded(out["result"], made_instance(prim.kind, t, x, target), as_tuples(g0), as_tuples(g1),
+                        moved=displacement(p0, p1, x, env.shape(x)))
     rec = _record(env, prim, x, target, g0, p0, g1, p1, ok, out["result"], out["time"])
-    rec.update(relations=sorted(r.name for r in R), flags0=[int(v) for v in flags(view0)], phi0=round(phi0, 3),
+    rec.update(relations=sorted(r.name for r in R), rel_keys={r.name: r.key_hash() for r in R},
+               flags0=[int(v) for v in flags(view0)], phi0=round(phi0, 3),
                hop0=round(hop0, 3) if np.isfinite(hop0) else None,
                state0=np.round(state0, 6).tolist(), ctrl0=np.round(ctrl0, 4).tolist())   # (dreams replay from here)
     start = {"primitive": t, "ok": ok, "view": view0, "ctrl": ctrl0, "state": state0, "pair": prim.role_pair(env, x, target),
@@ -216,22 +263,30 @@ def _plausible(env, lib, proto, rels, poses, cands, rng):
 def episode(task: dict) -> dict:
     """One play episode (bep.play.play._execute_task) that also records each call's starting pair view."""
     env, R, lib, proto = _library(task["run"], task["version"], task["scene"])
-    history = task["history"]
     rng = np.random.default_rng(task["seed"])
-    models = _models(R, lib, history, env)
-    ens = {t: m.ensemble(PLAY["ensemble"], rng) for t, m in models.items()}
-    count = Counter(h["primitive"] for h in history)
-    ctx_count = Counter(tuple((h["context"][0], tuple(h["context"][1]))) for h in history if "context" in h)
-    layout, joints = random_layout(env, rng)
-    apply_layout(env, layout, joints=joints)
-    env.turn_home_hand(rng)                  # the hand at home, turned by a random yaw: grasps begin from any axis
+    models = read_models(task["models"], env)
+    count = Counter(task["models"]["count"])
+    ctx_count = Counter(task["models"]["ctx_count"])
+    scenes = task.get("scenes") or []
+    if scenes and rng.random() < PLAY["scene_p"]:          # a scene the dreams composed (stacks, rows)
+        from ..brain.mind import _restore
+        sc = scenes[int(rng.integers(len(scenes)))]
+        _restore(env, sc["state"], sc["ctrl"])
+    else:
+        layout, joints = random_layout(env, rng)
+        apply_layout(env, layout, joints=joints)
+        env.turn_home_hand(rng)              # the hand at home, turned by a random yaw: grasps begin from any axis
     recs, starts = [], []
-    for _ in range(PLAY["chain_max"]):
+    deadline = task.get("deadline")
+    for k in range(PLAY["chain_max"]):
+        if k and deadline is not None and time.time() >= deadline:     # the epoch's budget is spent
+            break
         g0, p0 = relation_graph(env, R), object_poses(env)
         rels = as_tuples(g0)
-        cands = [(t, x, resolve_target(env, y, rng)) for t in lib for x, y in bindings(env, lib[t][0])]
+        cands = [(t, x, resolve_target(env, y, rng, x)) for t in lib for x, y in bindings(env, lib[t][0])]
         cands = [c for c in cands if made_instance(lib[c[0]][0].kind, *c) not in rels]
-        cands = [c for c in cands if _chainable(env, lib, models, rels, c)]
+        sens = env.sensors()
+        cands = [c for c in cands if _chainable(env, lib, c, sens)]
         cands = _plausible(env, lib, proto, rels, p0, cands, rng)
         if not cands:
             break
@@ -242,9 +297,8 @@ def episode(task: dict) -> dict:
             cands = rare
         scored = [c for c in cands if c[0] in models]
         if scored and rng.random() >= PLAY["random_frac"]:
-            var = np.array([np.var([e.predict(models[t].phi_now(rels, p0, x, _tgt(y)))[0] for e in ens[t]])
-                            for t, x, y in scored])
-            call = scored[int(np.argmax(var + 1e-4 * rng.random(len(var))))]
+            var = np.array([models[t].p_var(models[t].phi_now(rels, p0, x, _tgt(y))) for t, x, y in scored])
+            call = scored[int(np.argmax(var + 1e-9 * rng.random(len(var))))]
         else:
             call = cands[int(rng.integers(len(cands)))]
         t, x, target = call
@@ -269,7 +323,7 @@ class Player:
         self.path = self.run / "play.jsonl"
         self.mind_path = self.run / "mind.jsonl"
         self.history: list = []                  # the most recent PLAY['history_cap'] calls (what models are fit on)
-        self.mind: list = []                     # the most recent MIND['cap'] simulated calls (imagined, dreamed)
+        self.mind: list = []                     # the most recent MIND['cap'] simulated calls (dreamed)
         self.calls: Counter = Counter()           # calls per primitive over the whole run
         if self.path.exists():
             self.add(load(self.path))
@@ -278,13 +332,12 @@ class Player:
         self.n = 0
 
     def add_mind(self, recs: list, write: bool = True) -> None:
-        """Simulated calls (imagine, dream): appended to mind.jsonl and kept while among the latest MIND['cap']."""
+        """Simulated calls (the dream's): appended to mind.jsonl and kept while among the latest MIND['cap']."""
         if write and recs:
             with open(self.mind_path, "a") as f:
                 for r in recs:
                     f.write(json.dumps(r) + "\n")
-        self.mind += recs
-        del self.mind[:-MIND["cap"]]
+        self.mind = cap_per_primitive(self.mind + recs, MIND["cap"])
 
     def fit_records(self) -> list:
         """What the models are fitted on: the executed calls, and the simulated ones (weighted, MIND)."""
@@ -293,11 +346,10 @@ class Player:
     def add(self, recs: list) -> None:
         """New calls (already written to play.jsonl): counted, and kept while among the latest history_cap."""
         self.calls.update(r["primitive"] for r in recs)
-        self.history += recs
-        del self.history[:-PLAY["history_cap"]]
+        self.history = cap_per_primitive(self.history + recs, PLAY["history_cap"])
 
-    def run_block(self, pool, n: int | None = None) -> tuple[dict, dict]:
-        """One block of episodes; returns (statistics, failed call starts per primitive as (view, ctrl, pair))."""
+    def run_block(self, pool, n: int | None = None, deadline: float | None = None) -> tuple[dict, dict]:
+        """One block of episodes (each stops starting calls at ``deadline``, after its first); returns (statistics, failed call starts per primitive as (view, ctrl, pair))."""
         n = n or pool.n
         # the main process needs only the relations and which schemas are loaded (the workers build the library)
         from ..world.relations import RelationSet
@@ -305,8 +357,10 @@ class Player:
         lib = [p["target"] for p in json.loads((self.run / "primitives.json").read_text())
                if (self.run / f"prim_{p['target']}" / "archive.npz").exists()]
         version = library_version(self.run)
-        tasks = [{"run": str(self.run), "version": version, "scene": self.scene, "history": self.fit_records(),
-                  "seed": task_seed(self.seed + 7, self.n * 1000 + k)} for k in range(n)]
+        models = write_models(self.run, R, lib, self.fit_records())
+        tasks = [{"run": str(self.run), "version": version, "scene": self.scene, "models": models,
+                  "scenes": getattr(self, "scenes", []), "deadline": deadline, "seed": task_seed(self.seed + 7, self.n * 1000 + k)}
+                 for k in range(n)]
         self.n += 1
         outs = pool.map("bep.play.play:episode", tasks)
         recs = [r for o in outs for r in o["recs"]]

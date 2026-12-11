@@ -2,7 +2,7 @@
 
 The search over relation graphs (bep.brain.brain) ranks a state by its cost so far plus a heuristic.  Without
 one, every unmet goal literal costs BRAIN['goal_weight_s'] seconds.  Here that per-literal cost is learned from
-the chains of calls play and imagination executed (play.jsonl), and the heuristic is the sum over the goal's unmet
+the chains of calls play executed (play.jsonl), and the heuristic is the sum over the goal's unmet
 literals: a learned, context-aware version of the additive heuristic of classical planning.
 
 * A literal is an instance to make (a required instance that does not hold) or to break (a forbidden one that
@@ -18,8 +18,10 @@ literals: a learned, context-aware version of the additive heuristic of classica
   BRAIN['h_expectile'] < 1/2: the model estimates the shorter ways of reaching it, not the average detour.
 * A small MLP (torch at fit time, numpy at search time) with a softplus output (a cost is positive).
 
-The heuristic is fitted once per solve from the learning's records; learning itself is unchanged.  It is not
-admissible: it guides the search, which still checks every plan step with the effect models.
+The heuristic is fitted at every sleep (``HeuristicExtension``: after the dream, saved in heuristic.pkl with the
+schemas as lifted operators, bep.brain.regression), and a solve loads it (``load_heuristic``).  It is not
+admissible: it guides the search, which still checks every plan step with
+the effect models.
 """
 from __future__ import annotations
 
@@ -49,13 +51,16 @@ def literal_keys(state, inst, mode: str) -> dict:
     return out
 
 
+CHAIN_SOURCES = ("executed",)
+
+
 def chains(recs: list[dict]) -> list[list[dict]]:
-    """The recorded chains of calls (play and imagination episodes), each in its order."""
+    """The recorded chains of calls (play's episodes), each in its order."""
     by = defaultdict(list)
     for r in recs:
-        if r.get("source", "executed") != "executed" or "episode" not in r or "step" not in r:
+        if r.get("source", "executed") not in CHAIN_SOURCES or "episode" not in r or "step" not in r:
             continue
-        by[(r.get("epoch"), r["episode"], "imagined_goal" in r)].append(r)
+        by[(r.get("epoch"), r["episode"])].append(r)
     return [sorted(c, key=lambda r: r["step"]) for c in by.values()]
 
 
@@ -84,9 +89,10 @@ def call_costs(chain: list[dict], models: dict | None) -> list[float]:
     return out
 
 
-def training_rows(recs: list[dict], R, models: dict | None = None) -> list[tuple[dict, float]]:
-    """(features, cost until the literal is made or broken) along every chain (``call_costs``: seconds, or the
-    planner's expected cost with ``models``); literals and features over the relations of R."""
+def training_rows(recs: list[dict], R, models: dict | None = None) -> list[tuple[dict, float, float]]:
+    """(features, cost until the literal is made or broken, weight) along every chain (``call_costs``: seconds,
+    or the planner's expected cost with ``models``; weight: the chain's records' least weight); literals and
+    features over the relations of R."""
     names = {r.name for r in R}
     cc, hc, sc = ([r.name for r in rs] for rs in (R.cc, R.hc, R.sc))
     rows = []
@@ -94,6 +100,7 @@ def training_rows(recs: list[dict], R, models: dict | None = None) -> list[tuple
         before = [{tuple(i) for i in r["before"] if i[0] in names} for r in c]
         after = [{tuple(i) for i in r["after"] if i[0] in names} for r in c]
         times = np.cumsum([0.0] + call_costs(c, models))
+        w = min(float(r.get("weight", 1.0)) for r in c)
         r0 = c[0]
         insts = candidate_instances(r0["objects"], cc, hc, sc, r0.get("parts", []))
         for i, s in enumerate(before):
@@ -102,7 +109,7 @@ def training_rows(recs: list[dict], R, models: dict | None = None) -> list[tuple
                 for j in range(i, len(c)):
                     if (inst in after[j]) != holds:
                         rows.append((literal_keys(s, inst, "break" if holds else "make"),
-                                     float(times[j + 1] - times[i])))
+                                     float(times[j + 1] - times[i]), w))
                         break
     return rows
 
@@ -115,17 +122,18 @@ class LiteralCost:
         import torch
         rows = training_rows(recs, R, models)
         self.n_rows = len(rows)
-        self.known = {k for f, _ in rows for k in f if ":" in k}      # (mode, relation) pairs seen in training
+        self.known = {k for f, *_ in rows for k in f if ":" in k}     # (mode, relation) pairs seen in training
         if not rows:
             self.W = None
             return self
-        self.keys = sorted({k for f, _ in rows for k in f})
+        self.keys = sorted({k for f, *_ in rows for k in f})
         col = {k: j for j, k in enumerate(self.keys)}
         X = np.zeros((len(rows), len(self.keys)))
-        for n, (f, _) in enumerate(rows):
+        for n, (f, *_) in enumerate(rows):
             for k, v in f.items():
                 X[n, col[k]] = v
-        y = np.array([c for _, c in rows])
+        y = np.array([c for _, c, _ in rows])
+        wt = torch.tensor([w for *_, w in rows], dtype=torch.float32)
         self.mu, self.sd = X.mean(0), X.std(0) + 1e-6
         torch.manual_seed(seed)
         Xt = torch.tensor((X - self.mu) / self.sd, dtype=torch.float32)
@@ -137,7 +145,7 @@ class LiteralCost:
         for _ in range(BRAIN["h_steps"]):
             pred = torch.nn.functional.softplus(net(Xt)[:, 0])
             e = yt - pred
-            loss = (torch.where(e > 0, tau, 1 - tau) * e * e).mean()
+            loss = (wt * torch.where(e > 0, tau, 1 - tau) * e * e).sum() / wt.sum()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -177,3 +185,63 @@ class LiteralCost:
     def report(self) -> dict:
         return {"rows": self.n_rows, "features": len(getattr(self, "keys", [])),
                 "loss": round(getattr(self, "loss", float("nan")), 3)}
+
+
+# ------------------------------------------------------------------ fitted at sleep, loaded by solve
+def fit_heuristic(recs: list[dict], R, seed: int = 0) -> dict:
+    """The learned literal costs and the schemas as lifted operators, from the run's records."""
+    from .regression import Regression
+    models = None
+    if BRAIN["h_units"] == "planner":
+        from ..play.play import fit_models
+        models = fit_models(R, sorted({r["primitive"] for r in recs}), recs)
+    return {"literal": LiteralCost().fit(recs, R, seed=seed, models=models), "regression": Regression().fit(recs, R)}
+
+
+def save_heuristic(h: dict, path) -> None:
+    import pickle
+    from pathlib import Path
+    path = Path(path)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as f:
+        pickle.dump(h, f)
+    tmp.replace(path)
+
+
+def load_heuristic(path) -> dict | None:
+    """heuristic.pkl as the last sleep wrote it (cached per file version in a worker); None when absent."""
+    import pickle
+    from pathlib import Path
+    from ..workers import CACHE
+    path = Path(path)
+    if not path.exists():
+        return None
+    key = (str(path), path.stat().st_mtime_ns)
+    if CACHE.get("heuristic_key") != key:
+        with open(path, "rb") as f:
+            CACHE["heuristic"], CACHE["heuristic_key"] = pickle.load(f), key
+        lc = CACHE["heuristic"]["literal"]
+        if getattr(lc, "W", None) is not None:
+            lc._cache = {}
+    return CACHE["heuristic"]
+
+
+class HeuristicExtension:
+    """Sleep: fit the heuristic on the run's records (after the dream) and write heuristic.pkl."""
+
+    def sleep(self, loop) -> dict:
+        from ..explore.library import load_play
+        if not (loop.out / "play.jsonl").exists() or BRAIN["heuristic"] != "learned":
+            return {}
+        recs = load_play(loop.out)
+        h = fit_heuristic(recs, loop.R_all, seed=loop.seed)
+        save_heuristic(h, loop.out / "heuristic.pkl")
+        return {"heuristic": h["literal"].report()}
+
+    def activities(self, loop) -> list:
+        return []
+
+    def snapshot(self, loop, snap) -> None:
+        import shutil
+        if (loop.out / "heuristic.pkl").exists():
+            shutil.copy2(loop.out / "heuristic.pkl", snap / "heuristic.pkl")

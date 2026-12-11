@@ -257,6 +257,8 @@ struct Spec {
   int cost_type;                               // 0 field, 1 distance to a target state
   int wp_resid = 0;                            // cost_type 1: the target's relation coordinates instead of the full distance
   int progress_final = 0;                      // progress counted on the final step only (execution costs)
+  int blend = 1;                               // Phi blended across the modes' edges (PrimitiveCost._blend)
+  int keep_until_goal = 0;                     // the keep term stops once the goal has held in the rollout
   std::vector<double> z_target, W_dist;
   int64_t m_target;
   double mode_penalty, terminal, phi_w, safety_w, rest_tilt, speed_scale, w_break, w_step, leave_w;
@@ -499,13 +501,14 @@ struct Spec {
   }
 
   double step_cost(const double* sens, std::vector<double>& v, double& last_phi, double& goal_acc,
-                   bool final_step) const {
+                   bool final_step, bool& reached) const {
     Features f;
     main.view(sens, v.data());
     features(v.data(), f);
     const bool progress = !progress_final || final_step;
-    int64_t m = progress || goal_reward > 0 ? mode(f) : 0;
+    int64_t m = progress || goal_reward > 0 || keep_until_goal ? mode(f) : 0;
     m = cost_mode(f, m);
+    if (keep_until_goal && m == goal_mode) reached = true;
     bool reward_goal = goal_reward > 0 && m == goal_mode && settled(v.data());   // the goal, staying
     double z[ZD];
     if (progress) zvec(f, z);
@@ -514,7 +517,7 @@ struct Spec {
     double c = safety;
     if (progress && cost_type == 0) {
       double ph = phi(z, m);
-      ph = edges(f, mode(f), m, z, ph);            // Phi continuous across the modes' edges (PrimitiveCost._blend)
+      if (blend) ph = edges(f, mode(f), m, z, ph);   // Phi continuous across the modes' edges (PrimitiveCost._blend)
       last_phi = ph;
       if (!progress_final) c = ph * phi_w + safety;
     } else if (progress) {
@@ -531,7 +534,7 @@ struct Spec {
       c = progress_final ? safety : prog + safety;
       last_phi = progress_final ? prog : c;
     }
-    for (size_t i = 0; i < keep_rel.size(); ++i) {    // keep every relation that should persist
+    for (size_t i = 0; i < (keep_until_goal && reached ? 0 : keep_rel.size()); ++i) {   // keep what should persist
       const Relation& r = rels[keep_rel[i]];
       Features g;
       keep_pair[i].view(sens, v.data());
@@ -788,6 +791,8 @@ class Fused {
     s.cost_type = d["cost_type"].cast<int>();
     s.wp_resid = d["wp_resid"].cast<int>();
     s.progress_final = d["progress_final"].cast<int>();
+    if (d.contains("blend")) s.blend = d["blend"].cast<int>();
+    if (d.contains("keep_until_goal")) s.keep_until_goal = d["keep_until_goal"].cast<int>();
     s.z_target = vec(d["z_target"].cast<Arr>()); s.W_dist = vec(d["W_dist"].cast<Arr>());
     s.m_target = d["m_target"].cast<int64_t>();
     s.mode_penalty = d["mode_penalty"].cast<double>(); s.terminal = d["terminal"].cast<double>();
@@ -832,6 +837,7 @@ class Fused {
         for (int n = tid; n < N; n += nthread_) {
           mj_setState(m, d, state.data(), mjSTATE_FULLPHYSICS);
           double total = 0, last = 0, goal_acc = 0;
+          bool reached = false;
           for (int t = 0; t < H; ++t) {
             const double* row = cd + (size_t(n) * H + t) * nu;
             std::copy(row, row + mu, d->ctrl);
@@ -840,7 +846,7 @@ class Fused {
               std::copy(row + mu + nmp, row + mu + nmp + nmq, d->mocap_quat);
             }
             for (int s = 0; s < substeps; ++s) mj_step(m, d);
-            total += spec_.step_cost(d->sensordata, v, last, goal_acc, t + 1 == H);
+            total += spec_.step_cost(d->sensordata, v, last, goal_acc, t + 1 == H, reached);
           }
           o[n] = finish(total, last, goal_acc, H);
         }
@@ -870,8 +876,9 @@ class Fused {
     std::vector<double> v(spec_.view_dim);
     for (int n = 0; n < N; ++n) {
       double total = 0, last = 0, goal_acc = 0;
+      bool reached = false;
       for (int t = 0; t < H; ++t)
-        total += spec_.step_cost(sens.data() + (size_t(n) * H + t) * ns, v, last, goal_acc, t + 1 == H);
+        total += spec_.step_cost(sens.data() + (size_t(n) * H + t) * ns, v, last, goal_acc, t + 1 == H, reached);
       out.mutable_at(n) = finish(total, last, goal_acc, H);
     }
     return out;
@@ -891,8 +898,10 @@ class Fused {
     py::array_t<double> out(s.shape(0));
     std::vector<double> v(spec_.view_dim);
     double last, goal_acc = 0;
-    for (py::ssize_t i = 0; i < s.shape(0); ++i)
-      out.mutable_at(i) = spec_.step_cost(sens.data() + i * s.shape(1), v, last, goal_acc, true);
+    for (py::ssize_t i = 0; i < s.shape(0); ++i) {
+      bool reached = false;
+      out.mutable_at(i) = spec_.step_cost(sens.data() + i * s.shape(1), v, last, goal_acc, true, reached);
+    }
     return out;
   }
 
