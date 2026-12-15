@@ -35,7 +35,7 @@ import numpy as np
 from ..config import BRAIN, CONTROL_DT, EXEC, HOG
 from ..explore.library import bindings, learning_dirs, load_library, load_play
 from ..motor.execute import execute_call
-from ..play.effect import EffectModel
+from ..play.effect import EffectModel, effect_classes
 from ..terminal import ProgressBar
 from ..world.geometry import Spot
 from ..world.graph import as_tuples, object_poses, relation_graph
@@ -48,10 +48,11 @@ from .brain import LoopBrain
 def models_for(R, lib, play, env) -> dict:
     """One effect model per primitive, fitted on the play records, with the task world's shapes."""
     out = {}
+    classes = effect_classes(play, R)
     for t in lib:
         recs = [r for r in play if r.get("primitive") == t]
         if recs:
-            out[t] = EffectModel.for_relations(R, t).fit(recs).set_shapes({n: env.shape(n) for n in env.cubes},
+            out[t] = EffectModel.for_relations(R, t, classes).fit(recs).set_shapes({n: env.shape(n) for n in env.cubes},
                                                                           sorted(env.fixtures))
     return out
 

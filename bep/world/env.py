@@ -67,11 +67,29 @@ class SensorLayout:
     B_vel: slice
 
 
+def soften_arm(model) -> None:
+    """The arm's joint servos (position actuators on joint1..7, gravity compensated by the model) as a compliant
+    joint impedance: stiffness kp x EXEC['arm_stiffness'], damping kv x sqrt(it) (the same damping ratio).  A target
+    the arm cannot reach (inside a body or the table) then presses with proportionally less force."""
+    from ..config import EXEC
+    s = float(EXEC["arm_stiffness"])
+    if s == 1.0:
+        return
+    for i in range(1, 8):
+        a = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"actuator{i}"))
+        if a < 0:
+            continue
+        model.actuator_gainprm[a, 0] *= s
+        model.actuator_biasprm[a, 1] *= s
+        model.actuator_biasprm[a, 2] *= np.sqrt(s)
+
+
 class StackEnv:
     """Model, data, sensor layout, state (de)serialisation and IK."""
 
     def __init__(self, xml_path: str | Path = SCENE_XML) -> None:
         self.model = mujoco.MjModel.from_xml_path(str(xml_path))
+        soften_arm(self.model)
         self.data = mujoco.MjData(self.model)
         m = self.model
         name2id = lambda t, n: int(mujoco.mj_name2id(m, t, n))  # noqa: E731
@@ -147,6 +165,7 @@ class StackEnv:
     def set_state(self, state: np.ndarray, ctrl: np.ndarray | None = None, data=None) -> None:
         d = self.data if data is None else data
         mujoco.mj_setState(self.model, d, np.asarray(state, dtype=np.float64), self.state_spec)
+        d.qacc_warmstart[:] = 0.0                       # not part of the state: no restore carries the previous one's
         if ctrl is not None:
             d.ctrl[:] = ctrl
         mujoco.mj_forward(self.model, d)

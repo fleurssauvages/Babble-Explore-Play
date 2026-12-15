@@ -206,6 +206,37 @@ class Archive:
         self.sT = [remap(self.sT[k]) for k in sk]
         self.sS = [remap(src[k]) if src[k] >= 0 else -1 for k in sk]
 
+    def cap_edges(self, cap: int) -> int:
+        """At most ``cap`` outgoing edges per node (0: no cap): beyond it, the edges that lead to the goal at the
+        highest expected cost (c / p + the cost-to-go where they arrive) are dropped, with the trajectory
+        samples of node pairs no edge links any more (the field's data stays bounded at a constant node count).
+        Returns the edges removed."""
+        if cap <= 0:
+            return 0
+        D = np.array([nd.D for nd in self.nodes])
+        by: dict = {}
+        for k, (i, j, _) in enumerate(self.edges):
+            by.setdefault(i, []).append(k)
+        drop = set()
+        for ks in by.values():
+            if len(ks) > cap:
+                ks = sorted(ks, key=lambda k: (self.edge_cost(k) + D[self.edges[k][1]], k))
+                drop.update(ks[cap:])
+        if not drop:
+            return 0
+        ek = [k for k in range(len(self.edges)) if k not in drop]
+        cmds = self.e_cmd if len(self.e_cmd) == len(self.edges) else [NO_CMD.copy() for _ in self.edges]
+        self.edges = [self.edges[k] for k in ek]
+        self.e_tries = [self.e_tries[k] for k in ek]
+        self.e_succ = [self.e_succ[k] for k in ek]
+        self.e_cmd = [cmds[k] for k in ek]
+        linked = {(i, j) for i, j, _ in self.edges}
+        src = self.sS if len(self.sS) == len(self.sT) else [-1] * len(self.sT)
+        sk = [k for k, (t, a) in enumerate(zip(self.sT, src)) if a < 0 or (a, t) in linked]
+        self.sZ, self.sM, self.sR = [self.sZ[k] for k in sk], [self.sM[k] for k in sk], [self.sR[k] for k in sk]
+        self.sT, self.sS = [self.sT[k] for k in sk], [src[k] for k in sk]
+        return len(drop)
+
     def solved_arrays(self):
         """(z, mode, cost-to-go, node index) of every solved node (z as float32: shipped with every task)."""
         D = np.array([nd.D for nd in self.nodes])

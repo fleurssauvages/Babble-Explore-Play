@@ -365,8 +365,10 @@ class ObjWorld(StackEnv):
     def _stack_init(self, path):
         """The model setup of bep.env.StackEnv (robot collision filtering, finger pads, IK data, ...),
         without requiring two free bodies named A and B."""
-        from .env import ACTIVE_COLLISION_BODIES
+        from .env import ACTIVE_COLLISION_BODIES, soften_arm
         self.model = mujoco.MjModel.from_xml_path(str(path))
+        if not self.floating:
+            soften_arm(self.model)
         self.data = mujoco.MjData(self.model)
         m = self.model
         name2id = lambda t, n: int(mujoco.mj_name2id(m, t, n))  # noqa: E731

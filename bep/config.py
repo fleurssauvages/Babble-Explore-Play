@@ -111,6 +111,7 @@ EXPLORE = dict(
                                      # mode, by sqrt(nodes / node_cap) (0: no cap)
     node_budget=1500,                # most nodes a schema's graph keeps: beyond it, after each explore block, the most
                                      # redundant nodes no shortest path runs through are removed (0: no budget)
+    edges_per_node=8,                # most outgoing edges a node keeps (the cheapest to the goal; 0: no cap)
 )
 
 # ------------------------------------------------------------------ ALGORITHM: field Phi
@@ -141,12 +142,29 @@ EXEC = dict(
     hop_mode_penalty=0.05, hop_terminal=3.0,   # the hop cost = exploration's validation cost (LocalTargetCost)
     hop_stall=3.0,                   # a hop not completed within hop_stall x (typical edge time + 0.5 s) stalls
     hop_join=2.0,                    # farther than this many typical hops from the graph: descend the field
-    barrier_weight=1.0,              # the barrier at contact, per pair and control step (~ 10 s of Phi per second)
-    barrier_sigma=0.005,             # the barrier: barrier_weight * exp(-distance / sigma) per pair and step, from the
+    barrier_weight=0.5,              # the barrier at contact, per pair and control step, in units of Phi's largest term
+                                     # spread over the horizon (PrimitiveCost.phi_max / H: a pair touching throughout
+                                     # costs half as much as being as far from the goal as the field can express)
+    barrier_sigma=0.002,             # the barrier: barrier_weight * exp(-distance / sigma) per pair and step, from the
                                      # signed distance of the pair (contact: the full weight). Small: a grasp next to a
-                                     # support has the fingers ~2 cm from it
+                                     # support, or a placement on the target, has the fingers ~1 cm from it (0.005 with
+                                     # barrier_tau 0.1 made that cost as much as the goal reward: suspected cause of
+                                     # releases from high)
     barrier_sigma_table=0.002,       # the table's barrier: barrier_weight * exp(-height / sigma) per part of the moving
                                      # body and step, its height above the table (short: grasps go near the table)
+    barrier_tau=0.02,                # the barrier's range in time: per pair, sigma = max(barrier_sigma, closing speed x
+                                     # barrier_tau) (a time to contact of 2 control steps of 10 ms costs like the
+                                     # distance barrier_sigma: slow approaches may come close, a fast one pays from
+                                     # farther); and a barrier pair coming into contact during a rollout
+                                     # costs once as much as Phi at the field's cap over the whole rollout
+    grip_switch=0.05,                # each gripper change in a sampled schedule that earns no goal reward costs this
+                                     # share of Phi's largest term (PrimitiveCost.phi_max; costs without it:
+                                     # HOG['grip_switch_cost']); a schedule the goal reward is given in switches freely
+    arm_stiffness=0.1,               # the arm's joint servos: stiffness x this, damping x its square root (same damping
+                                     # ratio; gravity is compensated by the model): a compliant joint impedance, so a
+                                     # target inside a body or the table presses ~10x less (bep.world.env.soften_arm)
+    contact_free=0.1,                # the hand may touch a call's target (no barrier between them) when at least this
+                                     # share of the schema's solved nodes (and EXEC['keep_min'] of them) show it
     side_effects=False,              # task execution: Y's tilt and speed, kept relations, leave-alone
     arm_horizon=50,                  # the arm's Spike-MPPI horizon in tasks (control steps; the floating hand's: HOG)
     arm_replan=10,                   # the arm's Spike-MPPI updates at most this many control steps apart (between them it
@@ -156,7 +174,10 @@ EXEC = dict(
     arm_substeps=1,                  # the arm's rollouts: physics steps per 10 ms control step (the real simulation: 2)
     arm_rollouts=128,                # the arm's Spike-MPPI rollouts per control step in tasks: with 32 only a few carry
                                      # weight and the averaged command mostly cancels (transport ~0.06 m/s; 128: ~0.18 m/s)
-    goal_reward=20.0,                # reward scaled by the share of rollout steps in the primitive's goal state, at rest
+    goal_reward=0.2,                 # the goal reward, in units of Phi's largest term (PrimitiveCost.phi_max), times
+                                     # the share of rollout steps in the primitive's goal state, at rest (0.2: the
+                                     # former 20 at r0's cap; 0.1 and 0 did not change the drops from high); below,
+                                     # values of the former absolute scale
                                      # (50 made letting go above the goal pay: tested 50 / 20 / 10, 20 keeps grasps closing)
     # the task cost's terms (environment variable BEP_COST_TERMS, comma-separated; "full": the full cost above),
     # by default phi, goal and barrier, of: phi (the schema's Phi at the rollout's last state, as the field or map gives it: no
@@ -203,6 +224,10 @@ PLAY = dict(
     random_frac=0.3,                 # executed calls chosen uniformly; the rest where the models disagree most
     scene_p=0.3,                     # episodes that start from a scene the dreams composed (bep.brain.mind), not a layout
     min_fit=10,                      # executed calls of a primitive before it has a success model
+    effect_merge_z=2.5,              # effect classes: two relations stay apart once a statistic they share differs by this
+                                     # many standard errors (bep.play.effect.effect_classes: the same until shown different)
+    effect_merge_n=8.0,              # ... a statistic counts only with this much weight of calls behind it on both sides
+    effect_backoff=2.0,              # outcomes: weight of the coarser context's distribution in a finer one's (counts)
     min_move=0.2,                    # an object-object relation made while X moved less than this many characteristic
                                      # lengths is not a success: it held but for the hand touching X (bep.play.effect)
     min_per_prim=20,                 # calls of primitives with fewer calls than this come first ...
@@ -227,8 +252,10 @@ MIND = dict(
     compose_settle_s=0.5,            # a composed scene must keep its relations, at rest, after this long
     dream_states=2,                  # remembered starts replayed per pool worker at each sleep
     dream_fail_share=0.5,            # ... this share of them failed calls' starts, the rest successful ones
+    dream_half_life=1.0,             # a remembered call's chance to be replayed halves with each epoch of age
     dream_alternatives=3,            # other calls tried from each remembered start (counterfactuals)
     scenes_cap=200,                  # composed scenes (and replayed starts) kept from dreams: babble's and explore's starts
+    max_age=3,                       # simulated records older than this many epochs are dropped (older models dreamed them)
 )
 
 
@@ -261,7 +288,7 @@ BABBLE = dict(
     block=512,                   # probes per babble block
     gate_novelty=0.05,           # below this novelty a babble block shrinks in proportion (time for explore)
     gate_min=0.25,               # ... to at least this share of a block
-    max_probes=30000,            # the event store keeps the most recent probes (memory over long runs)
+    max_probes=30000,            # probes the event store keeps: the latest half, and the older ones with the rarest events
     min_probes=1024,             # probes before the first relations are read (2 blocks: epoch 0 also explores and plays)
 )
 EVENTS = dict(
@@ -286,6 +313,7 @@ EVENTS = dict(
 # ------------------------------------------------------------------ the epoch and its activities
 LOOP = dict(
     epoch_s=30.0,                # wall-time budget of an epoch's activities (sleep not included)
+    snapshots=3,                 # epoch snapshots kept (<out>/epoch_<k>, the latest ones; 0: all)
     explore_rounds=20,           # rounds of reverse Go-Explore per explore block
     exec_tests=16,               # executor tests after an explore block (half from play failures when any)
     ends_per_block=16,           # successful end states kept per explore block (chained schemas start there)
@@ -302,6 +330,8 @@ ARBITER = dict(
 
 # ------------------------------------------------------------------ sleep: the temporal-distance map (bep.explore.qmap)
 QMAP = dict(
+    use="all",                   # schemas whose Phi comes from the map: "all" it has goal states for, or "trusted" (it
+                                 # ranked time-to-goal better than the schema's own field on held-out nodes)
     hidden=128, embed=32,        # encoder 2 x hidden -> 2 x embed (symmetric and asymmetric parts, MRN head)
     ensemble=3,
     steps=900, warm_steps=500,   # Adam steps (first fit, warm-started refits)
@@ -336,6 +366,9 @@ SCHEMA = dict(
     hop_clip=10.0,               # the distance to the graph (typical hops) a precondition reads is clipped here
     merge_overlap=0.8,           # schemas whose goal relations fire on mostly the same states are merged
     ensemble=5, hidden=32, steps=300,
+    refit_growth=0.25,           # a schema's held-out evaluation and split tests rerun at a sleep only once its records
+                                 # grew by this share since they last ran (otherwise their results are kept); its
+                                 # precondition network continues from the last fit (a third of the steps)
 )
 
 # ------------------------------------------------------------------ decide (bep.brain.brain)
@@ -406,6 +439,6 @@ def table_spot(rng) -> tuple[float, float]:
     return float(r * np.cos(a)), float(r * np.sin(a))
 
 
-def task_seed(seed: int, index: int) -> int:
-    """A reproducible per-task seed (workers must not seed from their process id)."""
-    return int(np.random.SeedSequence([int(seed), int(index)]).generate_state(1)[0])
+def task_seed(*parts: int) -> int:
+    """A reproducible per-task seed from integers (workers must not seed from their process id)."""
+    return int(np.random.SeedSequence([int(p) for p in parts]).generate_state(1)[0])

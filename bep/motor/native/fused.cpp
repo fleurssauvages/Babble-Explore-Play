@@ -269,9 +269,27 @@ struct Spec {
   std::vector<int> barrier_d;                  // signed distances of the barrier pairs (sensordata indices)
   std::vector<int> barrier_t;                  // heights of the moving body's parts above the table
   double barrier_sigma_table = 1;
-  double barrier_sigma = 1;                    // the barrier: barrier_w * exp(-distance / sigma) per pair
-  double barrier_w = 0, goal_reward = 0;
+  double barrier_sigma = 1;                    // the barrier: barrier_w * exp(-distance / sigma) per pair, sigma =
+  double barrier_tau = 0, barrier_dt = 0.01;   // max(barrier_sigma, closing speed x barrier_tau) (costs.barrier_cost)
+  double pmax0 = 0, pmaxH = 0;                 // Phi's largest term (PrimitiveCost.phi_max): pmax0 + pmaxH x H; the
+  double barrier_w = 0, goal_reward = 0;       // barrier (barrier_w x pmax / H per step), the goal reward (x pmax)
+                                               // and a pair coming into contact (pmax) are in its units
   double rest_speed = 0;                       // the goal is rewarded where what the hand leaves alone is at rest
+  std::vector<double> goals;                   // validated goal instances (n x ZD; costs.robust_goals): the reward of
+  double goal_w_open = 0, goal_scale = 1;      // a step is exp(-d / goal_scale), d to the nearest (none: 1)
+
+  double goal_weight(const double* z) const {
+    const size_t n = goals.size() / ZD;
+    if (!n) return 1.0;
+    double best = INFINITY;
+    for (size_t i = 0; i < n; ++i) {
+      const double* g = goals.data() + i * ZD;
+      double d = goal_w_open * std::fabs(z[11] - g[11]);
+      for (int j : goal_slice) d += std::fabs(z[j] - g[j]);
+      best = std::min(best, d);
+    }
+    return std::exp(-best / goal_scale);
+  }
 
   double at(const double* v, F f, int i = 0) const { return v[off[f] + i]; }
 
@@ -500,8 +518,11 @@ struct Spec {
     return out;
   }
 
+  // prev: the barrier pairs' distances at the previous step (NaN before the first); hit: set once a pair touches;
+  // bar: the unweighted barrier, summed (weighted in finish)
   double step_cost(const double* sens, std::vector<double>& v, double& last_phi, double& goal_acc,
-                   bool final_step, bool& reached) const {
+                   bool final_step, bool& reached, std::vector<double>& prev, bool& hit, double& bar,
+                   double& entry) const {
     Features f;
     main.view(sens, v.data());
     features(v.data(), f);
@@ -511,8 +532,11 @@ struct Spec {
     if (keep_until_goal && m == goal_mode) reached = true;
     bool reward_goal = goal_reward > 0 && m == goal_mode && settled(v.data());   // the goal, staying
     double z[ZD];
-    if (progress) zvec(f, z);
-    if (reward_goal) goal_acc += 1.0;               // reward the goal throughout the rollout, wherever it holds
+    if (progress || reward_goal) zvec(f, z);
+    if (reward_goal) {                              // reward the goal throughout the rollout, every step by the weight
+      if (std::isnan(entry)) entry = goal_weight(z);  // of the first one (how near a validated instance it was reached)
+      goal_acc += entry;
+    }
     double safety = safety_w * (f.tilt_y / rest_tilt + f.speedB / speed_scale);
     double c = safety;
     if (progress && cost_type == 0) {
@@ -551,8 +575,15 @@ struct Spec {
       double sp = std::sqrt(vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2]);
       c += leave_w * (tilt / rest_tilt + sp / leave_length[i]);
     }
-    for (int b : barrier_d) c += barrier_w * std::exp(-std::max(sens[b], 0.0) / barrier_sigma);   // the barrier
-    for (int b : barrier_t) c += barrier_w * std::exp(-std::max(sens[b], 0.0) / barrier_sigma_table);   // the table
+    for (size_t i = 0; i < barrier_d.size(); ++i) {   // the barrier, its range by the closing speed
+      const double d = sens[barrier_d[i]], p = prev[i];
+      const double closing = std::isnan(p) ? 0.0 : std::max((p - d) / barrier_dt, 0.0);
+      const double sig = std::max(barrier_sigma, closing * barrier_tau);
+      bar += std::exp(-std::max(d, 0.0) / sig);
+      if (d <= 0.0 && !std::isnan(p) && p > 0.0) hit = true;
+      prev[i] = d;
+    }
+    for (int b : barrier_t) bar += std::exp(-std::max(sens[b], 0.0) / barrier_sigma_table);   // the table
     return c;
   }
 };
@@ -807,11 +838,18 @@ class Fused {
     s.barrier_d = ivec(d["barrier_d"].cast<IArr>()); s.barrier_w = d["barrier_w"].cast<double>();
     if (d.contains("cutoff")) s.cutoff = d["cutoff"].cast<double>();
     if (d.contains("barrier_sigma")) s.barrier_sigma = d["barrier_sigma"].cast<double>();
+    if (d.contains("barrier_tau")) s.barrier_tau = d["barrier_tau"].cast<double>();
+    if (d.contains("barrier_dt")) s.barrier_dt = d["barrier_dt"].cast<double>();
+    if (d.contains("pmax0")) { s.pmax0 = d["pmax0"].cast<double>(); s.pmaxH = d["pmaxH"].cast<double>(); }
     if (d.contains("barrier_t")) {
       s.barrier_t = ivec(d["barrier_t"].cast<IArr>()); s.barrier_sigma_table = d["barrier_sigma_table"].cast<double>();
     }
     s.goal_reward = d["goal_reward"].cast<double>();
     if (d.contains("rest_speed")) s.rest_speed = d["rest_speed"].cast<double>();
+    if (d.contains("goals")) {
+      s.goals = vec(d["goals"].cast<Arr>());
+      s.goal_w_open = d["goal_w_open"].cast<double>(); s.goal_scale = d["goal_scale"].cast<double>();
+    }
     spec_ = std::move(s);
   }
 
@@ -828,6 +866,7 @@ class Fused {
     std::vector<mjData*>& ds = datas(m);
     py::array_t<double> out(N);
     double* o = out.mutable_data();
+    last_goal_.assign(N, 0.0);                   // the goal reward's share each rollout earned (last_goal)
     const double* cd = controls.data();
     {
       py::gil_scoped_release release;
@@ -836,8 +875,10 @@ class Fused {
         std::vector<double> v(spec_.view_dim);
         for (int n = tid; n < N; n += nthread_) {
           mj_setState(m, d, state.data(), mjSTATE_FULLPHYSICS);
-          double total = 0, last = 0, goal_acc = 0;
-          bool reached = false;
+          mju_zero(d->qacc_warmstart, m->nv);   // not part of the state: no rollout carries the previous one's
+          double total = 0, last = 0, goal_acc = 0, bar = 0, entry = NAN;
+          bool reached = false, hit = false;
+          std::vector<double> prev(spec_.barrier_d.size(), NAN);
           for (int t = 0; t < H; ++t) {
             const double* row = cd + (size_t(n) * H + t) * nu;
             std::copy(row, row + mu, d->ctrl);
@@ -846,9 +887,10 @@ class Fused {
               std::copy(row + mu + nmp, row + mu + nmp + nmq, d->mocap_quat);
             }
             for (int s = 0; s < substeps; ++s) mj_step(m, d);
-            total += spec_.step_cost(d->sensordata, v, last, goal_acc, t + 1 == H, reached);
+            total += spec_.step_cost(d->sensordata, v, last, goal_acc, t + 1 == H, reached, prev, hit, bar, entry);
           }
-          o[n] = finish(total, last, goal_acc, H);
+          o[n] = finish(total, last, goal_acc, H, hit, bar);
+          last_goal_[n] = goal_acc / H;
         }
       };
       pool_.run(work);
@@ -856,12 +898,16 @@ class Fused {
     return out;
   }
 
+  std::vector<double> last_goal() const { return last_goal_; }
+
   // a rollout's total from its per-step costs (shared by evaluate and costs_of): the goal reward, and the
   // terminal: the last step's field value (field cost) or its full per-step cost (target cost), weighted by
   // the terminal weight plus (progress on the final step only) the per-step progress weight x H (phi_w for
   // the field, 1 for a waypoint)
-  double finish(double total, double last, double goal_acc, int H) const {
-    total -= spec_.goal_reward * goal_acc / H;
+  double finish(double total, double last, double goal_acc, int H, bool hit, double bar) const {
+    const double P = spec_.pmax0 + spec_.pmaxH * H;     // Phi's largest term
+    total -= spec_.goal_reward * P * goal_acc / H;
+    total += spec_.barrier_w * P / H * bar + (hit ? P : 0.0);   // the barrier; a pair came into contact
     double wf = spec_.terminal + (spec_.progress_final ? (spec_.cost_type == 0 ? spec_.phi_w : 1.0) * H : 0.0);
     double o = total + wf * last;
     return std::isfinite(o) ? o : INFINITY;
@@ -875,11 +921,13 @@ class Fused {
     py::array_t<double> out(N);
     std::vector<double> v(spec_.view_dim);
     for (int n = 0; n < N; ++n) {
-      double total = 0, last = 0, goal_acc = 0;
-      bool reached = false;
+      double total = 0, last = 0, goal_acc = 0, bar = 0, entry = NAN;
+      bool reached = false, hit = false;
+      std::vector<double> prev(spec_.barrier_d.size(), NAN);
       for (int t = 0; t < H; ++t)
-        total += spec_.step_cost(sens.data() + (size_t(n) * H + t) * ns, v, last, goal_acc, t + 1 == H, reached);
-      out.mutable_at(n) = finish(total, last, goal_acc, H);
+        total += spec_.step_cost(sens.data() + (size_t(n) * H + t) * ns, v, last, goal_acc, t + 1 == H, reached,
+                                 prev, hit, bar, entry);
+      out.mutable_at(n) = finish(total, last, goal_acc, H, hit, bar);
     }
     return out;
   }
@@ -899,8 +947,11 @@ class Fused {
     std::vector<double> v(spec_.view_dim);
     double last, goal_acc = 0;
     for (py::ssize_t i = 0; i < s.shape(0); ++i) {
-      bool reached = false;
-      out.mutable_at(i) = spec_.step_cost(sens.data() + i * s.shape(1), v, last, goal_acc, true, reached);
+      bool reached = false, hit = false;
+      double bar = 0, entry = NAN;
+      std::vector<double> prev(spec_.barrier_d.size(), NAN);   // (each row on its own: no closing speed)
+      out.mutable_at(i) = spec_.step_cost(sens.data() + i * s.shape(1), v, last, goal_acc, true, reached, prev, hit,
+                                          bar, entry) + spec_.barrier_w * bar;   // (unscaled: per step)
     }
     return out;
   }
@@ -917,6 +968,7 @@ class Fused {
     return it->second;
   }
   int nthread_;
+  std::vector<double> last_goal_;
   Pool pool_;
   Spec spec_;
   std::map<const mjModel*, std::vector<mjData*>> datas_;
@@ -930,6 +982,7 @@ PYBIND11_MODULE(_fused, mod) {
       .def("set_spec", &Fused::set_spec)
       .def("evaluate", &Fused::evaluate, py::arg("model"), py::arg("x0"), py::arg("controls"), py::arg("substeps"),
            py::arg("mocap") = false)
+      .def("last_goal", [](const Fused& f) { return f.last_goal(); })
       .def("step_costs", &Fused::step_costs)
       .def("costs_of", &Fused::costs_of)
       .def("phi_of", &Fused::phi_of)

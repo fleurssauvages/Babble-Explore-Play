@@ -90,7 +90,7 @@ def read_vocabulary(ev: Events, out: Path, scene: dict, old: RelationSet | None 
         viable = []
         for p in prims:
             rels = primitive_relations(vocabulary, p["target"])
-            tag = (str(out), json.dumps([r.key() for r in rels]))
+            tag = (str(out), p["target"], json.dumps([r.key() for r in rels]))   # per schema: one passing proves no other
             if tag in VIABLE:                           # reproduced before: stays viable
                 viable.append(p)
                 continue

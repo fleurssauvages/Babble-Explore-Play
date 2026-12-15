@@ -8,10 +8,15 @@
     keep        every relation that holds and does not involve X as subject; losing one costs as much as being
                 as far from the goal as the field can express (its cap),
     leave alone every other free body: tilt (relative to the learned resting tilt) and speed.
-    barrier     per step, exp(-distance / sigma) between the hand or arm and every body but X and its
-                target, and between X and those bodies; exp(-height / sigma_table) of the hand's parts above
-                the table (continuous: no contact term).
-    goal        a reward on rollout steps in which the learned relation holds (any instance of it).
+    barrier     per step, exp(-distance / sigma) between the hand or arm and every body but X (and the target
+                too unless the schema's validated paths touch it with the hand: hand_touches_target), and
+                between X and every body but its target; sigma grows with the pair's closing speed (a time to
+                contact, EXEC['barrier_tau']); exp(-height / sigma_table) of the hand's parts above the table.
+                A pair coming into contact during a rollout costs once phi_max (Phi's weight at the last state
+                times the field's cap); per step the barrier at contact costs barrier_weight x phi_max / H.
+    goal        a reward on rollout steps in which the learned relation holds at rest, in units of phi_max
+                (goal_reward x phi_max x the mean over steps), each step weighted by its nearness to a validated
+                (robust) goal instance of the archive (goal_weight).
 The barrier and the goal reward apply to either body (the native rollouts compute them too).
 """
 from __future__ import annotations
@@ -121,6 +126,99 @@ def free_patterns(prim, field) -> set:
     return rm._free
 
 
+def hand_touches_target(prim, field) -> bool:
+    """Whether the schema's validated paths have the moving body touch the call's target body: of the solved nodes
+    (on a path to the goal, the goal included), at least EXEC['contact_free'] (and EXEC['keep_min'] of them) have
+    a part of the hand in contact with it.  Without that evidence the barrier repels the hand from the target too
+    (X still may touch it).  Read once per roadmap from the archived states."""
+    from ..explore.primitive import ctx_pair
+    import mujoco
+    rm = getattr(field, "roadmap", None)
+    if prim.kind != CC or getattr(prim, "y_spot", False) or rm is None or getattr(rm, "_archive", None) is None:
+        return False
+    if getattr(rm, "_hand_target", None) is not None:
+        return rm._hand_target
+    arch, idx, succ, goal, n = rm._archive, rm._keep, rm.succ, rm.goal, len(rm._keep)
+    solved = []
+    for i in range(n):
+        j, steps = i, 0
+        while j >= 0 and not goal[j] and steps < n:
+            j, steps = int(succ[j]), steps + 1
+        if j >= 0 and goal[j]:
+            solved.append(i)
+    groups: dict = {}
+    for i in solved:
+        groups.setdefault(ctx_pair(arch.nodes[idx[i]].B_pose), []).append(i)
+    touch = 0
+    for pair, members in groups.items():
+        env = prim.world(pair, body="float")
+        if env.nstate != arch.nodes[idx[members[0]]].state.size:
+            env = prim.world(pair, body="robot")
+        cols = [int(env.sidx[k][0]) for k in (f"dist_{p}_B" for p in _PARTS) if k in env.sidx]
+        data = mujoco.MjData(env.model)
+        for i in members:
+            nd = arch.nodes[idx[i]]
+            env.set_state(nd.state, nd.ctrl, data=data)
+            touch += bool(cols) and bool(np.min(env.sensors(data)[cols]) <= 0.0)
+    rm._hand_target = bool(touch >= EXEC["keep_min"] and touch >= EXEC["contact_free"] * max(len(solved), 1))
+    rm._hand_target_stats = (touch, len(solved))
+    return rm._hand_target
+
+
+_PARTS = ("link6", "link7", "hand", "left_finger", "right_finger")   # the moving body's parts (those a body has)
+
+
+def robust_goals(prim, field):
+    """The schema's validated goal instances: the relational states of the archive's goal nodes (each kept only if it
+    stayed under tilted gravity, EXPLORE['robust_*']), distinct, with the distance between instances the goal nodes
+    are tracked by (goal_gap + the hand's opening, as PrimitiveCost.set_waypoint) and its scale: the median distance
+    of an instance to its nearest other one (one object unit with a single instance).  None without an archive."""
+    rm = getattr(field, "roadmap", None)
+    if rm is None or getattr(rm, "_archive", None) is None:
+        return None
+    if getattr(rm, "_robust_goals", None) is not None:
+        return rm._robust_goals or None
+    Z = [np.asarray(nd.z, float) for nd in rm._archive.nodes if nd.goal]
+    if not Z:
+        rm._robust_goals = ()
+        return None
+    G = np.unique(np.round(np.stack(Z), 9), axis=0)
+    w_open = float(prim.metric_of(prim.goal_mode)[Z_OPEN])
+    scale = 1.0
+    if len(G) > 1:
+        D = goal_distance(prim, G[:, None], G[None], w_open)
+        np.fill_diagonal(D, np.inf)
+        scale = float(np.median(D.min(axis=1)))
+    rm._robust_goals = (G, w_open, max(scale, 1e-6))
+    return rm._robust_goals
+
+
+def goal_distance(prim, z, g, w_open):
+    """Distance between instances of the goal relation: the coordinates it constrains and the hand's opening."""
+    return prim.goal_gap(z, g) + w_open * np.abs(np.asarray(z)[..., Z_OPEN] - np.asarray(g)[..., Z_OPEN])
+
+
+def barrier_cost(sens, d_idx, t_idx, dt):
+    """The barrier on rollouts (N, H, ns), unweighted: per step, exp(-distance / sigma) per pair, sigma =
+    max(barrier_sigma, closing speed x barrier_tau) (the closing speed from the previous step; none on the first),
+    and the table's term by height; and per rollout, whether a pair came into contact (touching at a step, apart at
+    the step before).  Returns (cost (N, H), hit (N,)); PrimitiveCost weighs both by Phi's largest term."""
+    c = np.zeros(sens.shape[:2])
+    hit = np.zeros(sens.shape[0], bool)
+    if len(d_idx):
+        d = sens[..., d_idx]
+        prev = np.concatenate([np.full_like(d[:, :1], np.nan), d[:, :-1]], axis=1)
+        with np.errstate(invalid="ignore"):
+            closing = np.where(np.isnan(prev), 0.0, np.maximum((prev - d) / dt, 0.0))
+            hit = ((d <= 0.0) & (prev > 0.0)).any(axis=(1, 2))
+        sig = np.maximum(EXEC["barrier_sigma"], closing * EXEC["barrier_tau"])
+        c = c + np.exp(-np.maximum(d, 0.0) / sig).sum(axis=-1)
+    if len(t_idx):
+        h = np.maximum(sens[..., t_idx], 0.0)
+        c = c + np.exp(-h / EXEC["barrier_sigma_table"]).sum(axis=-1)
+    return c, hit
+
+
 class _KeepInst:
     __slots__ = ("r", "kind", "x", "y")
 
@@ -167,9 +265,9 @@ class PrimitiveCost:
         self.others = [n for n in env.free if n not in (x, tname)]
         self.w_step = EXEC["phi_weight"] * dt * EXEC["side_effect_weight"] * EXEC["side_effects"]
         self.w_break = self.w_step * field.cap
-        # the barrier: every body but X and its target repels the moving body
-        # and X by exp(-distance / sigma); the target has no barrier, since the call must come close to it
-        # (the table: its own term below, by height)
+        # the barrier: every body but X and its target repels the moving body and X (barrier_cost); the
+        # target repels the moving body only, unless the schema's validated paths touch it with the hand
+        # (hand_touches_target): X must come close to it (the table: its own term below, by height)
         parts = ("hand", "left_finger", "right_finger") if env.floating else ("link6", "link7", "hand", "left_finger",
                                                                              "right_finger")
         dist = []
@@ -179,7 +277,11 @@ class PrimitiveCost:
                 a, b = sorted((x, n))
                 if f"dist_{a}_{b}" in env.sidx:
                     dist.append(int(env.sidx[f"dist_{a}_{b}"][0]))
+        if self._tname is not None and self._tname in env.cubes and not hand_touches_target(prim, field):
+            dist += [int(env.sidx[f"dist_{part}_{self._tname}"][0]) for part in parts
+                     if f"dist_{part}_{self._tname}" in env.sidx]
         self.barrier_d = np.array(dist, int)
+        self.goals = robust_goals(prim, field)          # the goal reward: near a validated goal instance (goal_weight)
         # the table's barrier: the height of every part of the moving body above it, unless a table spot is the target
         spot = self._tname is None and target is not None
         self.barrier_t = np.array([] if spot else [int(env.sidx[f"dist_{p}_table"][0]) for p in parts
@@ -240,19 +342,14 @@ class PrimitiveCost:
         views = env.pair_view(sens, self.x, self.target)
         rel = prim.rel(env, views, VIEW_S)
         mode = rel["mode"]
-        z_last, mode_last = rel["z"][:, -1], mode[:, -1]
         horizon = sens.shape[1]
         c = np.zeros(sens.shape[:2])
+        z_last, mode_last = rel["z"][:, -1], mode[:, -1]
         if self.wp is None:
             last = self.phi(z_last, mode_last) if "phi" in terms else np.zeros(len(z_last))
             w_last = EXEC["terminal_weight"] + self.dt * EXEC["phi_weight"] * horizon
         else:
-            zt, mt = self.wp
-            if mt == prim.goal_mode:
-                d = prim.goal_gap(z_last, zt) + prim.metric_of(mt)[Z_OPEN] * np.abs(z_last[:, Z_OPEN] - zt[Z_OPEN])
-            else:
-                d = prim.distance(z_last, zt, mt)
-            last = d + EXEC["hop_mode_penalty"] * (mode_last != mt)
+            last = self._wp_progress(z_last, mode_last)
             w_last = EXEC["hop_terminal"] + horizon
         goal = prim.is_goal(rel)
         if self.keep_inst:                             # until the goal holds (that step included)
@@ -264,16 +361,52 @@ class PrimitiveCost:
                 else:
                     res = np.minimum(k.r.residual_f(f), 1.0)
                 c = c + open_ * (self.w_break * (~k.r.holds_f(f)) + self.w_step * res)
-        if len(self.barrier_d):
-            d = np.maximum(sens[..., self.barrier_d], 0.0)
-            c = c + EXEC["barrier_weight"] * np.exp(-d / EXEC["barrier_sigma"]).sum(axis=-1)
-        if len(self.barrier_t):
-            h = np.maximum(sens[..., self.barrier_t], 0.0)
-            c = c + EXEC["barrier_weight"] * np.exp(-h / EXEC["barrier_sigma_table"]).sum(axis=-1)
-        out = c.sum(axis=1) + w_last * last
+        out = c.sum(axis=1) + w_last * last + self._scaled(sens, horizon)
         if "goal" in terms:
-            out = out - EXEC["goal_reward"] * (goal & at_rest(views, in_hand=True)).mean(axis=1)
+            w = self.goal_weight(rel["z"], goal & at_rest(views, in_hand=True))
+            out = out - EXEC["goal_reward"] * self.phi_max(horizon) * w.mean(axis=1)
+            self.last_goal = w.mean(axis=1)
+        else:
+            self.last_goal = np.zeros(len(out))
         return out
+
+    def _scaled(self, sens, horizon: int) -> np.ndarray:
+        """The barrier (barrier_weight x phi_max / H per step at contact) and a pair coming into contact (phi_max)."""
+        bar, hit = barrier_cost(sens, self.barrier_d, self.barrier_t, self.dt)
+        P = self.phi_max(horizon)
+        return EXEC["barrier_weight"] * P / horizon * bar.sum(axis=1) + P * hit
+
+    def _wp_progress(self, z, mode):
+        """The distance to the waypoint (with its mode mismatch) of states z (n, ZDIM) in modes (n,)."""
+        prim, (zt, mt) = self.prim, self.wp
+        if mt == prim.goal_mode:
+            d = prim.goal_gap(z, zt) + prim.metric_of(mt)[Z_OPEN] * np.abs(z[:, Z_OPEN] - zt[Z_OPEN])
+        else:
+            d = prim.distance(z, zt, mt)
+        return d + EXEC["hop_mode_penalty"] * (mode != mt)
+
+    def goal_weight(self, z, mask) -> np.ndarray:
+        """The goal reward's weight of each rollout step: 0 where ``mask`` (N, H) is off; where it is on, the weight of
+        the rollout's first such step: exp(-d / scale), d its distance to the nearest validated goal instance
+        (robust_goals).  How the goal is reached counts (the relation entered at its fragile edge, a grasp closed on a
+        tilting body or X dropped onto the target, earns less than at the instances exploration found to stay); once
+        it holds, nothing pays for reshaping it (pressing a grasped body into the table to move the grasp).  1
+        without validated instances."""
+        w = mask.astype(float)
+        if self.goals is None or not mask.any():
+            return w
+        G, w_open, scale = self.goals
+        rows = np.flatnonzero(mask.any(axis=1))
+        first = mask[rows].argmax(axis=1)
+        zs = np.asarray(z)[rows, first]
+        d = goal_distance(self.prim, zs[:, None], G[None], w_open).min(axis=1)
+        w[rows] *= np.exp(-d / scale)[:, None]
+        return w
+
+    def phi_max(self, horizon: int) -> float:
+        """Phi's largest term: its weight at the last state times the field's cap (as far from the goal as the field
+        can express).  The goal reward, the barrier and a pair coming into contact are in its units."""
+        return float((EXEC["terminal_weight"] + self.dt * EXEC["phi_weight"] * horizon) * self.field.cap)
 
     def phi(self, z, mode):
         """The schema's Phi as the field or the map gives it (the map: its ensemble mean only)."""
@@ -287,20 +420,15 @@ class PrimitiveCost:
         views = env.pair_view(sens, self.x, self.target)
         rel = prim.rel(env, views, VIEW_S)
         mode = rel["mode"]
-        z_last, mode_last = rel["z"][:, -1], mode[:, -1]
         horizon = sens.shape[1]
         c = prim.safety(rel, self.dt) * EXEC["side_effects"]
+        z_last, mode_last = rel["z"][:, -1], mode[:, -1]
         if self.wp is None:
             last = self.progress_value(z_last, mode_last)
             last = self._blend(sens[:, -1], z_last, mode_last, last)
             w_last = EXEC["terminal_weight"] + self.dt * EXEC["phi_weight"] * horizon
         else:
-            zt, mt = self.wp
-            if mt == prim.goal_mode:
-                d = prim.goal_gap(z_last, zt) + prim.metric_of(mt)[Z_OPEN] * np.abs(z_last[:, Z_OPEN] - zt[Z_OPEN])
-            else:
-                d = prim.distance(z_last, zt, mt)
-            last = d + EXEC["hop_mode_penalty"] * (mode_last != mt)
+            last = self._wp_progress(z_last, mode_last)
             w_last = EXEC["hop_terminal"] + horizon
         for rname, ks in self._keep_groups.items():          # one batched evaluation per kept relation
             r = getattr(prim, "Rall", prim.R).get(rname)
@@ -313,17 +441,13 @@ class PrimitiveCost:
                 res = np.minimum(r.residual_f(f), 1.0)       # (faces not approached: as far as the cutoff)
                 c = c + (self.w_break * (~r.holds_f(f)) + self.w_step * res).sum(0)
         c = c + _leave_alone(env, sens, self.others, prim.R.rest_tilt, self.w_step)
-        if len(self.barrier_d):                        # the barrier: exp(-distance / sigma) per pair
-            d = np.maximum(sens[..., self.barrier_d], 0.0)
-            c = c + EXEC["barrier_weight"] * np.exp(-d / EXEC["barrier_sigma"]).sum(axis=-1)
-        if len(self.barrier_t):                        # the table's barrier: exp(-height / sigma_table) per part
-            h = np.maximum(sens[..., self.barrier_t], 0.0)
-            c = c + EXEC["barrier_weight"] * np.exp(-h / EXEC["barrier_sigma_table"]).sum(axis=-1)
-        out = c.sum(axis=1) + w_last * last
+        out = c.sum(axis=1) + w_last * last + self._scaled(sens, horizon)
         # the goal, rewarded wherever it holds and stays (any instance of the relation; what the hand leaves
         # alone at rest: a body still falling or rolling is not placed)
-        out = out - EXEC["goal_reward"] * (prim.is_goal(rel) & at_rest(views, in_hand=True)).mean(axis=1)
-        return out
+        w = self.goal_weight(rel["z"], prim.is_goal(rel) & at_rest(views, in_hand=True))
+        out = out - EXEC["goal_reward"] * self.phi_max(horizon) * w.mean(axis=1)
+        self.last_goal = w.mean(axis=1)            # the goal reward each rollout earned (share; the gripper's switch
+        return out                                 # cost spares those that earn it: bep.motor.mppi.switch_unit)
 
     def _blend(self, sens, z, mode, value):
         """Phi continuous across the discrete edges of the modes (_edges): a relation not holding yet whose

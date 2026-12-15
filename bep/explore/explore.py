@@ -41,6 +41,7 @@ import time
 import json
 import os
 import queue
+import zlib
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 
@@ -580,10 +581,15 @@ def exec_test(task: dict) -> dict:
     field = _worker_field(prim, task["archive"], task["metric"])
     rng = np.random.default_rng(task["seed"])
     if task.get("start") is None:
-        _, env, _, _ = prim.sample_start(rng)
+        for _ in range(20):                           # a start where the goal already holds tests nothing (as _forward)
+            _, env, _, _ = prim.sample_start(rng)
+            if env is not None and not prim.is_goal(prim.rel(env, env.sensors())):
+                break
+        else:
+            return {"exec": None}
     else:                                             # a failed call's start (its own scene state when it has one)
         _, env = _start_env(prim, task["start"], rng)
-        if env is None:
+        if env is None or prim.is_goal(prim.rel(env, env.sensors())):
             return {"exec": None}
     out = run_primitive_hop(env, prim.R, prim, field, "A", call_target(prim, env), timeout=task["timeout"])
     ok = out["result"] == "done"
@@ -601,7 +607,9 @@ class Explorer:
         self.folder = self.run / f"prim_{self.target}"
         self.folder.mkdir(parents=True, exist_ok=True)
         self.chain = dict(chain)                         # earlier schemas: target -> folder (their ends.npz)
-        self.rng = np.random.default_rng(task_seed(seed, hash(self.target) % 10007))
+        # the run seed and the schema (a stable hash: Python's str hash changes in every process)
+        self.seed_base = task_seed(seed, zlib.crc32(self.target.encode()))
+        self.rng = np.random.default_rng(self.seed_base)
         self.n_sub = 0
         self.fail_starts: list = []
         self.history: list = []
@@ -767,7 +775,7 @@ class Explorer:
         solved = self._solved()
         prim.steps.update(self.steps)
         base = dict(max_steps=EXPLORE["max_steps"], steps=dict(self.steps), metric=self.metric,
-                    seed=task_seed(17, self.n_sub), spec=self.task_spec())
+                    seed=task_seed(self.seed_base, 17, self.n_sub), spec=self.task_spec())
         self.n_sub += 1
         if archive.edges and self.rng.random() < EXPLORE["revalidate_p"]:
             # the edges shortest paths run through, where a re-validation teaches most (Beta posterior variance)
@@ -950,6 +958,7 @@ class Explorer:
         if self.archive.prune_to(EXPLORE["node_budget"], self.prim.distance, EXPLORE["goal_share"],
                                  group=lambda nd: ctx_pair(nd.B_pose)):                   # constant size
             self.cfgs.clear()                                 # node indices changed
+        self.archive.cap_edges(EXPLORE["edges_per_node"])     # and a bounded number of edges per node
         self._changed()
         field = ModeField(self.archive, self.prim, learning=True)
         self.metric = learned_metric(field, self.prim)
@@ -977,7 +986,7 @@ class Explorer:
             for k in range(share):
                 starts[k] = pool_starts[int(self.rng.integers(len(pool_starts)))]
         tasks = [dict(spec=self.task_spec(), archive=str(self.folder / "archive.npz"), metric=self.metric,
-                      seed=task_seed(29, self.n_sub * 101 + k), timeout=EXEC["timeout_s"], start=s)
+                      seed=task_seed(self.seed_base, 29, self.n_sub, k), timeout=EXEC["timeout_s"], start=s)
                  for k, s in enumerate(starts)]
         self.n_sub += 1
         pending = pool.map_async("bep.explore.explore:exec_test", tasks)

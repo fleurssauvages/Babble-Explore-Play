@@ -117,8 +117,10 @@ def training_rows(recs: list[dict], R, models: dict | None = None) -> list[tuple
 class LiteralCost:
     """The learned cost of one literal in a state (seconds), and the heuristic of a goal (their sum)."""
 
-    def fit(self, recs: list[dict], R, seed: int = 0, models: dict | None = None) -> "LiteralCost":
-        """``models``: the effect models, to label in the planner's units (BRAIN['h_units'] "planner")."""
+    def fit(self, recs: list[dict], R, seed: int = 0, models: dict | None = None, warm=None) -> "LiteralCost":
+        """``models``: the effect models, to label in the planner's units (BRAIN['h_units'] "planner"); ``warm``:
+        the previous fit, whose weights the network starts from (its input columns matched by key; a third of
+        the steps: most of the data was fitted before)."""
         import torch
         rows = training_rows(recs, R, models)
         self.n_rows = len(rows)
@@ -140,9 +142,23 @@ class LiteralCost:
         yt = torch.tensor(y, dtype=torch.float32)
         h = BRAIN["h_hidden"]
         net = torch.nn.Sequential(torch.nn.Linear(X.shape[1], h), torch.nn.ReLU(), torch.nn.Linear(h, 1))
+        steps = BRAIN["h_steps"]
+        if getattr(warm, "W", None) is not None and warm.W[0].shape[0] == h:
+            W1, b1, W2, b2 = warm.W
+            old = getattr(warm, "_col", {})
+            with torch.no_grad():
+                w1 = net[0].weight.clone()
+                for k, j in col.items():
+                    if k in old:
+                        w1[:, j] = torch.tensor(W1[:, old[k]], dtype=torch.float32)
+                net[0].weight.copy_(w1)
+                net[0].bias.copy_(torch.tensor(b1, dtype=torch.float32))
+                net[2].weight.copy_(torch.tensor(W2, dtype=torch.float32))
+                net[2].bias.copy_(torch.tensor(b2, dtype=torch.float32))
+            steps = max(50, steps // 3)
         opt = torch.optim.Adam(net.parameters(), lr=1e-2, weight_decay=1e-4)
         tau = BRAIN["h_expectile"]
-        for _ in range(BRAIN["h_steps"]):
+        for _ in range(steps):
             pred = torch.nn.functional.softplus(net(Xt)[:, 0])
             e = yt - pred
             loss = (wt * torch.where(e > 0, tau, 1 - tau) * e * e).sum() / wt.sum()
@@ -188,14 +204,17 @@ class LiteralCost:
 
 
 # ------------------------------------------------------------------ fitted at sleep, loaded by solve
-def fit_heuristic(recs: list[dict], R, seed: int = 0) -> dict:
-    """The learned literal costs and the schemas as lifted operators, from the run's records."""
+def fit_heuristic(recs: list[dict], R, seed: int = 0, models: dict | None = None, warm=None) -> dict:
+    """The learned literal costs and the schemas as lifted operators, from the run's records (``models``: the
+    effect models already fitted on them, else fitted here; ``warm``: the previous heuristic, whose network the
+    fit continues from)."""
     from .regression import Regression
-    models = None
-    if BRAIN["h_units"] == "planner":
+    if BRAIN["h_units"] == "planner" and models is None:
         from ..play.play import fit_models
         models = fit_models(R, sorted({r["primitive"] for r in recs}), recs)
-    return {"literal": LiteralCost().fit(recs, R, seed=seed, models=models), "regression": Regression().fit(recs, R)}
+    lc = LiteralCost().fit(recs, R, seed=seed, models=models if BRAIN["h_units"] == "planner" else None,
+                           warm=None if warm is None else warm.get("literal"))
+    return {"literal": lc, "regression": Regression().fit(recs, R)}
 
 
 def save_heuristic(h: dict, path) -> None:
@@ -230,11 +249,13 @@ class HeuristicExtension:
     """Sleep: fit the heuristic on the run's records (after the dream) and write heuristic.pkl."""
 
     def sleep(self, loop) -> dict:
-        from ..explore.library import load_play
-        if not (loop.out / "play.jsonl").exists() or BRAIN["heuristic"] != "learned":
+        if not loop.player.history or BRAIN["heuristic"] != "learned":
             return {}
-        recs = load_play(loop.out)
-        h = fit_heuristic(recs, loop.R_all, seed=loop.seed)
+        recs = loop.player.fit_records()                    # as play's models (no file parsed)
+        from ..world.relations import RelationSet
+        models = loop.player.models(RelationSet.load(loop.out / "relations"), [p["target"] for p in loop.prims])
+        h = fit_heuristic(recs, loop.R_all, seed=loop.seed, models=models,
+                          warm=load_heuristic(loop.out / "heuristic.pkl"))
         save_heuristic(h, loop.out / "heuristic.pkl")
         return {"heuristic": h["literal"].report()}
 

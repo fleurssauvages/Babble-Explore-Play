@@ -30,9 +30,9 @@ from pathlib import Path
 import numpy as np
 from scipy.special import expit
 
-from .effect import EffectModel, load, role
+from .effect import EffectModel, role
 from ..babble.events import FLAGS
-from ..config import MIND, PLAY, SCHEMA
+from ..config import MIND, SCHEMA
 
 
 # ------------------------------------------------------------------ indicators of a call's context
@@ -166,16 +166,19 @@ class Precondition:
     def __init__(self):
         self.st = None
 
-    def fit(self, X: np.ndarray, y: np.ndarray, seed: int = 0, w: np.ndarray | None = None) -> "Precondition":
+    def fit(self, X: np.ndarray, y: np.ndarray, seed: int = 0, w: np.ndarray | None = None,
+            warm: "Precondition | None" = None) -> "Precondition":
+        """``warm``: a previous fit on inputs of the same layout, whose weights the ensemble starts from (a third
+        of the steps)."""
         import torch
         threads = torch.get_num_threads()
         torch.set_num_threads(4)
         try:
-            return self._fit(X, y, seed, w)
+            return self._fit(X, y, seed, w, warm)
         finally:
             torch.set_num_threads(threads)
 
-    def _fit(self, X, y, seed, w):
+    def _fit(self, X, y, seed, w, warm=None):
         import torch
         rng = np.random.default_rng(seed)
         self.mu, self.sd = X.mean(0), X.std(0) + 1e-6
@@ -188,9 +191,15 @@ class Precondition:
         b1 = torch.zeros(E, 1, h, requires_grad=True)
         W2 = (torch.randn(E, h, 1, generator=g) * (1 / h) ** 0.5).requires_grad_()
         b2 = torch.zeros(E, 1, 1, requires_grad=True)
+        steps = SCHEMA["steps"]
+        if warm is not None and warm.st is not None and warm.st["W1"].shape == tuple(W1.shape):
+            with torch.no_grad():
+                for p, k in ((W1, "W1"), (b1, "b1"), (W2, "W2"), (b2, "b2")):
+                    p.copy_(torch.tensor(warm.st[k], dtype=torch.float32))
+            steps = max(50, steps // 3)
         boot = torch.tensor(np.stack([rng.integers(len(y), size=len(y)) for _ in range(E)]))
         opt = torch.optim.Adam([W1, b1, W2, b2], lr=1e-2, weight_decay=1e-3)
-        for _ in range(SCHEMA["steps"]):
+        for _ in range(steps):
             xb, yb, wb = Xn[boot], Y[boot], Wt[boot]                       # (E, N, d), (E, N), (E, N)
             logit = (torch.bmm(torch.relu(torch.bmm(xb, W1) + b1), W2) + b2)[..., 0]
             loss = (torch.nn.functional.binary_cross_entropy_with_logits(logit, yb, reduction="none") * wb).sum() \
@@ -297,10 +306,22 @@ def context_now(task: dict) -> dict:
     return {"ctx": out}
 
 
+def field_stamp(run, t: str) -> str:
+    """What a schema's field depends on: its archive and metric, the map and the relations (file times)."""
+    run = Path(run)
+    files = [run / f"prim_{t}" / "archive.npz", run / f"prim_{t}" / "metric.json", run / "qmap.npz",
+             run / "relations.json"]
+    return ":".join(str(f.stat().st_mtime_ns) if f.exists() else "-" for f in files)
+
+
 def refresh_contexts(loop, recs: list[dict]) -> None:
-    """Re-read phi0 / hop0 of the records with the current fields (on the pool), in place."""
+    """Re-read phi0 / hop0 of the records with the current fields (on the pool), in place: only those whose
+    schema's field changed since they were last read (``ctx_stamp``)."""
     from ..play.play import library_version
-    todo = [r for r in recs if r.get("state0") is not None]
+    stamps = {t: field_stamp(loop.out, t) for t in {r["primitive"] for r in recs}}
+    todo = [r for r in recs if r.get("state0") is not None and r.get("ctx_stamp") != stamps[r["primitive"]]]
+    for r in todo:
+        r["ctx_stamp"] = stamps[r["primitive"]]
     if not todo:
         return
     version = library_version(loop.out)
@@ -322,6 +343,7 @@ class SchemaExtension:
     def __init__(self):
         self.variants: dict[str, dict] = {}            # "t|indicator" -> {"target", "indicator", "with": bool, ...}
         self.merged: list = []                         # definitions of relations merged away (Relation.key())
+        self.tested: dict = {}                         # schema -> (records, report, split) when last evaluated
 
     def load(self, loop) -> None:
         """Resume: the variants and the merges of the run so far."""
@@ -342,19 +364,25 @@ class SchemaExtension:
 
     def sleep(self, loop) -> dict:
         from ..world.relations import RelationSet
-        path = loop.out / "play.jsonl"
-        if not path.exists() or not loop.prims:
+        if not loop.player.history or not loop.prims:
             return {}
-        # the latest calls only (as the play models): a schema that improved is not judged by its old failures
-        from .play import cap_per_primitive
-        play = [r for r in cap_per_primitive(load(path), PLAY["history_cap"]) if "flags0" in r]
+        # the records the play models are fitted on (a schema that improved is not judged by its old failures),
+        # their contexts re-read where a schema's field changed
+        play = [r for r in loop.player.history if "flags0" in r]
         mind = [r for r in loop.player.mind if "flags0" in r] if MIND["enabled"] else []   # simulated, weighted
         refresh_contexts(loop, play + mind)
         R = RelationSet.load(loop.out / "relations")
         report, states = {"splits": [], "merged": [], "preconditions": {}}, {}
         targets = {p["target"] for p in loop.prims}
         # merge back variants whose rates no longer differ; drop variants of schemas that disappeared
+        old = load_preconditions(loop.out / "preconditions.npz")
+        fresh = {}                                       # schema -> its records grew enough to test again
+        for t in targets:
+            n = sum(r["primitive"] == t for r in play + mind)
+            fresh[t] = t not in self.tested or n >= self.tested[t][0] * (1.0 + SCHEMA["refit_growth"])
         for key, v in list(self.variants.items()):
+            if v["target"] in targets and not fresh[v["target"]]:
+                continue                                 # its data barely changed: the variant stands
             recs = [r for r in play + mind if r["primitive"] == v["target"]]
             s = best_split(recs)
             if v["target"] not in targets or s is None or s["indicator"] != v["indicator"] \
@@ -371,11 +399,16 @@ class SchemaExtension:
             X = feature_matrix(m, recs + sim)
             y = np.array([r["success"] for r in recs + sim], float)
             w = np.array([float(r.get("weight", 1.0)) for r in recs + sim])
-            pre = Precondition().fit(X, y, w=w)
+            warm = old.get(t)
+            pre = Precondition().fit(X, y, w=w, warm=warm if warm is not None and warm.fits(X) else None)
             states[t] = pre.state()
+            if not fresh[t]:                             # evaluation and split tests kept from when they ran
+                report["preconditions"][t] = dict(self.tested[t][1], calls=len(recs), simulated=len(sim))
+                continue
             report["preconditions"][t] = {"calls": len(recs), "simulated": len(sim),
                                           "success": round(float(np.mean([r["success"] for r in recs])), 3),
                                           "held_out_logloss": evaluate(model_of, recs, extra=sim)}
+            self.tested[t] = (len(recs) + len(sim), report["preconditions"][t])
             s = best_split(recs + sim)
             if significant(s):
                 worse = s["p_with"] < s["p_without"]

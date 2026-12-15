@@ -287,7 +287,7 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
     and the discrete goal reward; no waypoint (the graph shaped Phi during exploration).
     Ends when the goal holds for EXEC['hold_s'] with what the hand leaves alone at rest (done: it stays),
     Phi stops improving for EXEC['stall_s'] (stalled), a watched relation breaks (broken), or at the timeout
-    (same results as bep.motor.execute.run_primitive).
+    (results: done, stalled, broken, timeout or interrupted, with the time taken).
 
     Recovery (up to EXEC['recoveries'] per call): when Phi stalls, the call returns to the primitive's validated
     graph, as Go-Explore returns to a cell: it enters at the nearest node of low cost-to-go (Roadmap.entry) and
@@ -395,7 +395,7 @@ def run_primitive_hop(env, R, prim, field, x: str, target, *, timeout: float = E
     validated it (the learning's motor: fast, no sampling planner): enter the graph at a nearby node of low
     cost-to-go, then straight hops from node to node of lower cost-to-go, until the goal holds for
     EXEC['hold_s'], a watched relation breaks, entries keep failing, or the timeout (same results as
-    bep.motor.execute.run_primitive)."""
+    run_primitive_hog)."""
     nav = field.roadmap
     ref = prim.reference(env, x, target)
     pair = prim.role_pair(env, x, target)

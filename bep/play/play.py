@@ -37,7 +37,7 @@ from ..world.geometry import Spot
 from ..world.graph import as_tuples, object_poses, relation_graph
 from ..world.objects import VIEW_S, apply_layout
 from ..world.scenes import random_layout
-from .effect import EffectModel, call_succeeded, displacement, load, made_instance
+from .effect import EffectModel, call_succeeded, displacement, effect_classes, load, made_instance
 
 
 # ------------------------------------------------------------------ helpers
@@ -63,12 +63,14 @@ def context(proto, rels, poses, call) -> tuple:
 
 
 def fit_models(R, targets, history) -> dict:
-    """One effect model per primitive with at least min_fit calls (simulated ones counted by their weight)."""
+    """One effect model per primitive with at least min_fit calls (simulated ones counted by their weight), the
+    relations read in the effect classes of the whole history (bep.play.effect.effect_classes)."""
     out = {}
+    classes = effect_classes(history, R)
     for t in targets:
         recs = [h for h in history if h["primitive"] == t]
         if sum(float(h.get("weight", 1.0)) for h in recs) >= PLAY["min_fit"]:
-            out[t] = EffectModel.for_relations(R, t).fit(recs)
+            out[t] = EffectModel.for_relations(R, t, classes).fit(recs)
     return out
 
 
@@ -78,11 +80,10 @@ def _models(R, lib, history, env) -> dict:
             for t, m in fit_models(R, lib, history).items()}
 
 
-def write_models(run: Path, R, targets, history) -> dict:
-    """Fit the effect models once (main process) and write them for the workers (``read_models``); returns the
-    tasks' reference to them."""
+def write_models(run: Path, models: dict, history) -> dict:
+    """Write the effect models (fitted once in the main process, Player.models) for the workers
+    (``read_models``); returns the tasks' reference to them."""
     import pickle
-    models = fit_models(R, targets, history)
     path = Path(run) / "effect_models.pkl"
     tmp = path.with_suffix(".tmp")
     with open(tmp, "wb") as f:
@@ -107,15 +108,34 @@ def read_models(ref: dict, env) -> dict:
 
 
 def cap_per_primitive(recs: list, cap: int) -> list:
-    """The latest ``cap`` records of each primitive, in their order (a rarely called schema is not forgotten
-    because others are called often)."""
-    seen: Counter = Counter()
-    keep = []
-    for r in reversed(recs):
-        seen[r["primitive"]] += 1
-        if seen[r["primitive"]] <= cap:
-            keep.append(r)
-    return keep[::-1]
+    """At most ``cap`` records of each primitive, in their order (a rarely called schema is not forgotten because
+    others are called often), kept by value rather than age: over the cap, a primitive's records are shared out
+    among its call contexts (``context``) by water-filling, each context keeping its latest records, so a rare
+    context keeps all of its few while a common one gives up its oldest (a reservoir per context)."""
+    by: dict = {}
+    for i, r in enumerate(recs):
+        by.setdefault(r["primitive"], []).append(i)
+    keep = set()
+    for idx in by.values():
+        if len(idx) <= cap:
+            keep.update(idx)
+            continue
+        ctx: dict = {}
+        for i in idx:
+            ctx.setdefault(json.dumps(recs[i].get("context"), default=str), []).append(i)
+        sizes = sorted(len(v) for v in ctx.values())
+        level, left, n = 0, cap, len(sizes)
+        for k, s in enumerate(sizes):                 # the largest per-context share that fits the cap
+            if s * (n - k) >= left:
+                level = left // (n - k)
+                break
+            left -= s
+        else:
+            level = sizes[-1]
+        kept = [i for v in ctx.values() for i in v[-level:]] if level else []
+        rest = sorted(set(idx) - set(kept), reverse=True)[:cap - len(kept)]   # what the floor left: the latest
+        keep.update(kept, rest)
+    return [recs[i] for i in sorted(keep)]
 
 
 def _tgt(target):
@@ -325,6 +345,8 @@ class Player:
         self.history: list = []                  # the most recent PLAY['history_cap'] calls (what models are fit on)
         self.mind: list = []                     # the most recent MIND['cap'] simulated calls (dreamed)
         self.calls: Counter = Counter()           # calls per primitive over the whole run
+        self.rev = 0                             # changes of the records (the fitted models' cache key)
+        self._models: tuple = (None, {})
         if self.path.exists():
             self.add(load(self.path))
         if self.mind_path.exists():
@@ -337,7 +359,29 @@ class Player:
             with open(self.mind_path, "a") as f:
                 for r in recs:
                     f.write(json.dumps(r) + "\n")
-        self.mind = cap_per_primitive(self.mind + recs, MIND["cap"])
+        mind = self.mind + recs
+        newest = max((int(r.get("epoch") or 0) for r in mind), default=0)
+        mind = [r for r in mind if newest - int(r.get("epoch") or 0) <= MIND["max_age"]]   # older models' dreams
+        self.mind = cap_per_primitive(mind, MIND["cap"])
+        self.rev += 1
+
+    def compact(self) -> None:
+        """Rewrite play.jsonl and mind.jsonl with the records kept (the files stay bounded, and a resume reads
+        what the models are fitted on)."""
+        for path, recs in ((self.path, self.history), (self.mind_path, self.mind)):
+            tmp = path.with_suffix(".tmp")
+            with open(tmp, "w") as f:
+                for r in recs:
+                    f.write(json.dumps(r) + "\n")
+            tmp.replace(path)
+
+    def models(self, R, targets) -> dict:
+        """The effect models fitted on fit_records: once per change of the records, the relations or the schemas
+        (play, the dream and the heuristic share one fit)."""
+        key = (self.rev, tuple(sorted(targets)), tuple(sorted(r.key_hash() for r in R)))
+        if self._models[0] != key:
+            self._models = (key, fit_models(R, targets, self.fit_records()))
+        return self._models[1]
 
     def fit_records(self) -> list:
         """What the models are fitted on: the executed calls, and the simulated ones (weighted, MIND)."""
@@ -347,6 +391,7 @@ class Player:
         """New calls (already written to play.jsonl): counted, and kept while among the latest history_cap."""
         self.calls.update(r["primitive"] for r in recs)
         self.history = cap_per_primitive(self.history + recs, PLAY["history_cap"])
+        self.rev += 1
 
     def run_block(self, pool, n: int | None = None, deadline: float | None = None) -> tuple[dict, dict]:
         """One block of episodes (each stops starting calls at ``deadline``, after its first); returns (statistics, failed call starts per primitive as (view, ctrl, pair))."""
@@ -357,7 +402,7 @@ class Player:
         lib = [p["target"] for p in json.loads((self.run / "primitives.json").read_text())
                if (self.run / f"prim_{p['target']}" / "archive.npz").exists()]
         version = library_version(self.run)
-        models = write_models(self.run, R, lib, self.fit_records())
+        models = write_models(self.run, self.models(R, lib), self.fit_records())
         tasks = [{"run": str(self.run), "version": version, "scene": self.scene, "models": models,
                   "scenes": getattr(self, "scenes", []), "deadline": deadline, "seed": task_seed(self.seed + 7, self.n * 1000 + k)}
                  for k in range(n)]
@@ -380,5 +425,5 @@ class Player:
         by = Counter((r["primitive"], r["success"]) for r in recs)
         stats = {"calls": len(recs), "success": {t: f"{by[(t, True)]}/{by[(t, True)] + by[(t, False)]}" for t in lib},
                  "logloss": round(float(np.mean(fitted)), 4) if fitted else None,
-                 "competence": round(1.0 - float(np.mean(fitted)) / np.log(2.0), 4) if fitted else 0.0}
+                 "competence": round(1.0 - float(np.mean(fitted)) / np.log(2.0), 4) if fitted else None}
         return stats, fails

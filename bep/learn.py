@@ -179,7 +179,8 @@ class Loop:
                 keep[p["target"]] = Explorer(self.out, dict(p, scene=self.scene_name), self._chain(p), self.seed)
             except NoGoalSeed:                    # no goal state reproduced yet: not explored until a later sleep
                 continue
-            if ex is not None:
+            if ex is not None:                    # rebuilt at a sleep: its random streams continue
+                keep[p["target"]].rng, keep[p["target"]].n_sub = ex.rng, ex.n_sub
                 keep[p["target"]].fail_starts = ex.fail_starts
                 keep[p["target"]].fail_infos = getattr(ex, "fail_infos", [None] * len(ex.fail_starts))
         self.explorers = keep
@@ -200,6 +201,7 @@ class Loop:
         info = {"relations": [r.name for r in R], "schemas": [p["target"] for p in prims]}
         for ext in self.extensions:
             info.update(ext.sleep(self) or {})
+        self.player.compact()
         self.pool.restart()                  # memory: fresh workers each epoch (their caches are rebuilt anyway)
         info["sleep_s"] = round(time.time() - t0, 1)
         self.arbiter.wake()
@@ -235,6 +237,7 @@ class Loop:
     def run_block(self, name: str) -> dict:
         t0 = time.time()
         self.n_blocks += 1
+        measured = True
         if name == "babble":
             start = len(self.events)
             # little left to discover: shorter blocks (the time goes to the other activities)
@@ -257,18 +260,29 @@ class Loop:
             self._write_library()
             self.player.scenes = next((e.scenes for e in self.extensions if hasattr(e, "scenes")), [])
             st, fails = self.player.run_block(self.pool, deadline=self.deadline)
-            for t, lst in fails.items():
-                ex = self.explorers.get(t)
-                if ex is not None:
-                    ex.add_failures([ex.prim.cfg_from_view(v, c, pair) for v, c, pair, _ in lst],
-                                    [info for *_, info in lst])
+            self.add_failures([info for lst in fails.values() for *_, info in lst])
             competence = st["competence"]
+            if competence is None and st["calls"]:   # calls made but none predicted yet (no earlier fit): no
+                measured = False                     # measure, not a competence of 0 (play keeps its optimism)
         else:
             st, competence = next(e for e in self.extensions if name in e.activities(self)).run(self, name)
-        self.arbiter.update(name, competence)
+        if measured:                                 # (None: nothing to do for now, set aside until the sleep)
+            self.arbiter.update(name, competence)
         st.update(activity=name, wall_s=round(time.time() - t0, 2),
                   competence=None if competence is None else round(float(competence), 4))
         return st
+
+    def add_failures(self, starts: list) -> None:
+        """Failed calls' starts (play's, or the dream's: ``start`` dicts of bep.play.play.call_and_record) become
+        start states of their schema's exploration."""
+        by: dict = {}
+        for s in starts:
+            if not s["ok"]:
+                by.setdefault(s["primitive"], []).append(s)
+        for t, lst in by.items():
+            ex = self.explorers.get(t)
+            if ex is not None:
+                ex.add_failures([ex.prim.cfg_from_view(s["view"], s["ctrl"], s["pair"]) for s in lst], lst)
 
     def _write_library(self) -> None:
         """The files load_library reads are current (archives and metrics are saved by the explorers); written
@@ -341,6 +355,12 @@ class Loop:
         for ext in self.extensions:
             if hasattr(ext, "snapshot"):
                 ext.snapshot(self, snap)
+        if LOOP["snapshots"] > 0:                   # bounded disk: the latest snapshots only
+            for k in range(self.epoch - LOOP["snapshots"], -1, -1):
+                old = self.out / f"epoch_{k}"
+                if not old.exists():
+                    break
+                shutil.rmtree(old)
 
     def close(self) -> None:
         self.pool.close()

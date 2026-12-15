@@ -160,8 +160,9 @@ reached (a dopamine burst), and a barrier against unwanted contacts (a withdrawa
 `EXEC['cost_terms']` (environment variable `BEP_COST_TERMS`).
 
 <p align="center">
-  <img src="assets/readme/tower_robot.gif" alt="tower on the arm"><br>
-  <sub><i>Figure 12. The learned schemas composed into a tower, executed on the full arm.</i></sub>
+  <img src="assets/readme/tower_seed0.gif" alt="tower, seed 0" width="480">
+  <img src="assets/readme/tower_seed1.gif" alt="tower, seed 1" width="480"><br>
+  <sub><i>Figure 12. Two towers after 3 epochs of learning, in real time: seed 0 (21.3 s) and seed 1 (22.9 s).</i></sub>
 </p>
 
 ## Run

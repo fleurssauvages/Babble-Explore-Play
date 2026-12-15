@@ -159,8 +159,10 @@ class Engine:
         if self.current is not cost or self.ver != ver:
             self.f.set_spec(cost.native_spec)
             self.current, self.ver = cost, ver
-        return self.f.evaluate(int(model._address), np.ascontiguousarray(x0, float),
-                               np.ascontiguousarray(controls, float), int(substeps), bool(mocap))
+        out = self.f.evaluate(int(model._address), np.ascontiguousarray(x0, float),
+                              np.ascontiguousarray(controls, float), int(substeps), bool(mocap))
+        cost.last_goal = np.asarray(self.f.last_goal())     # the goal reward each rollout earned (share)
+        return out
 
 
 def engine(threads: int) -> Engine:
@@ -203,9 +205,16 @@ def attach(cost):
         spec.update(barrier_d=np.asarray(cost.barrier_d, np.int32),
                     barrier_t=np.asarray(cost.barrier_t, np.int32),
                     barrier_sigma_table=float(EXEC["barrier_sigma_table"]),
-                    barrier_sigma=float(EXEC["barrier_sigma"]))
+                    barrier_sigma=float(EXEC["barrier_sigma"]), barrier_tau=float(EXEC["barrier_tau"]),
+                    barrier_dt=float(cost.dt),
+                    pmax0=float(EXEC["terminal_weight"] * cost.field.cap),           # PrimitiveCost.phi_max
+                    pmaxH=float(cost.dt * EXEC["phi_weight"] * cost.field.cap))
         spec.update(barrier_w=float(EXEC["barrier_weight"]),
                     goal_reward=float(EXEC["goal_reward"]))
+        if cost.goals is not None:                     # PrimitiveCost.goal_weight
+            G, w_open, scale = cost.goals
+            spec.update(goals=np.ascontiguousarray(G, float).ravel(), goal_w_open=float(w_open),
+                        goal_scale=float(scale))
         if getattr(cost, "terms", None) is not None:     # only the listed terms (PrimitiveCost._terms_cost)
             _terms(spec, cost, env, Rall)
     elif name == "LocalTargetCost":                   # reverse Go-Explore validation toward a node

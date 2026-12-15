@@ -290,7 +290,10 @@ class QMap:
         if not names:
             return {"fitted": False}
         held = {n: (data[n]["Zh"], data[n]["Lh"]) for n in names}   # held-out nodes (schema_data)
-        new_schema = any(n not in self.goals for n in names)     # a schema the map has not learned yet: a full fit
+        def learned(n) -> bool:                           # by name, or under another name (a renamed schema keeps
+            G = np.asarray(data[n]["G"])                  # its goal states: no full fit for a rename)
+            return n in self.goals or any(np.shape(g) == G.shape and np.allclose(g, G) for g in self.goals.values())
+        new_schema = not all(learned(n) for n in names)  # a schema the map has not learned yet: a full fit
         if not self.fitted or new_schema:                 # the inputs' scale, over every schema it now learns
             X = feat(np.concatenate([data[n]["Z"] for n in names]))
             self.net.mu = torch.tensor(X.mean(0), dtype=torch.float32)
@@ -562,10 +565,12 @@ def install_native() -> None:
 
 
 def wrap_library(lib: dict, qmap: QMap) -> dict:
-    """Every schema the map is trusted for (it predicted time-to-goal better than the schema's own field on
-    held-out samples at the last sleep) gets a map field; the others keep their field."""
+    """Every schema the map has goal states for gets a map field (QMAP['use']: "all"), or only those it is trusted
+    for ("trusted": it predicted time-to-goal better than the schema's own field on held-out samples at the last
+    sleep); the others keep their field."""
+    use = set(qmap.goals) if QMAP["use"] == "all" else qmap.trusted
     for t, (prim, field, goals) in list(lib.items()):
-        if t in qmap.trusted and t in qmap.goals and not isinstance(field, NetField):
+        if t in use and t in qmap.goals and not isinstance(field, NetField):
             lib[t] = (prim, NetField(field, qmap, t), goals)
     return lib
 

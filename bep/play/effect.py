@@ -12,10 +12,17 @@ Everything below is fitted from the play log; no transition rule is written:
 * duration     E[t | ok, s, a]: ridge regression on the same features, kept within the durations of the
                successful calls it was fitted on (a linear fit extrapolates, e.g. to no time at all, in contexts
                play never met)
-* relations    for every possible instance (r, u, v) after the call:
-               P(holds after | it held before, roles(u, v), outcome) with
-               roles in {X, T, O(ther), E(hand)}: one smoothed table for
-               persistence and one for appearance, per outcome.
+* effect classes  relations whose effects in play cannot be told apart (the same persistence, appearance and
+               success statistics, per primitive, role pair and outcome) are one class (``effect_classes``):
+               success features and outcome contexts count classes, not geometric definitions, so data on one
+               face pair serves the others until they are shown to behave differently
+* outcomes     a call's joint effect, learned as an operator: the lifted change (relations made and broken, in
+               roles X, T, hand, table, O(ther)) of each recorded call is one outcome; P(outcome | outcome kind
+               ok/failed, context) by counts with back-off from the full lifted context (in effect classes) to
+               the hand and X only, to the pooled schema, to "nothing changes" (failure) / "its relation made"
+               (success).  A bystander whose relations with X, T or the hand change carries its other
+               changes along (e.g. a body resting on X falls onto the table); relations among bystanders the
+               call does not touch keep their truth value (frame)
 * poses        objects related by a relation follow their partner with the
                relation's median offset, learned in object units so it applies
                to any pair of shapes; X follows T on success; an object that
@@ -38,7 +45,6 @@ from scipy.special import expit
 
 from ..config import EXEC, HAND, PLAY, TABLE
 from ..world.objects import SPOT, kind_shape
-from ..world.relations import CC, HC
 
 
 # ------------------------------------------------------------------ success
@@ -94,25 +100,6 @@ def role(o: str, x: str, t) -> str:
     if isinstance(t, str) and o == t:
         return "T"
     return "O"
-
-
-def roles_of(inst, x: str, t, rels) -> tuple:
-    """The roles of an instance's two ends in a call.  An instance between bystanders (bodies other than X and
-    the target, or the table) refines each bystander by its own relations before the call, read in roles
-    (e.g. "O[r0(O,table)]": resting on the table, "O[g0(hand,O)]": held, "O[r0(O,O)]": on another
-    bystander): what a call does to a bystander depends on what it is doing, and a context never seen falls
-    back to the frame assumption (EffectModel.p_inst).  An instance with X, the target or the hand is the
-    call's own effect: plain roles."""
-    _, u, v = inst
-    ru, rv = role(u, x, t), role(v, x, t)
-    if ru not in ("O", "table") or rv not in ("O", "table", "-"):
-        return ru, rv
-
-    def refine(o, r):
-        if r != "O":
-            return r
-        return "O[" + ",".join(sorted({f"{q}({role(a, x, t)},{role(b, x, t)})" for (q, a, b) in rels if o in (a, b)})) + "]"
-    return refine(u, ru), refine(v, rv)
 
 
 def target_pos(t, poses, x=None) -> np.ndarray:
@@ -239,14 +226,27 @@ class EffectModel:
     def __init__(self, cc_names, hc_names, prim_rel: str, prior: float = 2.0, sc_names=(), prim_kind: str = "object-object"):
         self.cc, self.hc, self.prim_rel, self.prior = list(cc_names), list(hc_names), prim_rel, prior
         self.sc, self.prim_kind, self.parts = list(sc_names), prim_kind, []
+        self.set_classes({})
 
     @classmethod
-    def for_relations(cls, R, prim_rel: str) -> "EffectModel":
+    def for_relations(cls, R, prim_rel: str, classes: dict | None = None) -> "EffectModel":
         rel = prim_rel
         m = cls([r.name for r in R.cc], [r.name for r in R.hc], rel, sc_names=[r.name for r in R.sc],
                 prim_kind=R.get(rel).kind)
         m.keys = {r.name: r.key_hash() for r in R}
+        m.set_classes(classes or {})
         return m
+
+    def set_classes(self, classes: dict) -> None:
+        """The effect class of each relation (``effect_classes``; a relation without one is its own class)."""
+        self.classes = {q: classes.get(q, q) for q in self.cc + self.hc + self.sc}
+        self.cc_c = list(dict.fromkeys(self.classes[q] for q in self.cc))
+        self.hc_c = list(dict.fromkeys(self.classes[q] for q in self.hc))
+
+    def _feat(self, rels, poses, x, t, shapes) -> np.ndarray:
+        """features() with the relations read as their effect classes."""
+        rc = {(self.classes.get(q, q), u, v) for (q, u, v) in rels}
+        return features(rc, poses, x, t, self.cc_c, self.hc_c, shapes, self.sc)
 
     def known(self, r: dict) -> set:
         """The relations a record knew as they mean now: those it read (``relations``) with the same identity tag
@@ -278,23 +278,18 @@ class EffectModel:
         sw = np.array([float(r.get("weight", 1.0)) for r in ex])
         self._data = (X, y, t, sw)                                 # executed calls: refit when reality adds more
         self._fit_outcomes()
-        # relation dynamics tables: key (outcome, held_before, rel, role_u, role_v) -> [count_true, n]
-        tab = defaultdict(lambda: [0.0, 0.0])
+        # outcomes: (ok, back-off level, context) -> {lifted change: weight}
+        tab = defaultdict(lambda: defaultdict(float))
         offs = defaultdict(list)
         for r in recs:
             sh = record_shapes(r)
             before = {tuple(i) for i in r["before"]}
             after = {tuple(i) for i in r["after"]}
             tgt = r["target"]
-            known = self.known(r)
-            for inst in candidate_instances(r["objects"], self.cc, self.hc, self.sc, r.get("parts", [])):
-                q, u, v = inst
-                if q not in known:
-                    continue
-                key = (bool(r["success"]), inst in before, q, *roles_of(inst, r["x"], tgt, before))
-                w = float(r.get("weight", 1.0))
-                tab[key][0] += w * float(inst in after)
-                tab[key][1] += w
+            w = float(r.get("weight", 1.0))
+            sig = self._change(before, after, r["x"], tgt)
+            for level, key in enumerate(self._contexts(before, r["x"], tgt)):
+                tab[(bool(r["success"]), level, key)][sig] += w
             for (q, u, v) in after:
                 if q in self.cc and v != TABLE:
                     pu, pv = np.asarray(r["pose_after"][u]), np.asarray(r["pose_after"][v])
@@ -304,28 +299,102 @@ class EffectModel:
             elif r["success"] and not isinstance(tgt, str):
                 offs["spot"].append((np.asarray(r["pose_after"][r["x"]]) - target_pos(tgt, r["pose_after"]))
                                     / pair_scale(sh[r["x"]], SPOT))
-        self.table = {k: v for k, v in tab.items()}
-        # pooled rates used as smoothing priors
-        self.rate = {}
-        for held in (True, False):
-            for ok_ in (True, False):
-                s = [v for k, v in self.table.items() if k[1] == held and k[0] == ok_]
-                tot = np.sum(s, axis=0) if s else np.array([0.0, 0.0])
-                self.rate[(ok_, held)] = float((tot[0] + 0.5) / (tot[1] + 1.0))
+        self.outcomes = {k: dict(v) for k, v in tab.items()}
         self.offset = {k: np.median(np.array(v), axis=0) for k, v in offs.items() if len(v)}
         return self
 
-    def _feature_names(self) -> list[str]:
-        """The relation each leading (relational) feature column is about (features(): states, contacts, grasps)."""
-        return [s for s in self.sc for _ in range(3)] + [r for r in self.cc for _ in range(6)] + \
-            [g for g in self.hc for _ in range(2)]
+    # ---------------------------------------------------------------- outcomes (lifted operators)
+    @staticmethod
+    def _lift(inst, x, t) -> tuple:
+        q, u, v = inst
+        return (q, role(u, x, t), role(v, x, t))
+
+    def _change(self, before: set, after: set, x, t) -> tuple:
+        """A call's joint effect in roles: (made, broken).  The instances with X, T or the hand, and every change
+        of a bystander one of those touched (its other relations, e.g. with the table); the rest is the frame."""
+        core = ("X", "T", "hand")
+        changed = before ^ after
+        touched = {o for (q, u, v) in changed for o in (u, v)
+                   if role(o, x, t) == "O" and {role(u, x, t), role(v, x, t)} & set(core)}
+        keep = [i for i in changed if {role(i[1], x, t), role(i[2], x, t)} & set(core) or touched & {i[1], i[2]}]
+        return (frozenset(self._lift(i, x, t) for i in keep if i in after),
+                frozenset(self._lift(i, x, t) for i in keep if i in before))
+
+    def _contexts(self, rels, x, t) -> tuple:
+        """The back-off contexts of a call, finest first: the lifted relations around X, T and the hand (in effect
+        classes); those of X and the hand only; none (the schema pooled)."""
+        lit = {(self.classes.get(q, q), a, b) for (q, a, b) in (self._lift(i, x, t) for i in rels)
+               if {a, b} & {"X", "T", "hand"}}
+        return (frozenset(lit), frozenset(i for i in lit if "T" not in i[1:] and "O" not in i[1:]), frozenset())
+
+    def _default(self, x, t, ok: bool) -> tuple:
+        """The outcome without evidence: a failure changes nothing, a success makes the call's relation."""
+        made = made_instance(self.prim_kind, self.prim_rel, x, t) if ok else None
+        return (frozenset() if made is None else frozenset([self._lift(made, x, t)]), frozenset())
+
+    def outcome_dist(self, rels, x, t, ok: bool) -> list[tuple]:
+        """[(probability, (made, broken))] of the call's joint outcome given its kind (ok / failed), most likely
+        first: counts in the finest context, backed off to coarser ones (PLAY['effect_backoff']); outcomes that
+        cannot apply here (breaking a relation of X, T or the hand that does not hold, or making one that
+        already holds) are left out."""
+        rels = {tuple(i) for i in rels}
+        a = PLAY["effect_backoff"]
+        p = {self._default(x, t, ok): 1.0}
+        for level, key in reversed(list(enumerate(self._contexts(rels, x, t)))):
+            c = getattr(self, "outcomes", {}).get((bool(ok), level, key), {})
+            n = sum(c.values())
+            p = {s: (c.get(s, 0.0) + a * p.get(s, 0.0)) / (n + a) for s in set(c) | set(p)}
+        here = {self._lift(i, x, t) for i in rels}
+        fit = {s: v for s, v in p.items()
+               if all(l in here for l in s[1] if "O" not in l[1:]) and not any(l in here for l in s[0] if "O" not in l[1:])}
+        if not fit:
+            return [(1.0, self._default(x, t, ok))]
+        tot = sum(fit.values())
+        return sorted(((v / tot, s) for s, v in fit.items()), key=lambda e: (-e[0], str(e[1])))
+
+    def apply(self, rels, change: tuple, x, t) -> frozenset:
+        """The relation graph after a lifted change: X, T, the hand and the table ground directly; a bystander
+        role (O) matches every body other than X and T (a broken O relation: those it held for, which then take
+        on the change's made O relations)."""
+        made, broken = change
+        tb = t if isinstance(t, str) and t != "spot" else TABLE      # T: the target body, or the table under a spot
+
+        def ground(r, o=None):
+            return {"X": x, "T": tb, "hand": HAND, "table": TABLE, "-": "", "O": o}[r]
+        new, bound = set(map(tuple, rels)), set()
+        for (q, a, b) in broken:
+            if "O" in (a, b):
+                for (qq, u, v) in list(new):
+                    if qq == q and role(u, x, t) == a and role(v, x, t) == b:
+                        new.discard((qq, u, v))
+                        bound |= {o for o in (u, v) if role(o, x, t) == "O"}
+            else:
+                new.discard((q, ground(a), ground(b)))
+        for (q, a, b) in made:
+            if "O" in (a, b):
+                if a == b:
+                    continue
+                for o in bound:
+                    new.add((q, ground(a, o), ground(b, o)))
+            else:
+                new.add((q, ground(a), ground(b)))
+        return frozenset(new)
+
+    def _feature_names(self) -> list[list[str]]:
+        """The relations each leading (relational) feature column is about (features(): states, contacts and grasps,
+        a contact or grasp column covering its effect class's relations)."""
+        members = defaultdict(list)
+        for q, c in self.classes.items():
+            members[c].append(q)
+        return [[s] for s in self.sc for _ in range(3)] + [members[c] for c in self.cc_c for _ in range(6)] + \
+            [members[c] for c in self.hc_c for _ in range(2)]
 
     def _impute(self, X: np.ndarray, recs: list[dict]) -> np.ndarray:
         """Relational features of relations a record did not know yet: the mean over the records that knew them."""
         X = np.array(X, float)
         kn = [self.known(r) if "relations" in r else None for r in recs]
-        for j, q in enumerate(self._feature_names()):
-            known = np.array([k is None or q in k for k in kn])
+        for j, qs in enumerate(self._feature_names()):
+            known = np.array([k is None or all(q in k for q in qs) for k in kn])
             if known.any() and not known.all():
                 X[~known, j] = X[known, j].mean()
         return X
@@ -354,7 +423,7 @@ class EffectModel:
         """One real call (the model learns from real experience): appended with ``weight`` and the
         success / duration models refit, so the lesson carries over to every state with similar features
         (e.g. "placing a body that is not held fails")."""
-        f = features(rels, poses, x, t, self.cc, self.hc, self.shapes, self.sc)
+        f = self._feat(rels, poses, x, t, self.shapes)
         X, y, tt, sw = self._data
         X = f[None] if X is None or not len(X) else np.vstack([X, f])
         self._data = (X, np.r_[y, float(success)], np.r_[tt, float(duration)], np.r_[sw, float(weight)])
@@ -379,11 +448,10 @@ class EffectModel:
 
     def phi_now(self, rels, poses, x, t) -> np.ndarray:
         """Success-model input (the relational features) of a call from the given state, as a 1-row matrix."""
-        return features(rels, poses, x, t, self.cc, self.hc, self.shapes, self.sc)[None, :self.nrel]
+        return self._feat(rels, poses, x, t, self.shapes)[None, :self.nrel]
 
     def phi(self, r) -> np.ndarray:
-        return features({tuple(i) for i in r["before"]}, r["pose_before"], r["x"], r["target"], self.cc, self.hc,
-                        record_shapes(r), self.sc)
+        return self._feat({tuple(i) for i in r["before"]}, r["pose_before"], r["x"], r["target"], record_shapes(r))
 
     # ------------------------------------------------------------ predict
     @property
@@ -391,51 +459,22 @@ class EffectModel:
         """Number of leading relational features (roles of X and the target in the relations): success is
         predicted from these only, which transfer across numbers and layouts of bodies; geometry is left to
         the primitives' own fields (time, coverage)."""
-        return 3 * len(self.sc) + 6 * len(self.cc) + 2 * len(self.hc)
+        return 3 * len(self.sc) + 6 * len(self.cc_c) + 2 * len(self.hc_c)
 
     def p_ok(self, rels, poses, x, t) -> float:
-        f = features(rels, poses, x, t, self.cc, self.hc, self.shapes, self.sc)
+        f = self._feat(rels, poses, x, t, self.shapes)
         return float(self.success.predict(f[:self.nrel])[0])
 
     def time(self, rels, poses, x, t, ok: bool) -> float:
         if not ok or self.duration is None:
             return self.t_fail if not ok else self.t_mean
-        return float(np.clip(self.duration.predict(features(rels, poses, x, t, self.cc, self.hc, self.shapes, self.sc))[0],
+        return float(np.clip(self.duration.predict(self._feat(rels, poses, x, t, self.shapes))[0],
                              *self.t_range))
 
-    def p_inst(self, ok: bool, held: bool, q, ru, rv) -> float:
-        c, n = self.table.get((ok, held, q, ru, rv), (0.0, 0.0))
-        # prior (frame assumption): without evidence a relation keeps its truth value; observed data for
-        # this role combination overrides it.  This is what lets a model learned with two bodies be
-        # used with many (relations among the others, or of the target with a third body).  Not for a
-        # relation attached to the moved body X (a body resting on X while X is moved): without evidence
-        # whether it holds after the call is unknown (1/2), not kept
-        p0 = 0.5 if "X" in (ru, rv) and held else float(held)
-        return float((c + self.prior * p0) / (n + self.prior))
-
-    def predict_relations(self, rels, objects, x, t, ok: bool) -> dict:
-        """P(holds after) for every candidate instance, given the outcome."""
-        return {inst: self.p_inst(ok, inst in rels, inst[0], *roles_of(inst, x, t, rels))
-                for inst in candidate_instances(objects, self.cc, self.hc, self.sc, self.parts)}
-
     def most_likely(self, rels, objects, x, t, ok: bool) -> frozenset:
-        """The most likely relation graph after the call, given its outcome (instances with P > 1/2).  The
-        target relation and release are part of a successful call's definition. All grasp relations
-        of a single parallel gripper must refer to the same object."""
-        probabilities = self.predict_relations(rels, objects, x, t, ok)
-        after = {inst for inst, p in probabilities.items() if p > 0.5}
-        if ok:
-            made = made_instance(self.prim_kind, self.prim_rel, x, t)
-            if made is not None:
-                after.add(made)
-            if self.prim_kind == CC:
-                after = {i for i in after if i[0] not in self.hc or i[2] != x}
-        grips = [i for i in after if i[0] in self.hc]
-        if grips:
-            held = x if ok and self.prim_kind == HC else max(
-                grips, key=lambda i: (probabilities[i], i in rels, i))[2]
-            after.difference_update(i for i in grips if i[2] != held)
-        return frozenset(after)
+        """The most likely relation graph after the call, given its outcome kind (outcome_dist, applied).
+        ``objects``: unused (the outcomes are lifted; kept for the planner's interface)."""
+        return self.apply(rels, self.outcome_dist(rels, x, t, ok)[0][1], x, t)
 
     def update_poses(self, rels, new, poses, x, t, ok) -> dict:
         p = {k: np.asarray(v, float).copy() for k, v in poses.items()}
@@ -457,12 +496,6 @@ class EffectModel:
                 p[u] = np.array([p[u][0], p[u][1], self.shapes[u].half[2]])
         return p
 
-    def to_json(self) -> dict:
-        return {"p_success_base": self.p_success_base,
-                "table": {str(k): v for k, v in sorted(self.table.items(), key=lambda kv: str(kv[0]))},
-                "offset": {k: np.round(v, 4).tolist() for k, v in self.offset.items()},
-                "t_mean": self.t_mean, "t_fail": self.t_fail}
-
 
 # ------------------------------------------------------------------ evaluation
 
@@ -475,6 +508,62 @@ def record_shapes(r) -> dict:
 # the records a model is fitted on: play's executed calls, the robot's validation calls, and the dream's simulated
 # calls (bep.brain.mind); every record carries its "weight" (1 when absent)
 FIT_SOURCES = ("executed", "robot", "dreamed", "relabeled")
+
+
+def effect_classes(recs: list[dict], R) -> dict:
+    """Relations grouped by what they do, not by their geometry: relation -> effect class (a name joining its
+    members).  Each contact (and each grasp) relation gets statistics from play's records, per primitive, outcome
+    and role pair of its instances: how often an instance holds after the call (given whether it held before),
+    and how often a call succeeds with the instance holding before it.  Relations of a kind are merged
+    (agglomerative, closest first) while no statistic they share, with PLAY['effect_merge_n'] weight of calls
+    behind it on both sides, differs by more than PLAY['effect_merge_z'] standard errors: the same until shown
+    different, so a face pair play rarely met borrows the data of those it behaves like."""
+    z_max, n_min = PLAY["effect_merge_z"], PLAY["effect_merge_n"]
+    groups = [[r.name for r in R.cc], [r.name for r in R.hc]]
+    names = set(groups[0]) | set(groups[1])
+    stats = {q: defaultdict(lambda: np.zeros(2)) for q in names}
+    for r in recs:
+        if r.get("source", "executed") not in FIT_SOURCES:
+            continue
+        w, ok, x, t = float(r.get("weight", 1.0)), bool(r["success"]), r["x"], r["target"]
+        before, after = {tuple(i) for i in r["before"]}, {tuple(i) for i in r["after"]}
+        known = set(r.get("relations", names))
+        for (q, u, v) in candidate_instances(r["objects"], groups[0], groups[1]):
+            if q not in known:
+                continue
+            inst = (q, u, v)
+            ru, rv = role(u, x, t), role(v, x, t)
+            stats[q][(r["primitive"], ok, inst in before, ru, rv)] += (w * (inst in after), w)
+            if inst in before:
+                stats[q][(r["primitive"], "context", ru, rv)] += (w * ok, w)
+
+    def z(a, b) -> float:
+        out = 0.0
+        for k in set(a) & set(b):
+            (ca, na), (cb, nb) = a[k], b[k]
+            if na < n_min or nb < n_min:
+                continue
+            p = (ca + cb + 1.0) / (na + nb + 2.0)
+            se = np.sqrt(p * (1 - p) * (1.0 / na + 1.0 / nb))
+            out = max(out, abs((ca + 0.5) / (na + 1.0) - (cb + 0.5) / (nb + 1.0)) / se)
+        return out
+    out = {}
+    for group in groups:
+        cl = [([q], stats[q]) for q in sorted(group)]
+        while len(cl) > 1:
+            d, i, j = min((z(cl[i][1], cl[j][1]), i, j) for i in range(len(cl)) for j in range(i + 1, len(cl)))
+            if d > z_max:
+                break
+            merged = defaultdict(lambda: np.zeros(2))
+            for st in (cl[i][1], cl[j][1]):
+                for k, v in st.items():
+                    merged[k] += v
+            cl[i] = (cl[i][0] + cl[j][0], merged)
+            del cl[j]
+        for members, _ in cl:
+            for q in members:
+                out[q] = "+".join(sorted(members))
+    return out
 
 
 def load(path) -> list[dict]:

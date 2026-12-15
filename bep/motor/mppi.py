@@ -23,7 +23,7 @@ import mujoco
 import mujoco.rollout
 import numpy as np
 
-from ..config import HOG
+from ..config import EXEC, HOG
 from ..world.env import GRIPPER_MAX_WIDTH, StackEnv, ee_down_rot
 from .lbps import optimize_lbps_temperature
 from .spike_motor_pool import SpikeMotorPoolSampler
@@ -183,13 +183,23 @@ class BinaryGripper:
         return plans
 
     @staticmethod
-    def switch_cost(plans: np.ndarray, command: float) -> np.ndarray:
-        """HOG['grip_switch_cost'] per change of the gripper along each sampled schedule (from the current command):
-        where the gripper does not matter (approaching, nothing between the fingers) keeping it is strictly
-        cheaper, so it is not switched at random; a switch the goal reward pays for still wins."""
+    def switch_cost(plans: np.ndarray, command: float, unit: float | None = None) -> np.ndarray:
+        """``unit`` per change of the gripper along each sampled schedule (from the current command; None:
+        HOG['grip_switch_cost']): where the gripper does not matter (approaching, nothing between the fingers)
+        keeping it is strictly cheaper, so it is not switched at random; a switch the goal reward pays for still
+        wins."""
         open_now = command >= 127.5
         n_switch = (plans[:, 0] != open_now).astype(float) + (plans[:, 1:] != plans[:, :-1]).sum(axis=1)
-        return HOG["grip_switch_cost"] * n_switch
+        return (HOG["grip_switch_cost"] if unit is None else unit) * n_switch
+
+    @staticmethod
+    def switch_cost_unrewarded(plans, command, cost_fn, horizon: int) -> np.ndarray:
+        """switch_cost, charged only to the rollouts the goal reward was not given in (cost_fn.last_goal, from its
+        last evaluation; every rollout without it): a switch on the way to the goal is free, a gratuitous one
+        pays."""
+        c = BinaryGripper.switch_cost(plans, command, switch_unit(cost_fn, horizon))
+        g = getattr(cost_fn, "last_goal", None)
+        return c if g is None or len(g) != len(c) else c * (np.asarray(g) <= 0.0)
 
     def select(self, plans: np.ndarray, weights: np.ndarray, command: float) -> tuple[bool, np.ndarray]:
         """Choose the first command by posterior mass, then average motion conditional on it."""
@@ -201,6 +211,13 @@ class BinaryGripper:
         best = plans[np.argmax(conditional)]
         self.plan = np.r_[best[1:], best[-1]]
         return open_next, conditional
+
+
+def switch_unit(cost_fn, horizon: int) -> float | None:
+    """The cost of one gripper change for a cost with Phi's scale (PrimitiveCost.phi_max): EXEC['grip_switch'] of
+    it; None (the fixed HOG['grip_switch_cost']) for the others."""
+    pm = getattr(cost_fn, "phi_max", None)
+    return None if pm is None else float(EXEC["grip_switch"] * pm(horizon))
 
 
 class SpikeMPPI:
@@ -375,7 +392,7 @@ class SpikeMPPI:
                 sens = self._sens_out[:, self.rsub - 1::self.rsub].copy()   # after each control step
                 costs = np.asarray(cost_fn(sens), dtype=float)
         costs = costs + cfg.effort_weight * np.sum((V / self.vmax) ** 2, axis=(1, 2))
-        costs = costs + self.gripper.switch_cost(grip_plans, command)
+        costs = costs + self.gripper.switch_cost_unrewarded(grip_plans, command, cost_fn, h)
         costs = np.where(np.isfinite(costs), costs, np.inf)
 
         lb = optimize_lbps_temperature(costs, delta=cfg.lbps_delta, fallback_temperature=1.0)

@@ -5,7 +5,8 @@ executor; its records (mind.jsonl) are tagged by source ("dreamed", "relabeled")
 calls (MIND['weight']) in every model fit: the effect models, the preconditions and their splits.  Competences
 and held-out checks use executed calls only.
 
-* Replay: play's calls of the epoch are replayed from their recorded start states (failed and successful ones,
+* Replay: play's executed calls are replayed from their recorded start states, each at most once, drawn from the
+  whole history by recency and by how much their outcome surprised the success model (failed and successful ones,
   MIND["dream_fail_share"]):
   * counterfactuals: other calls from the same start (another primitive, body, target);
   * hindsight: a call that missed its goal but made another relation of X counts as a success of the primitive
@@ -15,8 +16,10 @@ and held-out checks use executed calls only.
   layout are put in relation with each other at those poses.  A support is never moved once something rests on
   it, so the instances compose into stacks and rows.  A scene is kept only if, after settling, every composed
   instance holds with every body at rest.
-* The dream's states, its composed scenes and the starts it replayed (dream_states.pkl), are the scene starts of
-  babble (bep.learn.Loop.schema_bases) and of exploration (its start states, bep.explore).
+* The dream's states, its composed scenes, the starts it replayed and where its calls ended at rest
+  (dream_states.pkl), are the scene starts of babble (bep.learn.Loop.schema_bases) and of exploration (its start
+  states, bep.explore); a dreamed call that failed hands its start to its schema's exploration, as a failed play
+  call does (bep.learn.Loop.add_failures).
 """
 from __future__ import annotations
 
@@ -154,7 +157,7 @@ def dream_state(task: dict) -> dict:
     env, R, lib, _ = _library(task["run"], task["version"], task["scene"])
     rng = np.random.default_rng(task["seed"])
     rec = task["rec"]
-    out = {"recs": [], "poses": {}}
+    out = {"recs": [], "poses": {}, "fails": [], "ends": []}
 
     def remember():
         for q, lst in memory_poses(env, R).items():
@@ -200,8 +203,12 @@ def dream_state(task: dict) -> dict:
     for i in rng.permutation(len(cands))[:MIND["dream_alternatives"]]:
         t, x, target = cands[int(i)]
         _restore(env, rec["state0"], rec["ctrl0"])
-        r, _ = call_and_record(env, R, lib, t, x, target)
+        r, start = call_and_record(env, R, lib, t, x, target)
         out["recs"].append(_tag(r, "dreamed", **origin))
+        if not start["ok"]:                       # where a dreamed call failed: a start for its schema's exploration
+            out["fails"].append(start)
+        if _at_rest(env):                         # where it ended: a new context for babble and exploration
+            out["ends"].append({"state": env.get_state(), "ctrl": env.data.ctrl.copy()})
         remember()
     return out
 
@@ -222,17 +229,51 @@ def compose_task(task: dict) -> dict:
 
 # ------------------------------------------------------------------ the loop extensions
 class DreamExtension:
-    """Sleep: replay the epoch's calls (counterfactuals, hindsight), recombine remembered scenes; the records
+    """Sleep: replay remembered calls (counterfactuals, hindsight), recombine remembered scenes; the records
     join the fits of this sleep (it runs before the schemas' extension)."""
 
     def __init__(self):
         self.scenes: list = []
         self.replayed: list = []               # the start states the dreams replayed (play's executed calls)
+        self.ends: list = []                   # where dreamed calls ended (at rest)
 
     def pool(self) -> list:
         """The dream's states: its composed scenes and the starts it replayed (babble's and exploration's scene
         starts)."""
-        return [{"state": sc["state"], "ctrl": sc["ctrl"]} for sc in self.scenes] + list(self.replayed)
+        return [{"state": sc["state"], "ctrl": sc["ctrl"]} for sc in self.scenes] + list(self.replayed) + list(self.ends)
+
+    @staticmethod
+    def _pick(loop, rng, n: int) -> list:
+        """The executed calls to replay, from the whole history (not only this epoch's: an epoch without play
+        still dreams), each at most once: drawn in proportion to recency (MIND['dream_half_life'] epochs) times
+        how much its outcome surprised the current success model (-log p of what happened), failures and
+        successes in MIND['dream_fail_share'] (a dream of failures only would teach a world of failure contexts)."""
+        from ..world.relations import RelationSet
+        done = {tuple(r["dream_of"]) for r in loop.player.mind if r.get("dream_of")}
+        cands = [r for r in loop.player.history if "state0" in r and r.get("source", "executed") == "executed"
+                 and (r.get("epoch"), r.get("episode"), r.get("step")) not in done]
+        if not cands:
+            return []
+        R = RelationSet.load(loop.out / "relations")
+        models = loop.player.models(R, [p["target"] for p in loop.prims])
+        w = np.empty(len(cands))
+        for i, r in enumerate(cands):
+            m = models.get(r["primitive"])
+            p = 0.5 if m is None else float(np.clip(m.success.predict(m.phi(r)[:m.nrel])[0], 1e-3, 1 - 1e-3))
+            age = max(0, loop.epoch - int(r.get("epoch") or 0))
+            w[i] = 0.5 ** (age / MIND["dream_half_life"]) * -np.log(p if r["success"] else 1.0 - p)
+        fails = [i for i, r in enumerate(cands) if not r["success"]]
+        oks = [i for i, r in enumerate(cands) if r["success"]]
+
+        def draw(idx, k):
+            if not idx or k <= 0:
+                return []
+            pw = w[idx] / w[idx].sum()
+            return [idx[j] for j in rng.choice(len(idx), size=min(k, len(idx)), replace=False, p=pw)]
+        got = draw(fails, int(round(MIND["dream_fail_share"] * n)))
+        got += draw(oks, n - len(got))
+        got += draw([i for i in fails if i not in got], n - len(got))      # too few successes: more failures
+        return [cands[i] for i in got]
 
     def sleep(self, loop) -> dict:
         import json
@@ -245,16 +286,8 @@ class DreamExtension:
         if not (loop.out / "primitives.json").exists() or not json.loads((loop.out / "primitives.json").read_text()):
             return {}
         epoch = loop.epoch
-        recent = [r for r in loop.player.history if r.get("epoch") == epoch and "state0" in r
-                  and r.get("source", "executed") == "executed"]
         rng = np.random.default_rng(task_seed(loop.seed + 13, epoch))
-        fails = [r for r in recent if not r["success"]]
-        oks = [r for r in recent if r["success"]]
-        n = MIND["dream_states"] * loop.pool.n
-        nf = min(len(fails), int(round(MIND["dream_fail_share"] * n)))   # failures and successes alike (a dream
-        pick = [fails[i] for i in rng.permutation(len(fails))[:nf]]       # of failures only would teach a world
-        pick += [oks[i] for i in rng.permutation(len(oks))[:n - len(pick)]]   # of failure contexts)
-        pick += [fails[i] for i in rng.permutation(len(fails))[nf:nf + max(0, n - len(pick))]]
+        pick = self._pick(loop, rng, MIND["dream_states"] * loop.pool.n)
         if not pick:
             return {"dream": {"replayed": 0}}
         version = library_version(loop.out)
@@ -266,6 +299,9 @@ class DreamExtension:
         for r in recs:
             r["epoch"] = epoch
         loop.player.add_mind(recs)
+        fails = [s for o in outs for s in o["fails"]]
+        loop.add_failures(fails)                  # dreamed failures: exploration starts, as play's are
+        self.ends = (self.ends + [e for o in outs for e in o["ends"]])[-MIND["scenes_cap"]:]
         # recombination: scenes from the remembered relative poses (babble's and exploration's starts)
         poses: dict = {}
         for o in outs:
@@ -290,8 +326,9 @@ class DreamExtension:
             c = by.setdefault(r["source"], [0, 0])
             c[0] += bool(r["success"])
             c[1] += 1
-        return {"dream": {"replayed": len(pick), "failed_replayed": min(len(fails), n),
+        return {"dream": {"replayed": len(pick), "failed_replayed": sum(not r["success"] for r in pick),
                           "records": {k: f"{a}/{b}" for k, (a, b) in by.items()},
+                          "failure_starts": len(fails), "ends_kept": len(self.ends),
                           "scenes": len(scenes), "scenes_kept": len(self.scenes)}}
 
     def activities(self, loop) -> list:

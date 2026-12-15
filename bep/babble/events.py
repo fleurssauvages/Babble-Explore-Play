@@ -376,16 +376,31 @@ class Events:
         return len(self.rows.get("key", []))
 
     def trim(self, max_probes: int) -> None:
-        """Keep the most recent ``max_probes`` probes (and their rows and views): memory over long runs."""
-        if len(self.recs) <= max_probes:
+        """Keep ``max_probes`` probes (and their rows and views): memory over long runs.  The most recent half
+        stays as it is; of the older probes, those whose events are rarest in the store are kept (a probe's
+        value: the mean over its rows of 1 / the count of the row's event key), so a rare event is not forgotten as fast as a common one
+        (a reservoir stratified by event)."""
+        n = len(self.recs)
+        if n <= max_probes:
             return
-        cut = len(self.recs) - max_probes
-        old = self.rows
-        keep = dict.__getitem__(old, "uid") >= cut
-        self.rows = rows = old.select(keep)
+        uid = dict.__getitem__(self.rows, "uid").astype(np.int64)
+        keys = np.array([str(k) for k in self.rows["key"]])     # (a command with no event: key None)
+        _, inv, cnt = np.unique(keys, return_inverse=True, return_counts=True)
+        value, size = np.zeros(n), np.zeros(n)
+        np.add.at(value, uid, 1.0 / cnt[inv])
+        np.add.at(size, uid, 1.0)
+        value /= np.maximum(size, 1.0)                       # per row kept: memory is rows, not probes
+        recent = max_probes // 2
+        old = np.arange(n - recent)
+        best = old[np.lexsort((old, -value[old]))][:max_probes - recent]      # rarest first, then the latest
+        kept = np.zeros(n, bool)
+        kept[best] = True
+        kept[n - recent:] = True
+        newid = np.cumsum(kept) - 1
+        self.rows = rows = self.rows.select(kept[uid])
         _repack_views(rows)                                  # only the views the kept rows index
-        dict.__setitem__(rows, "uid", (dict.__getitem__(rows, "uid") - cut).astype(COLUMN_DTYPES["uid"]))
-        self.recs = self.recs[cut:]
+        dict.__setitem__(rows, "uid", newid[dict.__getitem__(rows, "uid").astype(np.int64)].astype(COLUMN_DTYPES["uid"]))
+        self.recs = [r for k, r in enumerate(self.recs) if kept[k]]
         for k, r in enumerate(self.recs):
             r["uid"] = k
         if getattr(self, "_seen", None) is not None:

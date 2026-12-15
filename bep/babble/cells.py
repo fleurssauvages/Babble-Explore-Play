@@ -85,12 +85,18 @@ class Cells:
 
     def forget(self) -> None:
         """States for at most BABBLE['cells_max'] cells: the most seen cells (the least likely returns) give
-        theirs up."""
+        theirs up.  The counts and bandits stay for at most 4 x cells_max cells: beyond it, cells without stored
+        states and with the fewest visits are forgotten (a cell forgotten and met again counts as new)."""
         extra = len(self.states) - BABBLE["cells_max"]
-        if extra <= 0:
-            return
-        for c in sorted(self.states, key=lambda c: (-self.seen[c], c))[:extra]:
-            del self.states[c]
+        if extra > 0:
+            for c in sorted(self.states, key=lambda c: (-self.seen[c], c))[:extra]:
+                del self.states[c]
+        extra = len(self.seen) - 4 * BABBLE["cells_max"]
+        if extra > 0:
+            for c in sorted((c for c in self.seen if c not in self.states), key=lambda c: (self.seen[c], c))[:extra]:
+                del self.seen[c]
+                self.stale.pop(c, None)
+                self.bandit.pop(c, None)
 
     def pick(self, rng, n: int) -> list[dict]:
         """n restarts: a cell by its count score, then one of its states."""

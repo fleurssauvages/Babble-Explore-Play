@@ -40,14 +40,20 @@ class WorldModel:
         self.keys = [a for a in actions if a[0] in models]
         self.homes = dict(homes or {})
         self.rng = np.random.default_rng(seed)
-        self.names = set(models) | {i[0] for i in goal.require | goal.forbid}
+        self.names = self._names(goal)
         self.real: dict = {}                      # (state, call) -> (successes, tries) in reality
         self.real_next: dict = {}                 # (state, call, success) -> {graph after: count} in reality
         self._cache: dict = {}
 
+    def _names(self, goal) -> set:
+        """The relations a state keeps: every relation the effect models read (their success features and tables
+        are fitted on all of them: one dropped here would read as absent while planning), and the goal's."""
+        rels = {q for m in self.models.values() for q in m.cc + m.hc + m.sc}
+        return set(self.models) | rels | {i[0] for i in goal.require | goal.forbid}
+
     def set_goal(self, goal) -> None:
         self.goal = goal
-        self.names = set(self.models) | {i[0] for i in goal.require | goal.forbid}
+        self.names = self._names(goal)
         self._cache.clear()
 
     def abstract(self, rels) -> frozenset:
