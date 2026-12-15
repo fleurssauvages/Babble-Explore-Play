@@ -58,10 +58,13 @@ def layout_of(order) -> tuple[dict, dict, int]:
 
 @dataclass
 class Spot:
-    """A virtual support on the table: placing X 'on' it puts X on the table there."""
+    """A virtual support on the table: placing X 'on' it puts X on the table there.  ``support``: the spot
+    stands for whatever X rests on, the table or another body (a hand-object primitive's reference: only whether
+    X is supported matters, ObjWorld.pair_view)."""
     x: float
     y: float
     yaw: float = 0.0
+    support: bool = False
 
     @property
     def name(self) -> str:

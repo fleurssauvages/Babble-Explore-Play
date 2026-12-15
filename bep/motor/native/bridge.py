@@ -1,7 +1,6 @@
 """Fused native rollouts: simulate and evaluate the primitives' costs in C++ (fused.cpp, next to this file).
 
-``attach(cost)`` gives a cost object (bep.motor.costs.PrimitiveCost, or LocalTargetCost used in
-exploration) a ``native`` evaluator; bep.motor.mppi.SpikeMPPI then calls it instead of mujoco.rollout +
+``attach(cost)`` gives a cost object (bep.motor.costs.PrimitiveCost) a ``native`` evaluator; bep.motor.mppi.SpikeMPPI then calls it instead of mujoco.rollout +
 the Python cost (SpikeMPPI attaches it on first use).  The C++ code mirrors the
 Python implementation term by term (identical costs to ~1e-15).  Set BEP_NATIVE=0 to disable.
 """
@@ -52,8 +51,17 @@ def enabled() -> bool:
 def _pair(env, x, target) -> dict:
     const, dst, src = env.pview_spec(x, target)
     slot, idx = env.support_spec(x, target)          # (ObjWorld.pair_view: OR-ed after the copies)
-    return {"const": const, "src": np.asarray(src, np.int32), "dst": np.asarray(dst, np.int32),
-            "or_dst": int(slot), "or_src": np.asarray(idx, np.int32)}
+    out = {"const": const, "src": np.asarray(src, np.int32), "dst": np.asarray(dst, np.int32),
+           "or_dst": int(slot), "or_src": np.asarray(idx, np.int32)}
+    if getattr(target, "support", False):            # a support spot (ObjWorld._support_contact)
+        from ...world.objects import VIEW_SLICES
+        sp = env.support_contacts(x)
+        out.update(sup_touch=np.asarray(sp["touch"], np.int32), sup_n=np.asarray(sp["n"], np.int32).ravel(),
+                   sup_d=np.asarray(sp["d"], np.int32), sup_dn=np.asarray(sp["dn"], np.int32).ravel(),
+                   sup_sign=np.asarray(sp["sign"], float), s_ab=int(VIEW_SLICES["A_B"][0]),
+                   s_abn=int(VIEW_SLICES["ABn"][0]), s_abd=int(VIEW_SLICES["ABd"][0]),
+                   s_abdn=int(VIEW_SLICES["ABdn"][0]))
+    return out
 
 
 def _relations(R) -> tuple[list, np.ndarray, np.ndarray]:
@@ -139,7 +147,7 @@ def _terms(spec, cost, env, Rall) -> None:
         if k.kind == SC:
             a, b = k.x, next(n for n in env.cubes if n != k.x)
         elif k.kind == HC:
-            a, b = k.y, Spot(0.0, 0.0, 0.0)
+            a, b = k.y, Spot(0.0, 0.0, 0.0, support=True)
         else:
             a, b = k.x, k.y
         keep_rel.append(names.index(k.r.name))
@@ -217,14 +225,6 @@ def attach(cost):
                         goal_scale=float(scale))
         if getattr(cost, "terms", None) is not None:     # only the listed terms (PrimitiveCost._terms_cost)
             _terms(spec, cost, env, Rall)
-    elif name == "LocalTargetCost":                   # reverse Go-Explore validation toward a node
-        from ...config import CONTROL_DT
-        spec = _base(cost.env, cost.prim, "A", "B")
-        spec.update(cost_type=1, wp_resid=int(cost.m == cost.prim.goal_mode),
-                    z_target=np.asarray(cost.z, float), W_dist=np.asarray(cost.prim.metric_of(cost.m), float),
-                    m_target=int(cost.m),
-                    mode_penalty=float(cost.mode_penalty), terminal=float(cost.terminal_weight),
-                    safety_w=EXEC["side_effect_weight"] * EXEC["phi_weight"] * CONTROL_DT)
     else:
         return cost
     cost.native_spec = spec

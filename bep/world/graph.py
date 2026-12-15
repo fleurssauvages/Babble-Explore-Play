@@ -47,8 +47,8 @@ def relation_graphs(env, R: RelationSet, sens_list) -> list[set[Inst]]:
     h = R.holds_all(views, VIEW_S)
     # hand-object relations: each body against a table spot under it, as exploration reads them (the pair view then
     # reads "X touches the table" as "X touches its support", the table or another body: ObjWorld.support_spec)
-    hviews = np.stack([env.pair_view(np.asarray(sens_list), x, Spot(0.0, 0.0, 0.0)) for x in objs],
-                      axis=1).reshape(-1, VIEW_DIM)
+    hviews = np.stack([env.pair_view(np.asarray(sens_list), x, Spot(0.0, 0.0, 0.0, support=True))
+                       for x in objs], axis=1).reshape(-1, VIEW_DIM)
     fh = hc_features(hviews, VIEW_S, rotation=False)
     hh = {r.name: r.holds_f(fh) for r in R.hc}
     first, kd = {}, getattr(env, "kinds", {})

@@ -211,7 +211,7 @@ def _library(run: str, version, spec_name: str):
         if env is None:
             env = CACHE["play_env"] = build_scene(SCENES[spec_name], "loopplay")
         R, lib = load_library(run, CACHE.setdefault("lib_parts", {}))
-        if (Path(run) / "qmap.npz").exists():                   # the schemas' Phi from the map where trusted
+        if (Path(run) / "qmap.npz").exists():                   # the schemas' Phi from the map
             from ..explore.qmap import QMap, wrap_library
             wrap_library(lib, QMap(Path(run) / "qmap.npz", inference=True))
         proto = {t: EffectModel.for_relations(R, t).set_shapes({n: env.shape(n) for n in env.cubes}, sorted(env.fixtures))
@@ -274,7 +274,7 @@ def _plausible(env, lib, proto, rels, poses, cands, rng):
         if not pre[t].fits(f):
             keep.append(c)
             continue
-        p, _ = pre[t].predict(f)
+        p = pre[t].predict(f)
         if p[0] >= PLAY["pre_filter"]:
             keep.append(c)
     return keep or cands

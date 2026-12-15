@@ -90,7 +90,7 @@ EXPLORE = dict(
     # resting flat or side by side, and a firm grip, stay)
     robust_trials=4, robust_tilt=0.15, robust_settle_s=0.5,
     chain_p=1.0,                     # a chained primitive starts where the earlier ones end (composition)
-    composed_p=0.25,                 # ... or (before that) from one of the dream's states (its composed scenes, the
+    composed_p=0.5,                  # ... or (before that) from one of the dream's states (its composed scenes, the
                                      # starts it replayed: bep.brain.mind), its bodies in random roles
     table_goal=True,                 # object-object relations that can hold with the table are also explored with the
     table_p=0.4,                     # table as Y, from X resting on another body (a share table_p of the starts)
@@ -124,7 +124,7 @@ FIELD = dict(
                            # controller never prefers an unexplored mode (e.g. dropping a carried body)
     metric="exploration",  # Phi's distances: "exploration" (the learned, clipped metric) or "rate" (1 / rates)
 )
-FIELD_LEARN = dict(        # the field exploration builds for itself (stop rule, executor tests)
+FIELD_LEARN = dict(        # the field exploration builds for itself (executor tests)
     kappa_quantile=0.1, compact=True, metric="rate",
 )
 
@@ -136,10 +136,9 @@ EXEC = dict(
                                      # (persistence: a watched relation is broken once it stayed broken hold_s, and
                                      # after a call the graph is read once it stayed the same hold_s ...)
     settle_max_s=1.0,                # ... or after this long at most (the commands held while the world settles)
-    recoveries=2,                    # floating hand: re-entries into the primitive's graph after a stall
+    recoveries=2,                    # task execution: re-entries into the primitive's graph after a stall
     stall_s=1.5, stall_rel=0.02,     # abort a call whose field value has not improved for stall_s seconds
-    roadmap=True,                    # execute by hops along the validated graph (else: descend the field)
-    hop_mode_penalty=0.05, hop_terminal=3.0,   # the hop cost = exploration's validation cost (LocalTargetCost)
+    hop_mode_penalty=0.05, hop_terminal=3.0,   # the cost of tracking a graph node after a stall (set_waypoint)
     hop_stall=3.0,                   # a hop not completed within hop_stall x (typical edge time + 0.5 s) stalls
     hop_join=2.0,                    # farther than this many typical hops from the graph: descend the field
     barrier_weight=0.5,              # the barrier at contact, per pair and control step, in units of Phi's largest term
@@ -222,7 +221,7 @@ PLAY = dict(
     chain_max=8,                     # executed calls chained per episode (each from where the previous ended)
     timeout_s=12.0,
     random_frac=0.3,                 # executed calls chosen uniformly; the rest where the models disagree most
-    scene_p=0.3,                     # episodes that start from a scene the dreams composed (bep.brain.mind), not a layout
+    scene_p=0.5,                     # episodes that start from a scene the dreams composed (bep.brain.mind), not a layout
     min_fit=10,                      # executed calls of a primitive before it has a success model
     effect_merge_z=2.5,              # effect classes: two relations stay apart once a statistic they share differs by this
                                      # many standard errors (bep.play.effect.effect_classes: the same until shown different)
@@ -248,7 +247,7 @@ MIND = dict(
     enabled=True,                    # learn --mind off: no dream
     weight=dict(dreamed=0.5, relabeled=0.5),    # a simulated call counts as this share of a real one
     cap=1500,                        # per primitive: the most recent simulated records fitted on (as PLAY['history_cap'])
-    compose_tries=12,                # compositions tried per scene before falling back to a random layout
+    compose_tries=12,                # compositions tried per scene before giving it up
     compose_settle_s=0.5,            # a composed scene must keep its relations, at rest, after this long
     dream_states=2,                  # remembered starts replayed per pool worker at each sleep
     dream_fail_share=0.5,            # ... this share of them failed calls' starts, the rest successful ones
@@ -278,13 +277,15 @@ BABBLE = dict(
     grip_s=0.3,                  # seconds a finger command acts
     settle_s=0.3,                # settle branch after each command
     release_s=0.25, retract=1.2, rest_s=0.4,   # end of a probe: open, withdraw (X lengths), rest
-    restart_p=0.5,               # share of probes restarting from an archived state: a cell's (rarely seen, or whose
-                                 # returns still lead to new cells) or a schema's
+    restart_p=0.5,               # share of probes restarting from an archived state: a dream's, a schema's or a
+                                 # cell's (rarely seen, or whose returns still lead to new cells)
+    dream_p=0.8,                 # share of the restarts from the dream's states (composed scenes, replayed starts:
+                                 # stacks to topple), once there are dreams
     cell_states=2,               # physical states kept per cell (reservoir over its visits)
     cells_max=5000,              # cells holding states at most (the most seen give theirs up): the archive's memory
     cell_clip=3,                 # cell positions are clipped to +- this many bins
     cell_open=(0.5, 1.1),        # cell: the gripper's opening relative to X's grasp width is cut here
-    schema_p=0.3,                # share of the restarts from states the schemas reached (once there are schemas)
+    schema_p=0.3,                # share of the other restarts from states the schemas reached (once there are schemas)
     block=512,                   # probes per babble block
     gate_novelty=0.05,           # below this novelty a babble block shrinks in proportion (time for explore)
     gate_min=0.25,               # ... to at least this share of a block
@@ -330,8 +331,6 @@ ARBITER = dict(
 
 # ------------------------------------------------------------------ sleep: the temporal-distance map (bep.explore.qmap)
 QMAP = dict(
-    use="all",                   # schemas whose Phi comes from the map: "all" it has goal states for, or "trusted" (it
-                                 # ranked time-to-goal better than the schema's own field on held-out nodes)
     hidden=128, embed=32,        # encoder 2 x hidden -> 2 x embed (symmetric and asymmetric parts, MRN head)
     ensemble=3,
     steps=900, warm_steps=500,   # Adam steps (first fit, warm-started refits)
@@ -339,10 +338,7 @@ QMAP = dict(
     goals=32,                    # goal states per schema kept for Phi (farthest-point subsample)
     tau=0.05,                    # soft minimum over goal states (seconds)
     traj_w=0.5,                  # weight of the trajectory upper bounds d(s_t, s_t') <= t' - t
-    hind_w=0.0,                  # weight of hindsight targets d(s_t, s_t') = t' - t along a validated motion (0: off;
-                                 # tried on 2 seeds: no better held out)
-    hind_max=20000,              # hindsight pairs kept per schema (random subset)
-    spread_w=0.05,               # weight of pushing unrelated pairs apart (up to the label cap)
+    spread_w=0.05,               # weight of the triangle lower bounds d(s_i, s_j) >= L_i - L_j on random pairs
     threads=12,                  # torch threads at sleep (the pool's workers are idle then)
     compile=True,                # torch.compile the training step (falls back to eager when unavailable)
     uncertainty=1.0,             # Phi = mean + uncertainty * std over the ensemble (pessimism where the data is thin)

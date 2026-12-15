@@ -11,13 +11,14 @@ and held-out checks use executed calls only.
   * counterfactuals: other calls from the same start (another primitive, body, target);
   * hindsight: a call that missed its goal but made another relation of X counts as a success of the primitive
     making that relation, from the same start (its context read again for that primitive);
-  * consolidation: the records join the models' fits at this sleep (bep.play.schemas runs after the dream).
+  * consolidation: the records join the models' fits at this sleep (the dream is the first sleep extension: the
+    map and bep.play.schemas run after it).
 * Recombination: the relation instances of the remembered states give relative poses, and bodies of a random
   layout are put in relation with each other at those poses.  A support is never moved once something rests on
   it, so the instances compose into stacks and rows.  A scene is kept only if, after settling, every composed
   instance holds with every body at rest.
 * The dream's states, its composed scenes, the starts it replayed and where its calls ended at rest
-  (dream_states.pkl), are the scene starts of babble (bep.learn.Loop.schema_bases) and of exploration (its start
+  (dream_states.pkl; dream_replays.pkl keeps the starts and ends apart for a resume), are the scene starts of babble (bep.learn.Loop.schema_bases) and of exploration (its start
   states, bep.explore); a dreamed call that failed hands its start to its schema's exploration, as a failed play
   call does (bep.learn.Loop.add_failures).
 """
@@ -230,7 +231,7 @@ def compose_task(task: dict) -> dict:
 # ------------------------------------------------------------------ the loop extensions
 class DreamExtension:
     """Sleep: replay remembered calls (counterfactuals, hindsight), recombine remembered scenes; the records
-    join the fits of this sleep (it runs before the schemas' extension)."""
+    join the fits of this sleep (it runs first: before the map's and the schemas' extensions)."""
 
     def __init__(self):
         self.scenes: list = []
@@ -321,6 +322,8 @@ class DreamExtension:
                                           for r in pick])[-MIND["scenes_cap"]:]
         with open(loop.out / "dream_states.pkl", "wb") as f:
             pickle.dump(self.pool(), f)
+        with open(loop.out / "dream_replays.pkl", "wb") as f:       # the two lists apart, for a resume
+            pickle.dump({"replayed": self.replayed, "ends": self.ends}, f)
         by = {}
         for r in recs:
             c = by.setdefault(r["source"], [0, 0])
@@ -340,8 +343,9 @@ class DreamExtension:
         if p.exists():
             with open(p, "rb") as f:
                 self.scenes = pickle.load(f)
-        p = loop.out / "dream_states.pkl"
+        p = loop.out / "dream_replays.pkl"
         if p.exists():
             with open(p, "rb") as f:
-                self.replayed = pickle.load(f)[len(self.scenes):]
+                d = pickle.load(f)
+            self.replayed, self.ends = list(d["replayed"]), list(d["ends"])
 

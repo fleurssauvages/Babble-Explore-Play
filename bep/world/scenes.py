@@ -3,7 +3,7 @@
 Learning uses a scene's bodies and layouts only.  Tasks are physical goal *examples* (the bodies arranged as
 they should end up), built by bep.brain.tasks and read through the discovered relations at run time.
 
-    cubes4      four cubes             the learning scene (babble and play in the scene, explore on pairs);
+    cubes4      four cubes             the learning scene (babble, explore and play in the scene);
                                        tasks tower, arrange, restack
     cubes6      six cubes              tower, learned from cubes4 (bep.brain.solve --learned-from)
 """

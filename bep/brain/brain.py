@@ -3,10 +3,11 @@
 * Transitions are the original world model's (bep.brain.model.WorldModel: the effect models learned in play,
   corrected by real outcomes); the search over relation graphs prioritizes expected time with retries plus
   an estimate of the time still needed: the learned cost of each unmet goal literal (bep.brain.heuristic) or, without
-  it, a penalty per unmet literal. It stops at the first state that satisfies the goal's literals
-  (required and forbidden relation instances, the hand let go), not at the example's whole snapshot.
-* The first call's continuous parameter (where on the table, for a placement on a table spot) is chosen
-  among BRAIN['spots'] clear spots by the schema's own Phi from the current state.
+  it, a penalty per unmet literal.  By default it is bidirectional (BRAIN['search']): forward from the state, and
+  backward from the goal through the schemas read as lifted operators (bep.brain.regression); the cheapest plan
+  found is returned.  The goal is the goal's literals (required and forbidden relation instances, the hand let
+  go), not the example's whole snapshot.
+* A placement on the table aims at the body's own spot on the table (bep.world.scenes: the home spots).
 * The first call's success probability blends the effect model with the schema's precondition network
   (bep.play.schemas), whose inputs include the current contact flags, Phi and the distance to the schema's
   graph.
@@ -30,14 +31,6 @@ from ..brain.model import WorldModel, name
 from ..config import BRAIN, HAND
 
 HABITS: dict = {}
-_HABITS_KEY: list = [None]
-
-
-def reset_habits(key) -> None:
-    """Forget the habits when the library they were formed with changes (``key``: its version)."""
-    if _HABITS_KEY[0] != key:
-        HABITS.clear()
-        _HABITS_KEY[0] = key
 
 
 class LoopWorldModel(WorldModel):
@@ -283,7 +276,7 @@ class LoopBrain:
         f = features(self.model.models[t], rec)[None]
         if not self.pre[t].fits(f):
             return
-        p_net, _ = self.pre[t].predict(f)
+        p_net = self.pre[t].predict(f)
         self.model.p_pre[(s0, key)] = float(p_net[0])
         self.model._cache.pop((s0, key), None)
 

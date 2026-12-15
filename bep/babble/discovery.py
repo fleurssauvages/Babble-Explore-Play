@@ -29,7 +29,9 @@ def scene_info(scene: str) -> dict:
 def babble_block(pool, ev: Events, rng, seed: int, n: int | None = None, schema_bases=None,
                  table_dir: Path | None = None, deadline: float | None = None) -> dict:
     """One block of probes; returns its statistics (novelty: share of its events with rarely seen keys).
-    ``schema_bases(k)``: k states the schemas reached, a share BABBLE['schema_p'] of the restarts start there.
+    ``schema_bases(k, dream)``: k restart states: a share BABBLE['dream_p'] of the restarts start from the dream's
+    states (dream=True), a share BABBLE['schema_p'] of the others from states the schemas reached, the rest from
+    the cell archive (shares with nothing to draw from fall to the next).
     ``table_dir``: where the cell archive's bandit table is written for the workers (None: commands drawn from
     the prior only).  ``deadline``: the time.time() at which the workers stop starting probes (each still makes
     its chunk's first)."""
@@ -39,8 +41,10 @@ def babble_block(pool, ev: Events, rng, seed: int, n: int | None = None, schema_
     ids = list(range(first, first + n))
     restart = [rng.random() < BABBLE["restart_p"] for _ in ids] if len(ev) else [False] * n
     k = sum(restart)
-    from_schemas = schema_bases(int(round(BABBLE["schema_p"] * k))) if schema_bases is not None else []
-    bases = from_schemas + ev.cells.pick(rng, k - len(from_schemas))
+    from_dream = schema_bases(int(round(BABBLE["dream_p"] * k)), dream=True) if schema_bases is not None else []
+    from_schemas = (schema_bases(int(round(BABBLE["schema_p"] * (k - len(from_dream)))))
+                    if schema_bases is not None else [])
+    bases = from_dream + from_schemas + ev.cells.pick(rng, k - len(from_dream) - len(from_schemas))
     rng.shuffle(bases)
     it = iter(bases)
     table = None

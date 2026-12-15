@@ -18,7 +18,6 @@ from ..world.objects import is_fixture
 from ..world.relations import CC, HC, SC, RelationSet
 from ..world.scenes import home_spots
 from .archive import Archive
-from .field import ModeField
 from ..babble.select import primitive_relations
 from .primitive import DiscoveredPrimitive, load_end_states
 

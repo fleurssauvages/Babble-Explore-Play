@@ -43,11 +43,33 @@ struct Pair {                                  // a pair view: constants + senso
   std::vector<int> src, dst;
   int or_dst = -1;                             // + sensors OR-ed into one slot (ObjWorld.support_spec)
   std::vector<int> or_src;
+  // a support spot (ObjWorld._support_contact): where X touches no table, the contact of the body X rests on
+  // (touching, its X-to-body normal pointing down, the most downward one) fills the X-Y contact slots
+  std::vector<int> sup_touch, sup_n, sup_d, sup_dn;   // per other body (sup_n, sup_dn: 3 indices each)
+  std::vector<double> sup_sign;
+  int s_ab = -1, s_abn = -1, s_abd = -1, s_abdn = -1;  // view slots: A_B, ABn (3), ABd, ABdn (3)
   void view(const double* sens, double* v) const {
     std::copy(konst.begin(), konst.end(), v);
     for (size_t i = 0; i < src.size(); ++i) v[dst[i]] = sens[src[i]];
     if (or_dst >= 0)
       for (int i : or_src) v[or_dst] = std::max(v[or_dst], sens[i]);
+    if (s_ab >= 0 && !(v[s_ab] > 0)) {
+      int best = -1;
+      double bz = INFINITY;
+      for (size_t j = 0; j < sup_touch.size(); ++j) {
+        double nz = sens[sup_n[3 * j + 2]] * sup_sign[j];
+        if (sens[sup_touch[j]] > 0 && nz < -0.5 && nz < bz) { bz = nz; best = int(j); }
+      }
+      if (best >= 0) {
+        const double sg = sup_sign[best];
+        v[s_ab] = sens[sup_touch[best]];
+        for (int k = 0; k < 3; ++k) {
+          v[s_abn + k] = sens[sup_n[3 * best + k]] * sg;
+          v[s_abdn + k] = sens[sup_dn[3 * best + k]] * sg;
+        }
+        v[s_abd] = sens[sup_d[best]];
+      }
+    }
   }
 };
 
@@ -615,6 +637,13 @@ static Pair make_pair(py::dict d) {
   Pair p;
   p.konst = vec(d["const"].cast<Arr>()); p.src = ivec(d["src"].cast<IArr>()); p.dst = ivec(d["dst"].cast<IArr>());
   if (d.contains("or_dst")) { p.or_dst = d["or_dst"].cast<int>(); p.or_src = ivec(d["or_src"].cast<IArr>()); }
+  if (d.contains("sup_touch")) {
+    p.sup_touch = ivec(d["sup_touch"].cast<IArr>()); p.sup_n = ivec(d["sup_n"].cast<IArr>());
+    p.sup_d = ivec(d["sup_d"].cast<IArr>()); p.sup_dn = ivec(d["sup_dn"].cast<IArr>());
+    p.sup_sign = vec(d["sup_sign"].cast<Arr>());
+    p.s_ab = d["s_ab"].cast<int>(); p.s_abn = d["s_abn"].cast<int>();
+    p.s_abd = d["s_abd"].cast<int>(); p.s_abdn = d["s_abdn"].cast<int>();
+  }
   return p;
 }
 

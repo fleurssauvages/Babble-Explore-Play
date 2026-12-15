@@ -223,8 +223,8 @@ class _Constant:
 
 
 class EffectModel:
-    def __init__(self, cc_names, hc_names, prim_rel: str, prior: float = 2.0, sc_names=(), prim_kind: str = "object-object"):
-        self.cc, self.hc, self.prim_rel, self.prior = list(cc_names), list(hc_names), prim_rel, prior
+    def __init__(self, cc_names, hc_names, prim_rel: str, sc_names=(), prim_kind: str = "object-object"):
+        self.cc, self.hc, self.prim_rel = list(cc_names), list(hc_names), prim_rel
         self.sc, self.prim_kind, self.parts = list(sc_names), prim_kind, []
         self.set_classes({})
 
@@ -577,11 +577,3 @@ def load(path) -> list[dict]:
         r.setdefault("relations", sorted(seen))
     return recs
 
-
-def known_under(recs: list[dict], names) -> list[dict]:
-    """The records made while every relation in ``names`` was known: in an older record a relation that did
-    not exist yet is absent from the facts, which would read as false.  All records when none qualifies (a
-    relation just discovered: its models start from what was seen before it)."""
-    need = set(names)
-    out = [r for r in recs if need <= set(r.get("relations", need))]
-    return out or recs

@@ -17,10 +17,10 @@ outcome -> repeat until the goal holds.  Success is scored with the shape-aware 
 example (ObjWorld.facts).
 
 The brain (bep.brain.brain) searches the relation graphs the effect models predict toward the goal's
-literals, chooses table spots by the schemas' Phi, blends the first call's success with the schema's learned
-precondition (bep.play.schemas, preconditions.npz); planning is symbolic (nothing is simulated before
-acting), and a failed call is learned from before planning again.  The schemas' fields use the cost-to-go map where
-it is trusted (bep.explore.qmap, qmap.npz of the learning directory), in Python and in the native rollouts.
+literals (a placement on the table aims at the body's own spot), blends the first call's success with the
+schema's learned precondition (bep.play.schemas, preconditions.npz); planning is symbolic (nothing is simulated
+before acting), and a failed call is learned from before planning again.  The schemas' fields use the cost-to-go
+map (bep.explore.qmap, qmap.npz of the learning directory), in Python and in the native rollouts.
 """
 from __future__ import annotations
 
@@ -58,8 +58,8 @@ def models_for(R, lib, play, env) -> dict:
 
 
 def load_learning(learning):
-    """The library of the learning directories, with the map's fields where it is trusted, and the schemas'
-    preconditions (one learning directory)."""
+    """The library of the learning directories, with the map's fields, and the schemas' preconditions (one
+    learning directory)."""
     R, lib = load_library(learning)
     pre = {}
     if len(learning) == 1:

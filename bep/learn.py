@@ -7,14 +7,15 @@ Epoch k:
   * activities, until LOOP['epoch_s'] of wall time: the arbiter (bep.arbiter) picks babble, explore of a
     schema or play by learning progress; the first epoch babbles until the event store
     yields schemas;
-  * sleep (between epochs only): the relations are re-read from every stored event (bep.babble.events), schemas
-    are created, split or merged (bep.play.schemas), the cost-to-go map is refit (bep.explore.qmap), the archives are remapped
-    to the new vocabulary, and the learning directory is snapshot in <out>/epoch_<k> (the format of the
-    tasks: bep.brain.solve --learning <out>/epoch_<k> runs them on it).
+  * sleep (between epochs only): the relations are re-read from every stored event (bep.babble.events) and the
+    archives remapped to the new vocabulary; then the dream (bep.brain.mind), the cost-to-go map's refit
+    (bep.explore.qmap), the schemas' preconditions, splits and merges (bep.play.schemas), the search's heuristic
+    and the event predictor; the learning directory is snapshot in <out>/epoch_<k> (the format of the tasks:
+    bep.brain.solve --learning <out>/epoch_<k> runs them on it).
 
 Loops closed inside an epoch: play's failed calls become exploration start states; babble restarts from
 states the schemas reached (their goal states) as well as from rare events.  Across sleeps: the dream's states
-(its composed scenes and replayed starts) are babble's and exploration's scene starts.
+(its composed scenes, replayed starts and end states) are babble's, exploration's and play's scene starts.
 """
 from __future__ import annotations
 
@@ -39,7 +40,8 @@ from .terminal import ProgressBar, ascii_bar
 from .world.relations import RelationSet
 
 SNAPSHOT = ("relations.json", "relations.npz", "relations_all.json", "relations_all.npz", "probes.npz",
-            "primitives.json", "learning.json", "play.jsonl", "mind.jsonl", "mind_scenes.pkl", "dream_states.pkl")
+            "primitives.json", "learning.json", "play.jsonl", "mind.jsonl", "mind_scenes.pkl", "dream_states.pkl",
+            "dream_replays.pkl")
 
 
 def epoch_summary(info: dict, elapsed: float) -> str:
@@ -124,7 +126,7 @@ class Loop:
         self.player = Player(self.out, scene, seed)
         self.n_blocks = 0
         self.deadline = None                # the current epoch's end (time.time()), set by run_epoch
-        self.extensions: list = []          # the map, dreams, schemas, heuristic, event predictor: sleep(loop) / ...
+        self.extensions: list = []          # dreams, the map, schemas, heuristic, event predictor: sleep(loop) / ...
         state = self.out / "loop_state.pkl"
         if state.exists():                  # resume a run (next epochs after the saved ones)
             with open(state, "rb") as f:
@@ -187,7 +189,8 @@ class Loop:
 
     def sleep(self) -> dict:
         """Between epochs: relations re-read from every event, schemas updated, archives remapped, then the
-        extensions' sleep (the map, schema splits and merges)."""
+        extensions' sleep in order (the dream, the map, schema preconditions, splits and merges, the heuristic,
+        the event predictor)."""
         t0 = time.time()
         old = self.R_all
         self.events.trim(BABBLE["max_probes"])
@@ -216,20 +219,26 @@ class Loop:
             acts += ext.activities(self)
         return acts
 
-    def schema_bases(self, n: int) -> list:
-        """Babble restarts from states the schemas reached (their goal states): practising from new skills; and
-        from the dream's states (its composed scenes and the starts it replayed: exploration's scene starts too).  A state explored in the scene is
-        restored as it is (pair None), one of a two-body world embedded."""
+    def schema_bases(self, n: int, dream: bool = False) -> list:
+        """n babble restart states: those the schemas reached (their goal states: practising from new skills), or
+        with ``dream`` the dream's states (its composed scenes and the starts it replayed: exploration's scene
+        starts too).  A state explored in the scene is restored as it is (pair None), one of a two-body world
+        embedded."""
         def pair_of(ex, nd):
             return None if ex.prim.scene is not None else ctx_pair(nd.B_pose)
+        if dream:
+            nodes = [(None, sc["state"], sc["ctrl"]) for ext in self.extensions if hasattr(ext, "pool")
+                     for sc in ext.pool()]
+            if not nodes or n <= 0:
+                return []
+            pick = self.rng.integers(len(nodes), size=n)
+            return [{"pair": nodes[i][0], "state": nodes[i][1], "ctrl": nodes[i][2]} for i in pick]
         nodes = [(pair_of(ex, nd), nd.state, nd.ctrl) for ex in self.explorers.values()
                  for nd in ex.archive.nodes if nd.goal and ex.prim.kind == "object-object"]
         nodes += [(pair_of(ex, nd), nd.state, nd.ctrl) for ex in self.explorers.values()
                   for nd in ex.archive.nodes if nd.goal and ex.prim.kind != "object-object"
                   and ctx_pair(nd.B_pose)[1] != "spot"]
-        nodes += [(None, sc["state"], sc["ctrl"]) for ext in self.extensions if hasattr(ext, "pool")
-                  for sc in ext.pool()]
-        if not nodes:
+        if not nodes or n <= 0:
             return []
         pick = self.rng.integers(len(nodes), size=n)
         return [{"pair": nodes[i][0], "state": nodes[i][1], "ctrl": nodes[i][2]} for i in pick]
@@ -367,9 +376,9 @@ class Loop:
 
 
 def make_loop(args) -> Loop:
-    """The loop with its sleep-time and activity extensions: the cost-to-go map, dreams (replays of the epoch's
-    calls, before the models are refit), the schemas' preconditions (splits and merges), the search's learned
-    heuristic, the event predictor (babble's competence)."""
+    """The loop with its sleep-time and activity extensions, in their order: dreams (replays of remembered calls,
+    before the models are refit), the cost-to-go map, the schemas' preconditions (splits and merges), the search's
+    learned heuristic, the event predictor (babble's competence)."""
     from .babble.predictor import PredictorExtension
     from .brain.mind import DreamExtension
     from .explore.qmap import MapExtension
@@ -380,7 +389,7 @@ def make_loop(args) -> Loop:
     from .brain.heuristic import HeuristicExtension
     schemas = SchemaExtension()
     schemas.load(loop)
-    loop.extensions += [MapExtension(), dream, schemas, HeuristicExtension(), PredictorExtension()]
+    loop.extensions += [dream, MapExtension(), schemas, HeuristicExtension(), PredictorExtension()]
     return loop
 
 

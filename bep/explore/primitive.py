@@ -337,7 +337,7 @@ class DiscoveredPrimitive:
             return target
         if x in getattr(env, "fixtures", {}):
             return base_spot(env, x)
-        return Spot(0.0, 0.0, 0.0)
+        return Spot(0.0, 0.0, 0.0, support=True)
 
     def accepts_spot(self, env, x: str) -> bool:
         """Whether this learned object relation can hold with the table as Y: its face of Y accepts the table's
@@ -715,7 +715,7 @@ class DiscoveredPrimitive:
         return top > 0.0 and p[2] - h[2] - top <= 0.01
 
     def _scene_start(self, rng, sc):
-        """A start from a scene (one of babble's restart states, bep.learn.Learner.schema_bases) with the hand at
+        """A start from a scene (one of babble's restart states, bep.learn.Loop.schema_bases) with the hand at
         home, its bodies in random roles: X and (object-object) the target drawn among the bodies of their kinds,
         moved into the roles A and B (relabel); None when no draw leaves the target relation unmet."""
         env = self.world()
@@ -744,7 +744,17 @@ class DiscoveredPrimitive:
             if bool(self.is_goal(rel)):
                 continue
             view = env.pair_view(env.sensors(), "A", self.reference(env))
-            return self.cfg_from_view(view, env.data.ctrl, self.kinds), env, rel["z"], rel["mode"]
+            cfg = self.cfg_from_view(view, env.data.ctrl, self.kinds)
+            # an exact restart (as _stacked_start): the scene itself, and the context its configuration was read
+            # in, so that realising the configuration again (the forward arm, a directed step toward it) puts the
+            # roles back where the scene has them (X resting on another body stays there).  The context is Y's
+            # frame, or for a virtual Y (hand-object) X's own: the configuration keeps only X's height over it.
+            from ..world.hog import _frame
+            p, yaw = _frame(env, "B" if two else "A")
+            ctx = self.sample_ctx(rng, self.kinds)
+            ctx[:3] = p[0], p[1], yaw
+            cfg.backdrop, cfg.ctx = (env.get_state(), env.data.ctrl.copy()), ctx
+            return cfg, env, rel["z"], rel["mode"]
         return None
 
     def _set_end_state(self, env, source_pair, state, ctrl) -> bool:

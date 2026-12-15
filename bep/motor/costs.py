@@ -1,23 +1,25 @@
-"""Spike-MPPI costs of the discovered primitives (all take rollout sensor data (N, H, ns)).
+"""Spike-MPPI cost of a schema call (rollout sensor data (N, H, ns)): ``PrimitiveCost``.
 
-* ``LocalTargetCost``: drive the pair's relational state to one graph node (validates a backward
-  proposal during exploration; the same cost tracks a node during execution by hops).
-* ``PrimitiveCost``: execute a primitive on roles (X, target) in a world with N bodies: target = a
-  body or a table ``Spot`` for object-object primitives, none for the others.  It is the primitive's
-  field cost (or the cost of the graph node being tracked) plus two generic side-effect terms:
-    keep        every relation that holds and does not involve X as subject; losing one costs as much as being
-                as far from the goal as the field can express (its cap),
-    leave alone every other free body: tilt (relative to the learned resting tilt) and speed.
+A call executes a primitive on roles (X, target) in a world with N bodies: target = a body or a table ``Spot``
+for object-object primitives, none for the others.  The terms are EXEC['cost_terms'] (environment variable
+BEP_COST_TERMS), by default phi, goal and barrier:
+    phi         the schema's Phi (the cost-to-go map's ensemble mean, or its field) at the rollout's last state,
+                weighted by EXEC['terminal_weight'] + dt x EXEC['phi_weight'] x H; that weight times the field's
+                cap is phi_max, the unit of the other terms.  After a stall, the distance to a graph node
+                replaces it (set_waypoint).
+    goal        a reward on rollout steps in which the learned relation holds at rest: goal_reward x phi_max x
+                the mean over steps, weighted by how near the rollout enters the goal to a validated (robust)
+                goal instance of the archive (goal_weight).
     barrier     per step, exp(-distance / sigma) between the hand or arm and every body but X (and the target
                 too unless the schema's validated paths touch it with the hand: hand_touches_target), and
                 between X and every body but its target; sigma grows with the pair's closing speed (a time to
-                contact, EXEC['barrier_tau']); exp(-height / sigma_table) of the hand's parts above the table.
-                A pair coming into contact during a rollout costs once phi_max (Phi's weight at the last state
-                times the field's cap); per step the barrier at contact costs barrier_weight x phi_max / H.
-    goal        a reward on rollout steps in which the learned relation holds at rest, in units of phi_max
-                (goal_reward x phi_max x the mean over steps), each step weighted by its nearness to a validated
-                (robust) goal instance of the archive (goal_weight).
-The barrier and the goal reward apply to either body (the native rollouts compute them too).
+                contact, EXEC['barrier_tau']); per step the barrier at contact costs barrier_weight x phi_max / H,
+                and a pair coming into contact during a rollout costs phi_max once.
+Optional terms: table (exp(-height / sigma_table) of the hand's parts above the table), keep (every relation
+that holds and does not involve X as subject, unless the schema's validated paths break it: free_patterns),
+and "full": the pessimistic Phi (the map's mean plus spread, with its out-of-range penalty) blended across mode
+edges, keep, leave alone (other bodies' tilt and speed, gated by EXEC['side_effects']), the table, the goal and the
+barrier.  The native rollouts (bep.motor.native) compute the same terms.
 """
 from __future__ import annotations
 
@@ -29,26 +31,6 @@ from ..config import CONTROL_DT, EXEC, HAND, TABLE
 from ..world.geometry import Spot, quat_to_mat
 from ..world.objects import VIEW_S, at_rest
 from ..world.relations import CC, HC, SC, Z_OPEN, cc_features, hc_features, pair_features, sc_features, tilt_of
-
-
-class LocalTargetCost:
-    """sum_t d(z_t, z_target) + mode mismatch + safety (+ terminal), on the pair view of a two-body world."""
-
-    def __init__(self, env, z_target: np.ndarray, mode_target: int, *, prim, mode_penalty: float = 0.05,
-                 terminal_weight: float = 3.0) -> None:
-        self.env, self.z, self.m, self.prim = env, np.asarray(z_target), int(mode_target), prim
-        self.mode_penalty, self.terminal_weight = mode_penalty, terminal_weight
-
-    def per_step(self, rel: dict) -> np.ndarray:
-        if self.m == self.prim.goal_mode:
-            d = self.prim.goal_gap(rel["z"], self.z)
-        else:
-            d = self.prim.distance(rel["z"], self.z, self.m)
-        return d + self.mode_penalty * (rel["mode"] != self.m) + self.prim.safety(rel)
-
-    def __call__(self, sens: np.ndarray) -> np.ndarray:
-        c = self.per_step(self.prim.rel(self.env, sens))
-        return c.sum(axis=1) + self.terminal_weight * c[:, -1]
 
 
 def _leave_alone(env, sens, names, rest_tilt, w):
@@ -231,7 +213,7 @@ def _keep_view(env, sens, k):
     if k.kind == SC:
         return sc_features(env.pair_view(sens, k.x, next(n for n in env.cubes if n != k.x)), VIEW_S, "A")
     if k.kind == HC:
-        return hc_features(env.pair_view(sens, k.y, Spot(0.0, 0.0, 0.0)), VIEW_S, rotation=False)
+        return hc_features(env.pair_view(sens, k.y, Spot(0.0, 0.0, 0.0, support=True)), VIEW_S, rotation=False)
     return cc_features(env.pair_view(sens, k.x, k.y), VIEW_S, "AB")
 
 
@@ -313,9 +295,10 @@ class PrimitiveCost:
         return self.field.value(z, mode)
 
     def set_waypoint(self, z, mode: int) -> None:
-        """Track one graph node, with the cost that validated the graph's edges (bep.costs.LocalTargetCost)
-        plus the keep / leave-alone terms.  A goal node is tracked by its own instance of the relation and the
-        hand's opening there (e.g. let go after a placement), not by where the hand rests."""
+        """Track one graph node (a stall's recovery along the validated graph): Phi is replaced by the distance
+        to the node with its mode mismatch (EXEC['hop_mode_penalty'], weight EXEC['hop_terminal'] + H).  A goal
+        node is tracked by its own instance of the relation and the hand's opening there (e.g. let go after a
+        placement), not by where the hand rests."""
         z = np.array(z, float)
         goal_residual = int(mode) == self.prim.goal_mode
         self.wp = (z, int(mode))

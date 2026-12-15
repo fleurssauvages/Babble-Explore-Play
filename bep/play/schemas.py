@@ -6,8 +6,8 @@ works.  Two things are learned from play's calls:
 * a precondition network per schema: P(success | the call's context), a small MLP ensemble (torch) on the
   relational features of bep.play.effect (roles of X and the target in every relation), the contact flags of
   X and its reference at the start (bep.babble.events.flags), and two continuous quantities the schema itself
-  provides: Phi at the start and the distance to its validated graph in typical hops.  The ensemble's spread
-  is what the schema does not know yet;
+  provides: Phi at the start and the distance to its validated graph in typical hops (its prediction: the
+  ensemble's mean);
 * accommodation (Piaget): when a schema's outcomes vary within the contexts its features tell apart, the
   discrete indicator that best separates success from failure (a contact flag at the start, or a relation
   literal in role form, e.g. r0(O, X): something rests on X) splits it into *variants*, each with its own
@@ -141,7 +141,8 @@ def features(model: EffectModel, rec: dict) -> np.ndarray:
     with an indicator of whether it is known: a state the field does not reach has none, and a value put in its
     place would be read as one)."""
     rel = model.phi(rec)[:model.nrel]
-    fl = np.zeros(len(FLAGS) + 1)                       # fingers as a count, the rest as booleans
+    fl = np.zeros(len(FLAGS) + 1)                       # fingers as a count, the rest as booleans (+ a zero column,
+                                                        # kept so the saved networks' input layout stays valid)
     if rec.get("flags0"):
         fl[:len(FLAGS)] = rec["flags0"]
     phi = rec.get("phi0")
@@ -210,13 +211,13 @@ class Precondition:
         self.st = {k: v.detach().numpy() for k, v in (("W1", W1), ("b1", b1), ("W2", W2), ("b2", b2))}
         return self
 
-    def predict(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """(mean, std) over the ensemble of P(success)."""
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        """P(success): the ensemble's mean."""
         Xn = (np.atleast_2d(X) - self.mu) / self.sd
         h = np.maximum(np.einsum("ni,eio->eno", Xn, self.st["W1"]) + self.st["b1"], 0.0)
         logits = (np.einsum("eni,eio->eno", h, self.st["W2"]) + self.st["b2"])[..., 0]
         p = expit(logits)
-        return p.mean(0), p.std(0)
+        return p.mean(0)
 
     def fits(self, X: np.ndarray) -> bool:
         """The network was trained on inputs of this layout (a network saved before the features changed is not
@@ -267,7 +268,7 @@ def evaluate(model_of, recs: list[dict], k: int = 3, extra: list | None = None) 
         Xtr, Xte = Xall[tri], Xall[list(f)]
         ytr, yte = np.array([r["success"] for r in tr], float), y[f]
         wtr = np.array([float(r.get("weight", 1.0)) for r in tr])
-        pn, _ = Precondition().fit(Xtr, ytr, w=wtr).predict(Xte)
+        pn = Precondition().fit(Xtr, ytr, w=wtr).predict(Xte)
         em = model_of().fit(tr)
         from .effect import record_shapes
         pe = []

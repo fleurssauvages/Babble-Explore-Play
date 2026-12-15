@@ -614,7 +614,46 @@ class ObjWorld(StackEnv):
         slot, idx = self.support_spec(x, target)
         if len(idx):
             out[..., slot] = np.maximum(out[..., slot], np.asarray(sens)[..., idx].max(axis=-1))
+        if getattr(target, "support", False):
+            self._support_contact(np.asarray(sens), x, out)
         return out
+
+    def support_contacts(self, x: str) -> dict:
+        """For a support spot (Spot.support): per other body n, the sensors of the X-n contact (touch, contact
+        normal, distance, approach normal) and the sign that turns its normals into X-to-n."""
+        key = ("support_contacts", x)
+        if key not in self._pviews:
+            pcs = [self.pair_contact(x, n) for n in self.cubes if n != x]
+            pcs = [pc for pc in pcs if f"cn_{pc}#n" in self.sidx]
+            self._pviews[key] = {
+                "touch": np.array([self.sidx[pc][0] for pc in pcs], int),
+                "n": np.array([self.sidx[f"cn_{pc}#n"] for pc in pcs], int).reshape(-1, 3),
+                "d": np.array([self.sidx[f"dist_{pc}"][0] for pc in pcs], int),
+                "dn": np.array([self.sidx[f"dn_{pc}"] for pc in pcs], int).reshape(-1, 3),
+                "sign": np.array([1.0 if pc.startswith(f"{x}_") else -1.0 for pc in pcs])}
+        return self._pviews[key]
+
+    def _support_contact(self, sens: np.ndarray, x: str, out: np.ndarray) -> None:
+        """A support spot's contact: where X does not touch the table, the contact (touch, faces, distance) of
+        the body X rests on (X touches it with its normal pointing down, the most downward one), so that X on
+        another body reads as X on its support (in place)."""
+        sp = self.support_contacts(x)
+        if not len(sp["touch"]):
+            return
+        nz = sens[..., sp["n"][:, 2]] * sp["sign"]                            # (..., nb) X-to-n normal, z
+        cand = (sens[..., sp["touch"]] > 0) & (nz < -0.5)
+        use = cand.any(axis=-1) & ~(out[..., VIEW_SLICES["A_B"][0]] > 0)
+        if not use.any():
+            return
+        j = np.argmin(np.where(cand, nz, np.inf), axis=-1)[use]               # the supporting body
+        s, o = sens[use], out[use]
+        rows = np.arange(len(j))
+        sg = sp["sign"][j][:, None]
+        o[:, VIEW_SLICES["A_B"][0]] = s[rows, sp["touch"][j]]
+        o[:, VIEW_SLICES["ABn"]] = s[rows[:, None], sp["n"][j]] * sg
+        o[:, VIEW_SLICES["ABd"][0]] = s[rows, sp["d"][j]]
+        o[:, VIEW_SLICES["ABdn"]] = s[rows[:, None], sp["dn"][j]] * sg
+        out[use] = o
 
     # ------------------------------------------------------------ yardstick
     def facts(self, sens=None) -> dict:
