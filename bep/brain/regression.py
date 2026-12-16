@@ -20,7 +20,9 @@ not used when it would break a required instance or make a forbidden one, nor wh
 
 The search in bep.brain.brain alternates a forward step and a backward step; a forward state that satisfies a
 backward subgoal is a meeting point, and the subgoal's calls are replayed from it with the effect models (each
-must be available and its success must lead on) before the plan is accepted, priced by the forward models.
+must be available and its success must lead on) before the plan is accepted, priced by the forward models.  For
+that test a subgoal is compiled once (``Check``): its exact forbidden instances, and its wildcard patterns grouped
+by relation.
 """
 from __future__ import annotations
 
@@ -106,54 +108,39 @@ class Regression:
 
     # ------------------------------------------------------------ grounding
     @staticmethod
-    def _ground(lit, x, tb, objects=None):
+    def _ground(lit, x, tb):
         """A role literal for a call on (x, target body tb): an instance, or a pattern when it names O; None when it
         names T and the call has no target body."""
-        out = [lit[0]]
-        for r in lit[1:]:
-            if r == "X":
-                out.append(x)
-            elif r == "T":
-                if tb is None:
-                    return None
-                out.append(tb)
-            elif r == "hand":
-                out.append(HAND)
-            elif r == "-":
-                out.append("")
-            elif r == "table":
-                out.append(TABLE)
-            else:
-                out.append(wild([x] + ([tb] if tb else [])))
-        return tuple(out)
+        if "T" in lit[1:] and tb is None:
+            return None
+        fixed = {"X": x, "T": tb, "hand": HAND, "-": "", "table": TABLE}
+        return (lit[0], *[fixed[r] if r in fixed else wild([x] + ([tb] if tb else [])) for r in lit[1:]])
 
-    # ------------------------------------------------------------ subgoals
-    def goal_subgoal(self, goal) -> tuple:
-        neg = set(goal.forbid)
-        if goal.hand_free:
-            neg |= {(q, HAND, wild()) for q in goal.hc}
-        return frozenset(goal.require), frozenset(neg)
-
-    @staticmethod
-    def satisfies(state, G) -> bool:
-        pos, neg = G
-        return pos <= state and not any(matches(n, i) for n in neg for i in state)
-
-    def unmet(self, G, state) -> int:
-        pos, neg = G
-        return len(pos - state) + sum(any(matches(n, i) for i in state) for n in neg)
-
-    def regress(self, G, key):
-        """The subgoal before the call ``key`` = (schema, X, target) that leads to G, or None (see the module
-        docstring)."""
+    def ground(self, key) -> dict | None:
+        """The schema's operator grounded for the call ``key`` = (schema, X, target), or None without one."""
         t, x, tt = key
         op = self.ops.get(t)
         if op is None:
             return None
-        tb = tt if isinstance(tt, str) and tt != "spot" else None
+        tb = tt if tt != "spot" else None
+
+        def g(lits):
+            return [a for a in (self._ground(p, x, tb) for p in lits) if a is not None]
+        return {"adds": set(g(op["adds"])), "dels": g(op["dels"]), "pre_neg": set(g(op["pre_neg"])),
+                "pre_pos": {a for a in g(op["pre_pos"]) if not any(is_wild(v) for v in a[1:])}, "cost": op["cost"]}
+
+    # ------------------------------------------------------------ subgoals
+    @staticmethod
+    def goal_subgoal(goal) -> tuple:
+        """The goal as a subgoal: its required instances; its forbidden ones and any grip (the hand let go)."""
+        return frozenset(goal.require), frozenset(goal.forbid) | {(q, HAND, wild()) for q in goal.hc}
+
+    @staticmethod
+    def regress(G, op):
+        """The subgoal before a call (its grounded operator ``op``) that leads to G, or None (see the module
+        docstring)."""
         pos, neg = G
-        adds = {a for a in (self._ground(p, x, tb) for p in op["adds"]) if a is not None}
-        dels = [d for d in (self._ground(p, x, tb) for p in op["dels"]) if d is not None]
+        adds, dels = op["adds"], op["dels"]
         if any(matches(n, a) for n in neg for a in adds) or any(matches(d, i) for d in dels for i in pos):
             return None
         new_neg, changed = set(), False
@@ -186,19 +173,47 @@ class Regression:
             new_neg.add(n)
         if not (adds & pos) and not changed:
             return None                                   # the call contributes nothing
-        new_pos = set(pos - adds)
-        for p in op["pre_pos"]:
-            g = self._ground(p, x, tb)
-            if g is not None and not any(is_wild(s) for s in g[1:]):
-                new_pos.add(g)
-        for p in op["pre_neg"]:
-            g = self._ground(p, x, tb)
-            if g is not None:
-                new_neg.add(g)
+        new_pos = (pos - adds) | op["pre_pos"]
+        new_neg |= op["pre_neg"]
         if any(matches(n, i) for n in new_neg for i in new_pos):
             return None
         return frozenset(new_pos), frozenset(new_neg)
 
-    def cost(self, key) -> float:
-        op = self.ops.get(key[0])
-        return op["cost"] if op else self.mean_cost
+
+class Check:
+    """A subgoal compiled for testing states: its required instances, its forbidden exact instances, and its
+    wildcard patterns grouped by relation (matched against a state's instances of that relation only)."""
+    __slots__ = ("pos", "exact", "wild")
+
+    def __init__(self, G):
+        pos, neg = G
+        self.pos = pos
+        self.exact = frozenset(n for n in neg if not (is_wild(n[1]) or is_wild(n[2])))
+        self.wild: dict = {}
+        for n in neg:
+            if n not in self.exact:
+                self.wild.setdefault(n[0], []).append(n[1:])
+
+    def violated(self, state, view) -> bool:
+        """A forbidden instance holds in ``state`` (``view``: its instances per relation, ``by_relation``)."""
+        if not self.exact.isdisjoint(state):
+            return True
+        return any(slot_match(a, u) and slot_match(b, v)
+                   for q, pats in self.wild.items() for u, v in view.get(q, ()) for a, b in pats)
+
+    def holds(self, state, view) -> bool:
+        return self.pos <= state and not self.violated(state, view)
+
+    def unmet(self, state, view) -> int:
+        """Required instances missing plus forbidden patterns that hold."""
+        n = len(self.pos - state) + len(self.exact & state)
+        return n + sum(any(slot_match(a, u) and slot_match(b, v) for u, v in view.get(q, ()))
+                       for q, pats in self.wild.items() for a, b in pats)
+
+
+def by_relation(state) -> dict:
+    """A state's instances as {relation: [(first, second)]}."""
+    out: dict = {}
+    for q, u, v in state:
+        out.setdefault(q, []).append((u, v))
+    return out

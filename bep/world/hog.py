@@ -25,9 +25,11 @@ from dataclasses import dataclass, replace
 import mujoco
 import numpy as np
 
-from .env import width_to_ctrl, yaw_rot
 from ..config import GRIP_MAX, PROBE, REACH
-from .objects import VIEW_S, is_fixture, kind_shape, overlap, pair_world
+from .env import HOME_Q, width_to_ctrl, yaw_rot
+from .objects import SPOT, VIEW_S, Spot, is_fixture, kind_shape, overlap, pair_world
+from .reach import reach_map
+from .scenes import table_spot_fn
 
 GRIP_OPEN, GRIP_CLOSE, GRIP_HOLD = 0, 1, 2
 PARK = (0.95, -0.55, 0.0)             # where an uninvolved free body waits (out of reach)
@@ -60,8 +62,8 @@ class GConfig:
     pair: tuple            # kinds of X and Y (shape or fixture)
     qx: float = 0.0        # normalised joint value of X / Y when they are moving parts
     qy: float = 0.0
-    park: bool = False     # place a free Y out of reach (state primitives: Y plays no part)
-    virtual_y: bool = False  # Y is a virtual reference on the table at the context pose (X placed relative to it)
+    virtual_y: bool = False  # Y plays no part: a free Y is parked out of reach (a free X is placed relative to a
+                             # virtual reference on the table at the context pose)
     tilt_x: np.ndarray | None = None           # body rotations relative to their own yaw frames
     tilt_y: np.ndarray | None = None
     backdrop: tuple | None = None              # a scene state (state, ctrl) this configuration was read from, exact
@@ -97,15 +99,13 @@ def _place(env, cfg: GConfig, ctx, lift: float = 0.0):
 
     def place_free(role, shape, pos, yaw, tilt):
         pos[2] = max(pos[2], shape.floor_clearance(tilt))
-        if tilt is None:
-            env.place(role, pos[0], pos[1], yaw, pos[2])
-        else:
+        quat = None
+        if tilt is not None:
             quat = np.empty(4)
             mujoco.mju_mat2Quat(quat, (yaw_rot(yaw) @ tilt).reshape(-1))
-            env.place_cube(role, pos[0], pos[1], yaw, pos[2], quat=quat)
+        env.place(role, pos[0], pos[1], yaw, pos[2], quat=quat)
 
     if ty == "spot":
-        from .objects import SPOT, Spot
         env.ref = Spot(float(x0), float(y0), float(yaw0))
         if is_fixture(tx):
             env.place_fixture("A", x0, y0, yaw0)
@@ -125,7 +125,7 @@ def _place(env, cfg: GConfig, ctx, lift: float = 0.0):
     mujoco.mj_kinematics(m, d)
     if is_fixture(tx):
         pA, yawA = _frame(env, "A")
-        if cfg.park and not is_fixture(ty):
+        if cfg.virtual_y and not is_fixture(ty):
             env.place("B", *PARK)
         elif not is_fixture(ty):                     # free Y such that X relative to Y is pXY
             yawB = yawA - cfg.yawXY
@@ -133,7 +133,6 @@ def _place(env, cfg: GConfig, ctx, lift: float = 0.0):
             place_free("B", sy, pB, yawB, cfg.tilt_y)
         return pA, yawA
     if cfg.virtual_y:
-        from .objects import SPOT
         pB, yawB = np.array([x0, y0, -SPOT.half[2]]), yaw0
         if not is_fixture(ty):
             env.place("B", *PARK)
@@ -156,7 +155,6 @@ def teleport_ik(env, pE, RE, q_hint=None):
     """Joint angles putting the hand at (pE, RE) (the arm is teleported there, no motion is planned): tried from
     the hint and from home, with the hand as given and turned by half a turn about its approach axis (the
     symmetric gripper makes the same contacts)."""
-    from .env import HOME_Q
     for R in (RE, RE @ HALF_TURN):
         for q0 in ((q_hint, HOME_Q) if q_hint is not None else (HOME_Q,)):
             q, ok = env.solve_ik(pE, R, q0)
@@ -183,7 +181,7 @@ def precheck(cfg: GConfig, ctx) -> str | None:
 def role_names(env, cfg: GConfig) -> list[str]:
     """The scene bodies playing roles: X (A), and Y (B) unless Y is virtual or a table spot."""
     roles = ["A"]
-    if not cfg.virtual_y and not cfg.park and cfg.pair[1] != "spot" and "B" in env.cubes:
+    if not cfg.virtual_y and cfg.pair[1] != "spot" and "B" in env.cubes:
         roles.append("B")
     return roles
 
@@ -193,7 +191,6 @@ def lay_bystanders(env, roles, rng, backdrop=None, *, clearance: float = 0.03) -
     role or the hand where they are now (in 3-D: a body under a role stays under it), or it rested on a role
     that moved; else laid on the table apart from them (a body resting on one that is moved is moved too).
     False when nothing fits."""
-    from .scenes import table_spot_fn
     d = env.data
     others = [n for n in env.free if n not in roles]
     if not others:
@@ -205,10 +202,7 @@ def lay_bystanders(env, roles, rng, backdrop=None, *, clearance: float = 0.03) -
     new = {n: d.qpos[env.cube_qadr[n]:env.cube_qadr[n] + 3].copy() for n in roles}
     keep = set()
     if backdrop is not None:
-        scratch = getattr(env, "_backdrop", None)
-        if scratch is None:
-            scratch = env._backdrop = mujoco.MjData(env.model)
-        env.set_state(backdrop[0], backdrop[1], data=scratch)
+        scratch = _backdrop(env, backdrop)
         old = {n: scratch.qpos[env.cube_qadr[n]:env.cube_qadr[n] + 7].copy() for n in env.free}
 
         def over(a, pa, b, pb, slack=0.0):               # footprints overlap (xy) and heights overlap (z)
@@ -252,16 +246,21 @@ def lay_bystanders(env, roles, rng, backdrop=None, *, clearance: float = 0.03) -
     return True
 
 
+def _backdrop(env, backdrop):
+    """The backdrop state (state, ctrl) restored in env's scratch data (one per world, made on first use)."""
+    if not hasattr(env, "_backdrop"):
+        env._backdrop = mujoco.MjData(env.model)
+    env.set_state(backdrop[0], backdrop[1], data=env._backdrop)
+    return env._backdrop
+
+
 def _lift(env, cfg: GConfig, ctx, backdrop) -> float:
     """How far above the table a free Y stood in the backdrop where the context puts it (resting on another
     body: a proposal keeps the target on its support), 0 elsewhere."""
     ty = cfg.pair[1]
     if ty == "spot" or is_fixture(ty) or cfg.virtual_y or "B" not in env.free:
         return 0.0
-    scratch = getattr(env, "_backdrop", None)
-    if scratch is None:
-        scratch = env._backdrop = mujoco.MjData(env.model)
-    env.set_state(backdrop[0], backdrop[1], data=scratch)
+    scratch = _backdrop(env, backdrop)
     pB = scratch.qpos[env.cube_qadr["B"]:env.cube_qadr["B"] + 3]
     if np.hypot(pB[0] - ctx[0], pB[1] - ctx[1]) > 0.005:
         return 0.0
@@ -288,7 +287,6 @@ def realize(cfg: GConfig, ctx, *, q_hint=None, settle_s: float = 0.15, check_spe
     if pE[2] < HAND_MIN_Z:
         return "ee_below_table"
     if env.floating:                         # the floating hand goes anywhere the arm could take it
-        from .reach import reach_map
         if not bool(reach_map().reachable(pE, RE)):
             return "unreachable"
         env.set_hand(pE, RE)
@@ -307,7 +305,7 @@ def realize(cfg: GConfig, ctx, *, q_hint=None, settle_s: float = 0.15, check_spe
     if env.bad_penetration(d):
         return "penetration"
     mujoco.mj_step(m, d, nstep=max(1, int(settle_s / env.dt)))
-    view = env.pair_view(env.sensors(d), "A", getattr(env, "ref", "B"))
+    view = env.pair_view(env.sensors(d), "A", env.ref)
     if check_speed:
         speeds = (np.linalg.norm(view[VIEW_S.A_vel]), np.linalg.norm(view[VIEW_S.B_vel]))
         if any(speed / kind_shape(kind).length > _UNSETTLED for speed, kind in zip(speeds, cfg.pair)):

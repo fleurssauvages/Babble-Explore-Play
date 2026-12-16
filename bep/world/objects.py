@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from types import SimpleNamespace
@@ -25,8 +26,10 @@ from types import SimpleNamespace
 import mujoco
 import numpy as np
 
-from .env import ASSET_DIR, GRIPPER_MAX_WIDTH, HOME_Q, StackEnv, ee_down_rot
-from .geometry import Spot, characteristic_length, layout_of, yaw_q
+from ..config import CONTROL_DT, EXEC, PROBE, SUBSTEPS
+from .env import ASSET_DIR, GRIPPER_MAX_WIDTH, HOME_Q, yaw_rot
+from .geometry import DIST_CUTOFF, Spot, characteristic_length, layout_of, yaw_q
+from .reach import reach_map
 
 # the robot and two-body part of every pair view (the original two-cube layout)
 CUBE_VIEW_ORDER = [("ee_pos", 3), ("ee_quat", 4), ("A_pos", 3), ("A_quat", 4), ("B_pos", 3), ("B_quat", 4),
@@ -133,7 +136,6 @@ FIXTURES: dict = {}
 SPOT = Shape("box", (0.05, 0.05, 0.025))           # virtual support under a table spot
 # body kinds; "spot" is the virtual reference standing in for Y when a scene has a single body
 TYPES = sorted(LIBRARY) + sorted(FIXTURES) + ["spot"]
-LEGACY_TYPES = ("brick", "can", "cube", "slab", "tall", "spot")
 
 VIEW_ORDER = CUBE_VIEW_ORDER + [("A_ext", 3), ("B_ext", 3), ("A_sym", 1), ("B_sym", 1), ("hand_A", 1),
                                 ("A_q", 1), ("B_q", 1), ("A_qrange", 2), ("B_qrange", 2), ("A_art", 1),
@@ -155,7 +157,6 @@ def at_rest(v, *, in_hand: bool = False) -> np.ndarray:
     """Both bodies of pair views ``v`` (..., VIEW_DIM) at rest: slower than PROBE['rest_speed'] characteristic
     lengths per second (the states relations are learned from: bep.babble.events).  ``in_hand``: a body the
     hand touches counts as settled (it moves with the hand: what is left alone must stay)."""
-    from ..config import PROBE
     v = np.asarray(v, float)
     S = VIEW_S
     a = np.linalg.norm(v[..., S.A_vel], axis=-1) < PROBE["rest_speed"] * characteristic_length(v[..., S.A_ext])
@@ -188,7 +189,6 @@ def float_hand_xml() -> str:
     """The floating-hand model: the gripper subtree of the robot model (hand, fingers, pads, pinch site,
     finger tendon and actuator) on a free joint, welded to a mocap target the Hand of God moves.  Only the meshes
     the hand uses are kept (the arm's would be loaded in every world for nothing: ~0.4 M vertices, 100-250 MB)."""
-    import re
     path = ASSET_DIR / "_generated_hand_float.xml"
     version = "<!-- float_hand_xml: hand meshes only -->"
     if path.exists() and version in path.read_text():
@@ -229,7 +229,6 @@ def float_hand_xml() -> str:
 
 
 # ------------------------------------------------------------------ scene XML
-DIST_CUTOFF = 0.06                  # distance sensors report this (m) beyond it: the continuous barrier has faded
 COLLISION_GEOM = {"left_finger": "left_finger_box", "right_finger": "right_finger_box"}   # else "<part>_collision"
 def scene_xml(shapes: dict[str, Shape], fixtures: dict[str, Fixture], body: str = "robot") -> str:
     """Franka (or the floating hand) + table + free bodies + fixtures, with pose / contact / joint sensors for
@@ -326,72 +325,72 @@ def scene_xml(shapes: dict[str, Shape], fixtures: dict[str, Fixture], body: str 
 
 
 # ------------------------------------------------------------------ world
-class ObjWorld(StackEnv):
-    """Franka (or the floating hand) + named free bodies of arbitrary shapes + named fixtures."""
+# Arm links whose collision meshes stay active. Proximal links never come near the bodies in this workspace;
+# disabling them makes rollouts ~2x faster.
+ACTIVE_COLLISION_BODIES = ("link6", "link7", "hand", "left_finger", "right_finger")
+PENETRATION = 0.002                 # a contact deeper than this (m) is an interpenetration (bad_penetration)
+
+
+def soften_arm(model) -> None:
+    """The arm's joint servos (position actuators on joint1..7, gravity compensated by the model) as a compliant
+    joint impedance: stiffness kp x EXEC['arm_stiffness'], damping kv x sqrt(it) (the same damping ratio).  A target
+    the arm cannot reach (inside a body or the table) then presses with proportionally less force."""
+    s = float(EXEC["arm_stiffness"])
+    for i in range(1, 8):
+        a = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"actuator{i}"))
+        model.actuator_gainprm[a, 0] *= s
+        model.actuator_biasprm[a, 1] *= s
+        model.actuator_biasprm[a, 2] *= np.sqrt(s)
+
+
+class ObjWorld:
+    """Franka (or the floating hand) + named free bodies of arbitrary shapes + named fixtures: model, data,
+    state (de)serialisation, IK and pair views."""
 
     def __init__(self, shapes: dict[str, Shape], fixtures: dict[str, Fixture] | None = None,
                  tag: str = "obj", body: str | None = None) -> None:
-        self.body = body or body_kind()
-        self.floating = self.body == "float"
+        body = body or body_kind()
+        self.floating = body == "float"
         self.shapes = dict(shapes)
         self.fixtures = dict(fixtures or {})
         self.cubes = sorted(self.shapes) + sorted(self.fixtures)        # every movable body
         self.free = sorted(self.shapes)
+        self.kinds: dict = {}               # body -> kind (bep.world.objects.pair_world, bep.world.scenes.build_scene)
+        self.fixture_poses: dict = {}       # fixture -> pose of its base (bep.world.scenes.build_scene)
+        self.ref = "B"                      # Y's role in pair views (a Spot when there is no body B: bep.world.hog)
+        self.homes = None                   # each free body's designated table spot (bep.world.scenes.home_spots)
         path = ASSET_DIR / f"_generated_{tag}_{os.getpid()}_{''.join(self.cubes)}.xml"
-        path.write_text(scene_xml(self.shapes, self.fixtures, self.body))
+        path.write_text(scene_xml(self.shapes, self.fixtures, body))
         try:
-            self._stack_init(path)
+            self.model = m = mujoco.MjModel.from_xml_path(str(path))
         finally:
             path.unlink(missing_ok=True)
-        m = self.model
-        jid = lambda n: int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n))  # noqa: E731
-        self.cube_qadr = {n: int(m.jnt_qposadr[jid(f"cube{n}_free")]) for n in self.free}
-        self.cube_dadr = {n: int(m.jnt_dofadr[jid(f"cube{n}_free")]) for n in self.free}
-        self.joint_qadr = {n: int(m.jnt_qposadr[jid(f"{n}_joint")]) for n in self.fixtures}
-        self.joint_dadr = {n: int(m.jnt_dofadr[jid(f"{n}_joint")]) for n in self.fixtures}
-        self.fix_bid = {n: int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"fix{n}")) for n in self.fixtures}
-        self.sidx = {}
-        for s in range(m.nsensor):
-            name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_SENSOR, s)
-            self.sidx[name] = np.arange(m.sensor_adr[s], m.sensor_adr[s] + m.sensor_dim[s])
-            if name.startswith("cn_"):                       # contact faces: (found, normal)
-                self.sidx[name + "#f"] = self.sidx[name][:1]
-                self.sidx[name + "#n"] = self.sidx[name][1:4]
-        self._views: dict = {}
-        self._pviews: dict = {}
-        from ..config import CONTROL_DT, SUBSTEPS
-        self.model.opt.timestep = CONTROL_DT / SUBSTEPS      # the controller's physics everywhere
-
-    def _stack_init(self, path):
-        """The model setup of bep.env.StackEnv (robot collision filtering, finger pads, IK data, ...),
-        without requiring two free bodies named A and B."""
-        from .env import ACTIVE_COLLISION_BODIES, soften_arm
-        self.model = mujoco.MjModel.from_xml_path(str(path))
+        m.opt.timestep = CONTROL_DT / SUBSTEPS          # the controller's physics everywhere
         if not self.floating:
-            soften_arm(self.model)
-        self.data = mujoco.MjData(self.model)
-        m = self.model
+            soften_arm(m)
+        self.data = mujoco.MjData(m)
+        self._ik_data = mujoco.MjData(m)
         name2id = lambda t, n: int(mujoco.mj_name2id(m, t, n))  # noqa: E731
-        J = mujoco.mjtObj.mjOBJ_JOINT
+        J, B = mujoco.mjtObj.mjOBJ_JOINT, mujoco.mjtObj.mjOBJ_BODY
         self.gi = m.nu - 1                                  # the gripper: the last actuator of either body
         if self.floating:
             self.hand_qadr = int(m.jnt_qposadr[name2id(J, "hand_free")])
             self.hand_dadr = int(m.jnt_dofadr[name2id(J, "hand_free")])
-            self.mocap_id = int(m.body_mocapid[name2id(mujoco.mjtObj.mjOBJ_BODY, "hand_target")])
+            self.mocap_id = int(m.body_mocapid[name2id(B, "hand_target")])
             self.arm_qadr = self.arm_dadr = None
         else:
-            self.arm_qadr = np.array([m.jnt_qposadr[name2id(J, f"joint{i}")] for i in range(1, 8)])
-            self.arm_dadr = np.array([m.jnt_dofadr[name2id(J, f"joint{i}")] for i in range(1, 8)])
+            arm = [name2id(J, f"joint{i}") for i in range(1, 8)]
+            self.arm_qadr, self.arm_dadr = m.jnt_qposadr[arm].copy(), m.jnt_dofadr[arm].copy()
+            self.jnt_low, self.jnt_high = m.jnt_range[arm, 0].copy(), m.jnt_range[arm, 1].copy()
         self.finger_qadr = np.array([m.jnt_qposadr[name2id(J, f"finger_joint{i}")] for i in (1, 2)])
         self.pinch_sid = name2id(mujoco.mjtObj.mjOBJ_SITE, "pinch")
         self.table_gid = name2id(mujoco.mjtObj.mjOBJ_GEOM, "table")
-
-        self.finger_bids = (name2id(mujoco.mjtObj.mjOBJ_BODY, "left_finger"),
-                            name2id(mujoco.mjtObj.mjOBJ_BODY, "right_finger"))
-        self.A_bid = name2id(mujoco.mjtObj.mjOBJ_BODY, "cubeA")
-        self.B_bid = name2id(mujoco.mjtObj.mjOBJ_BODY, "cubeB")
-        root = name2id(mujoco.mjtObj.mjOBJ_BODY, "hand" if self.floating else "link0")
-        active = {name2id(mujoco.mjtObj.mjOBJ_BODY, n) for n in ACTIVE_COLLISION_BODIES}
+        # the robot's bodies (the floating hand's subtree, or the arm's); collisions only on the distal links, and
+        # finger contact through the pad boxes only (the convex hull of the finger mesh touches a body first and
+        # makes grasps slip)
+        fingers = (name2id(B, "left_finger"), name2id(B, "right_finger"))
+        root = name2id(B, "hand" if self.floating else "link0")
+        active = {name2id(B, n) for n in ACTIVE_COLLISION_BODIES}
         self.robot_bids = set()
         for b in range(m.nbody):
             anc = b
@@ -403,39 +402,131 @@ class ObjWorld(StackEnv):
             b = int(m.geom_bodyid[g])
             if b in self.robot_bids and b not in active and m.geom_contype[g] != 0:
                 m.geom_contype[g] = m.geom_conaffinity[g] = 0
-            if b in self.finger_bids and m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH and m.geom_contype[g] != 0:
+            if b in fingers and m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH and m.geom_contype[g] != 0:
                 m.geom_contype[g] = m.geom_conaffinity[g] = 0
-            if b in self.finger_bids and m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX:
+            if b in fingers and m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX:
                 m.geom_friction[g] = (1.2, 0.02, 0.002)
                 m.geom_condim[g] = 4
-        if not self.floating:
-            self.jnt_low = np.array([m.jnt_range[name2id(J, f"joint{i}"), 0] for i in range(1, 8)])
-            self.jnt_high = np.array([m.jnt_range[name2id(J, f"joint{i}"), 1] for i in range(1, 8)])
-        self.ctrl_low = m.actuator_ctrlrange[:, 0].copy()
-        self.ctrl_high = m.actuator_ctrlrange[:, 1].copy()
-        self.nsensordata = int(m.nsensordata)
         self.state_spec = mujoco.mjtState.mjSTATE_FULLPHYSICS
         self.nstate = int(mujoco.mj_stateSize(m, self.state_spec))
-        self._ik_data = mujoco.MjData(m)
+        self.cube_qadr = {n: int(m.jnt_qposadr[name2id(J, f"cube{n}_free")]) for n in self.free}
+        self.cube_dadr = {n: int(m.jnt_dofadr[name2id(J, f"cube{n}_free")]) for n in self.free}
+        self.joint_qadr = {n: int(m.jnt_qposadr[name2id(J, f"{n}_joint")]) for n in self.fixtures}
+        self.joint_dadr = {n: int(m.jnt_dofadr[name2id(J, f"{n}_joint")]) for n in self.fixtures}
+        self.fix_bid = {n: name2id(B, f"fix{n}") for n in self.fixtures}
+        self.sidx = {}
+        for s in range(m.nsensor):
+            name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_SENSOR, s)
+            self.sidx[name] = np.arange(m.sensor_adr[s], m.sensor_adr[s] + m.sensor_dim[s])
+            if name.startswith("cn_"):                       # contact faces: (found, normal)
+                self.sidx[name + "#f"] = self.sidx[name][:1]
+                self.sidx[name + "#n"] = self.sidx[name][1:4]
+        self._pviews: dict = {}
 
     def shape(self, n) -> Shape:
         return self.shapes[n] if n in self.shapes else self.fixtures[n].part
 
-    # ------------------------------------------------------------ placement
-    def place(self, n, x, y, yaw, z=None, data=None):
+    # ------------------------------------------------------------ state
+    @property
+    def dt(self) -> float:
+        return float(self.model.opt.timestep)
+
+    def get_state(self, data=None) -> np.ndarray:
         d = self.data if data is None else data
+        out = np.empty(self.nstate)
+        mujoco.mj_getState(self.model, d, out, self.state_spec)
+        return out
+
+    def set_state(self, state, ctrl=None, data=None) -> None:
+        """Restore a physics state (and the command); on the floating hand the mocap target (not part of the
+        physics state) is put back where the hand is, so the weld holds it there."""
+        d = self.data if data is None else data
+        mujoco.mj_setState(self.model, d, np.asarray(state, dtype=np.float64), self.state_spec)
+        d.qacc_warmstart[:] = 0.0                       # not part of the state: no restore carries the previous one's
+        if ctrl is not None:
+            d.ctrl[:] = ctrl
+        self.sync_mocap(d)
+        mujoco.mj_forward(self.model, d)
+
+    def sync_mocap(self, data=None) -> None:
+        """The floating hand's mocap target where the hand is (no-op on the robot)."""
+        if self.floating:
+            d = self.data if data is None else data
+            a = self.hand_qadr
+            d.mocap_pos[self.mocap_id] = d.qpos[a:a + 3]
+            d.mocap_quat[self.mocap_id] = d.qpos[a + 3:a + 7]
+
+    def sensors(self, data=None) -> np.ndarray:
+        d = self.data if data is None else data
+        return np.asarray(d.sensordata, dtype=np.float64).copy()
+
+    def arm_q(self, data=None) -> np.ndarray:
+        d = self.data if data is None else data
+        return np.asarray(d.qpos[self.arm_qadr]).copy()
+
+    def gripper_width(self, data=None) -> float:
+        d = self.data if data is None else data
+        return float(np.sum(d.qpos[self.finger_qadr]))
+
+    def bad_penetration(self, data=None) -> bool:
+        """True if any contact penetrates deeper than PENETRATION."""
+        d = self.data if data is None else data
+        return bool((d.contact.dist <= -PENETRATION).any())
+
+    # ------------------------------------------------------------ kinematics (the arm)
+    def pinch_jacobian(self, data) -> np.ndarray:
+        """6x7 arm Jacobian (linear; angular) of the pinch site."""
+        jp = np.zeros((3, self.model.nv))
+        jr = np.zeros((3, self.model.nv))
+        mujoco.mj_jacSite(self.model, data, jp, jr, self.pinch_sid)
+        return np.vstack([jp[:, self.arm_dadr], jr[:, self.arm_dadr]])
+
+    def solve_ik(self, pos, rot, q_init, *, iters: int = 120, tol_pos=1e-3, tol_rot=1e-2, posture_gain=0.05):
+        """Damped least-squares IK for the pinch site. Returns (q, success)."""
+        d = self._ik_data
+        q = np.array(q_init, dtype=np.float64)
+        pos = np.asarray(pos, dtype=np.float64)
+
+        def error():
+            p, R = d.site_xpos[self.pinch_sid], d.site_xmat[self.pinch_sid].reshape(3, 3)
+            return pos - p, 0.5 * (np.cross(R[:, 0], rot[:, 0]) + np.cross(R[:, 1], rot[:, 1])
+                                   + np.cross(R[:, 2], rot[:, 2]))
+        for _ in range(iters):
+            d.qpos[self.arm_qadr] = q
+            mujoco.mj_kinematics(self.model, d)
+            mujoco.mj_comPos(self.model, d)
+            ep, er = error()
+            if np.linalg.norm(ep) < tol_pos and np.linalg.norm(er) < tol_rot:
+                return q, True
+            J = self.pinch_jacobian(d)
+            Jpinv = J.T @ np.linalg.inv(J @ J.T + 1e-3 * np.eye(6))
+            dq = Jpinv @ np.concatenate([ep, er]) + (np.eye(7) - Jpinv @ J) @ (posture_gain * (HOME_Q - q))
+            step = np.linalg.norm(dq)
+            if step > 0.3:
+                dq *= 0.3 / step
+            q = np.clip(q + dq, self.jnt_low + 1e-3, self.jnt_high - 1e-3)
+        d.qpos[self.arm_qadr] = q
+        mujoco.mj_kinematics(self.model, d)
+        ep, er = error()
+        return q, bool(np.linalg.norm(ep) < 3 * tol_pos and np.linalg.norm(er) < 3 * tol_rot)
+
+    # ------------------------------------------------------------ placement
+    def place(self, n, x, y, yaw, z=None, quat=None):
+        """Put free body n at (x, y, z) (z: resting on the table) turned by ``yaw`` (or rotated by ``quat``), still."""
+        d = self.data
         a, v = self.cube_qadr[n], self.cube_dadr[n]
         d.qpos[a:a + 3] = (x, y, self.shapes[n].half[2] if z is None else z)
-        d.qpos[a + 3:a + 7] = yaw_q(yaw)
+        d.qpos[a + 3:a + 7] = yaw_q(yaw) if quat is None else quat
         d.qvel[v:v + 6] = 0.0
+
 
     def pair_contact(self, x: str, y: str) -> str:
         a, b = sorted((x, y))
         return f"{a}_{b}"
 
-    def reset_robot(self) -> None:
+    def home_hand(self) -> None:
+        """The hand (or the arm) at home, fingers open."""
         d = self.data
-        mujoco.mj_resetData(self.model, d)
         if self.floating:
             self.set_hand(*HAND_HOME)
         else:
@@ -444,6 +535,10 @@ class ObjWorld(StackEnv):
         d.qpos[self.finger_qadr] = GRIPPER_MAX_WIDTH / 2
         d.ctrl[self.gi] = 255.0
 
+    def reset_robot(self) -> None:
+        mujoco.mj_resetData(self.model, self.data)
+        self.home_hand()
+
     # ------------------------------------------------------------ the floating hand
     def turn_home_hand(self, rng, tries: int = 10) -> None:
         """The floating hand at its home position, turned about the vertical by a random yaw within the arm's reach
@@ -451,8 +546,6 @@ class ObjWorld(StackEnv):
         the executors would always take the faces nearest it).  No-op on the robot."""
         if not self.floating:
             return
-        from .env import yaw_rot
-        from .reach import reach_map
         p, R0 = HAND_HOME
         for _ in range(tries):
             R = yaw_rot(float(rng.uniform(-np.pi, np.pi))) @ R0
@@ -473,16 +566,6 @@ class ObjWorld(StackEnv):
         d.qvel[v:v + 6] = 0.0
         self.move_hand(pos, R, d)
 
-    def set_state(self, state, ctrl=None, data=None) -> None:
-        """Restore a physics state; on the floating hand the mocap target (not part of the physics state) is
-        put back where the hand is, so the weld holds it there."""
-        super().set_state(state, ctrl, data)
-        if self.floating:
-            d = self.data if data is None else data
-            a = self.hand_qadr
-            d.mocap_pos[self.mocap_id] = d.qpos[a:a + 3]
-            d.mocap_quat[self.mocap_id] = d.qpos[a + 3:a + 7]
-
     def move_hand(self, pos, R, data=None) -> None:
         """Move the floating hand's mocap target (the weld pulls the hand there)."""
         d = self.data if data is None else data
@@ -496,15 +579,6 @@ class ObjWorld(StackEnv):
         """Pinch point and hand rotation (either body)."""
         d = self.data if data is None else data
         return d.site_xpos[self.pinch_sid].copy(), d.site_xmat[self.pinch_sid].reshape(3, 3).copy()
-
-    def place_cube(self, which, x, y, yaw, z=None, data=None, quat=None):
-        if which in self.fixtures:
-            return self.place_fixture(which, x, y, yaw)
-        d = self.data if data is None else data
-        a, v = self.cube_qadr[which], self.cube_dadr[which]
-        d.qpos[a:a + 3] = (x, y, self.shapes[which].half[2] if z is None else z)
-        d.qpos[a + 3:a + 7] = yaw_q(yaw) if quat is None else quat
-        d.qvel[v:v + 6] = 0.0
 
     def place_fixture(self, n, x, y, yaw, z=0.0):
         """Move a fixture's static base (model-level pose; z > 0: standing on another fixture)."""
@@ -741,74 +815,34 @@ def _pair_world(tx: str, ty: str, body: str) -> ObjWorld:
 
 
 def apply_layout(env: ObjWorld, layout: dict, settle_steps: int = 50, joints: dict | None = None) -> None:
-    """layout: free body -> (x, y, yaw) on the table, or (support, yaw_offset) on another free body;
-    fixture -> (x, y, yaw) of its base.  ``joints``: fixture -> normalised joint value (default closed)."""
+    """layout: free body -> (x, y, yaw) on the table; fixture -> (x, y, yaw) of its base.  ``joints``: fixture ->
+    normalised joint value (default closed)."""
     env.reset_robot()
-    placed: dict = {}
     for n, v in layout.items():
         if n in env.fixtures:
             env.place_fixture(n, *v)
     env.reset_fixtures(joints)
-
-    def put(n):
-        if n in placed:
-            return placed[n]
-        v = layout[n]
-        if isinstance(v[0], str):
-            xs, ys, zs, yaws = put(v[0])
-            z = zs + env.shapes[v[0]].half[2] + env.shapes[n].half[2] + 0.001
-            placed[n] = (xs, ys, z, yaws + v[1])
-        else:
-            placed[n] = (v[0], v[1], env.shapes[n].half[2], v[2])
-        return placed[n]
-
-    for n in layout:
+    for n, v in layout.items():
         if n in env.shapes:
-            x, y, z, yaw = put(n)
-            env.place(n, x, y, yaw, z)
+            env.place(n, *v)
     mujoco.mj_forward(env.model, env.data)
     mujoco.mj_step(env.model, env.data, nstep=settle_steps)
     env.data.time = 0.0
 
 
-def realize_world(env: ObjWorld, place: dict, hand=None, *, joints: dict | None = None, settle_s: float = 0.3,
-                  depth: float = 0.002):
-    """Hand of God in a world with N bodies: keep every body where it is except those in ``place``
-    (free body -> (position, yaw)) and ``joints`` (fixture -> normalised value); put the hand at
-    ``hand`` = (position, yaw, finger opening, gripper ctrl) or at the home pose; settle; return the
-    sensors (None if IK fails or something interpenetrates)."""
+def realize_world(env: ObjWorld, place: dict, hand=None, *, joints: dict | None = None, settle_s: float = 0.3):
+    """Hand of God in a world with N bodies: keep every body where it is except those in ``place`` (free body ->
+    (position, yaw)) and ``joints`` (fixture -> normalised value); put the hand (or the arm) at home, fingers
+    open; settle; return the sensors (None if something interpenetrates).  (``hand`` is not read.)"""
     d, m = env.data, env.model
     for n, (p, yaw) in place.items():
         env.place(n, float(p[0]), float(p[1]), float(yaw), float(p[2]))
     for n, q in (joints or {}).items():
         env.set_joint(n, q)
     d.qvel[:] = 0.0
-    if env.floating:                                      # the floating hand: home (tasks only use hand=None)
-        assert hand is None
-        env.set_hand(*HAND_HOME)
-        d.qpos[env.finger_qadr] = GRIPPER_MAX_WIDTH / 2
-        d.ctrl[env.gi] = 255.0
-        mujoco.mj_forward(m, d)
-        if env.bad_penetration(d, depth=depth):
-            return None
-        mujoco.mj_step(m, d, nstep=max(1, int(settle_s / m.opt.timestep)))
-        d.time = 0.0
-        return env.sensors()
-    if hand is None:
-        q, w, g = HOME_Q, GRIPPER_MAX_WIDTH, 255.0
-    else:
-        pE, yawE, w, g = hand
-        q, ok = env.solve_ik(np.asarray(pE, float), ee_down_rot(yawE), env.arm_q())
-        if not ok:
-            q, ok = env.solve_ik(np.asarray(pE, float), ee_down_rot(yawE + np.pi), env.arm_q())
-            if not ok:
-                return None
-    d.qpos[env.arm_qadr] = q
-    d.qpos[env.finger_qadr] = float(w) / 2
-    d.ctrl[:7] = q
-    d.ctrl[7] = g
+    env.home_hand()
     mujoco.mj_forward(m, d)
-    if env.bad_penetration(d, depth=depth):
+    if env.bad_penetration(d):
         return None
     mujoco.mj_step(m, d, nstep=max(1, int(settle_s / m.opt.timestep)))
     d.time = 0.0

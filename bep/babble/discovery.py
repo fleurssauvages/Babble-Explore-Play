@@ -20,41 +20,35 @@ from .events import Events, relations_from_events, save_probes
 
 
 def scene_info(scene: str) -> dict:
-    from ..world.scenes import SCENES, scene_kinds, scene_name, scene_pairs
-    scene = scene_name(scene)
+    from ..world.scenes import SCENES, scene_kinds, scene_pairs
     shapes, fixtures = scene_kinds(SCENES[scene])
     return {"name": scene, "shapes": shapes, "fixtures": fixtures, "pairs": scene_pairs(SCENES[scene])}
 
 
-def babble_block(pool, ev: Events, rng, seed: int, n: int | None = None, schema_bases=None,
-                 table_dir: Path | None = None, deadline: float | None = None) -> dict:
-    """One block of probes; returns its statistics (novelty: share of its events with rarely seen keys).
-    ``schema_bases(k, dream)``: k restart states: a share BABBLE['dream_p'] of the restarts start from the dream's
-    states (dream=True), a share BABBLE['schema_p'] of the others from states the schemas reached, the rest from
-    the cell archive (shares with nothing to draw from fall to the next).
-    ``table_dir``: where the cell archive's bandit table is written for the workers (None: commands drawn from
-    the prior only).  ``deadline``: the time.time() at which the workers stop starting probes (each still makes
-    its chunk's first)."""
-    n = n or BABBLE["block"]
+def babble_block(pool, ev: Events, rng, seed: int, n: int, schema_bases, table_dir: Path,
+                 deadline: float | None) -> dict:
+    """One block of n probes; returns its statistics (novelty: share of its events' factored keys still rarely
+    seen).  ``schema_bases(k, dream)``: k restart states: a share BABBLE['dream_p'] of the restarts start from the
+    dream's states (dream=True), a share BABBLE['schema_p'] of the others from states the schemas reached, the rest
+    from the cell archive (shares with nothing to draw from fall to the next).  ``table_dir``: where the cell
+    archive's bandit table is written for the workers.  ``deadline``: the time.time() at which the workers stop
+    starting probes (each still makes its chunk's first)."""
     start_row, t0 = len(ev), time.time()
     first = len(ev.recs)
     ids = list(range(first, first + n))
     restart = [rng.random() < BABBLE["restart_p"] for _ in ids] if len(ev) else [False] * n
     k = sum(restart)
-    from_dream = schema_bases(int(round(BABBLE["dream_p"] * k)), dream=True) if schema_bases is not None else []
-    from_schemas = (schema_bases(int(round(BABBLE["schema_p"] * (k - len(from_dream)))))
-                    if schema_bases is not None else [])
+    from_dream = schema_bases(int(round(BABBLE["dream_p"] * k)), dream=True)
+    from_schemas = schema_bases(int(round(BABBLE["schema_p"] * (k - len(from_dream)))))
     bases = from_dream + from_schemas + ev.cells.pick(rng, k - len(from_dream) - len(from_schemas))
     rng.shuffle(bases)
     it = iter(bases)
-    table = None
-    if table_dir is not None:                        # one file per block: workers reload it when its name changes
-        import pickle
-        for old in Path(table_dir).glob("babble_bandit_*.pkl"):
-            old.unlink()
-        table = str(Path(table_dir) / f"babble_bandit_{seed}_{first}.pkl")
-        with open(table, "wb") as f:
-            pickle.dump(ev.cells.bandit, f, protocol=pickle.HIGHEST_PROTOCOL)
+    import pickle                                    # one file per block: workers reload it when its name changes
+    for old in Path(table_dir).glob("babble_bandit_*.pkl"):
+        old.unlink()
+    table = str(Path(table_dir) / f"babble_bandit_{seed}_{first}.pkl")
+    with open(table, "wb") as f:
+        pickle.dump(ev.cells.bandit, f, protocol=pickle.HIGHEST_PROTOCOL)
     per = 8
     tasks = []
     for a in range(0, n, per):
@@ -72,10 +66,10 @@ VIABLE: set = set()            # (learning directory, schema relations' keys) wh
 TRIES: dict = {}               # ... and how many checks each had
 
 
-def read_vocabulary(ev: Events, out: Path, scene: dict, old: RelationSet | None = None, *, check_goals: bool = True):
+def read_vocabulary(ev: Events, out: Path, scene: dict, old: RelationSet | None = None):
     """Relations from the event store, primitives, and the learning directory files.  Returns
     (all relations, vocabulary, primitive specs, report)."""
-    from .select import choose_primitives, primitive_relations, vocabulary_of
+    from .select import choose_primitives, vocabulary_of
     from ..explore.archive import Archive
     from ..explore.explore import NoGoalSeed, seed_goals
     from ..explore.primitive import DiscoveredPrimitive
@@ -90,10 +84,10 @@ def read_vocabulary(ev: Events, out: Path, scene: dict, old: RelationSet | None 
                                                    "explore_world": "scene"}, indent=1))   # archives hold scene states
     prims = choose_primitives(R, str(out / "probes.npz")) if len(R) else []
     vocabulary = vocabulary_of(R, prims)
-    while prims and check_goals:                        # keep primitives whose goal states can be reproduced
+    while prims:                                        # keep primitives whose goal states can be reproduced
         viable = []
         for p in prims:
-            rels = primitive_relations(vocabulary, p["target"])
+            rels = vocabulary                           # a schema's modes are made of the whole vocabulary
             tag = (str(out), p["target"], json.dumps([r.key() for r in rels]))   # per schema: one passing proves no other
             if tag in VIABLE:                           # reproduced before: stays viable
                 viable.append(p)

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+DIST_CUTOFF = 0.06                  # distance sensors report this (m) beyond it: the continuous barrier has faded
+
 
 def characteristic_length(half_extents):
     """Geometric mean diameter of a body's bounding box."""

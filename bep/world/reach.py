@@ -20,6 +20,7 @@ import multiprocessing as mp
 import time
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
 from .env import ASSET_DIR, HOME_Q
@@ -72,29 +73,23 @@ _B: dict = {}
 
 
 def _init():
-    from .objects import ObjWorld
-    env = ObjWorld({}, tag="reach", body="robot")
-    import mujoco
-    _B.update(env=env, mujoco=mujoco,
-              robot=[b for b in env.robot_bids], table=env.table_gid)
+    from .objects import ObjWorld                         # (bep.world.objects imports this module)
+    _B["env"] = ObjWorld({}, tag="reach", body="robot")
 
 
 def _touches_table(env, q) -> bool:
-    mj = _B["mujoco"]
-    d = env._ik_data
+    d, m = env._ik_data, env.model
     d.qpos[env.arm_qadr] = q
     d.qpos[env.finger_qadr] = 0.04
-    mj.mj_forward(env.model, d)
-    m = env.model
-    for b in _B["robot"]:                                 # every link of the arm and hand above the table top
-        if d.xpos[b][2] < -0.005 and b != 0:
-            return True
+    mujoco.mj_forward(m, d)
+    if any(d.xpos[b][2] < -0.005 for b in env.robot_bids):   # every link of the arm and hand above the table top
+        return True
     for i in range(d.ncon):
         c = d.contact[i]
         g1, g2 = int(c.geom1), int(c.geom2)
-        if _B["table"] in (g1, g2):
-            other = g2 if g1 == _B["table"] else g1
-            if int(m.geom_bodyid[other]) in _B["robot"] and c.dist < 0:
+        if env.table_gid in (g1, g2):
+            other = g2 if g1 == env.table_gid else g1
+            if int(m.geom_bodyid[other]) in env.robot_bids and c.dist < 0:
                 return True
     return False
 

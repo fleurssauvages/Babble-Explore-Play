@@ -47,12 +47,12 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from ..config import CONTROL_DT, EXEC, EXPLORE, GRIP_MAX, PROBE, z_scale
+from ..config import EXPLORE, GRIP_MAX, PROBE, z_scale
 from ..world.env import HOME_Q
 from ..world.env import ee_down_rot, yaw_rot
 from ..world.geometry import characteristic_length, hand_from_axis, mat_rotvec, quat_to_mat, rotvec_mat
 from ..world.hog import GRIP_CLOSE, GRIP_HOLD, GRIP_OPEN, TRAIN_REGION, GConfig, precheck, realize, teleport_ik
-from ..world.objects import (FIXTURES, HAND_HOME, LEGACY_TYPES, TYPES, VIEW_S, Spot, is_fixture, kind_shape, pair_world,
+from ..world.objects import (FIXTURES, HAND_HOME, TYPES, VIEW_S, Spot, is_fixture, kind_shape, pair_world,
                              swap_view)
 from ..world.relations import (CC, CLOSING, FACE_ANY, FACE_NAMES, HC, SC, Z_AXIS, Z_OPEN, Z_PEX, Z_QX, Z_QY, RelationSet,
                                axis_code,
@@ -84,7 +84,7 @@ _DERIVED: dict = {}          # (probes key, vocabulary key) -> what every primit
 def _vocabulary_key(R) -> str:
     """The content of a relation set (names, kinds, face patterns, joint members)."""
     import hashlib
-    h = hashlib.sha1(repr(R._rest_tilt).encode())
+    h = hashlib.sha1(repr(R.rest_tilt).encode())
     for r in R:
         h.update(repr((r.name, r.kind, r.faces, sorted(r.flags.items()), r.delta)).encode())
         if r.members is not None:
@@ -92,15 +92,23 @@ def _vocabulary_key(R) -> str:
     return h.hexdigest()
 
 
-def probes_key(path) -> tuple:
-    st = Path(path).stat()
-    return (str(Path(path).resolve()), st.st_mtime_ns, st.st_size)
+def file_sig(*paths) -> tuple:
+    """What identifies the files' versions (path, modification time, size; None for a missing file): cached
+    objects built from them are rebuilt when it changes."""
+    out = []
+    for f in paths:
+        try:
+            st = Path(f).stat()
+            out.append((str(Path(f).resolve()), st.st_mtime_ns, st.st_size))
+        except FileNotFoundError:
+            out.append((str(f), None, None))
+    return tuple(out)
 
 
 def load_probes(path) -> dict:
     """The probe arrays of probes.npz, one read-only copy per file and process shared by every primitive (a worker
     holds several primitives: each with its own copy, tens of MB each); reloaded when the file changes."""
-    key = probes_key(path)
+    key = file_sig(path)[0]
     if key not in _PROBES:
         for k in [k for k in _PROBES if k[0] == key[0]]:
             del _PROBES[k]                                   # an older version of the same file
@@ -114,11 +122,10 @@ def load_probes(path) -> dict:
     return _PROBES[key]
 
 
-def load_end_states(path: Path, fallback_pair: tuple) -> tuple:
-    """Successful execution endpoints and the world in which they were recorded."""
+def load_end_states(path: Path) -> tuple:
+    """Successful execution endpoints (ends.npz) and the pair of kinds of the schema that recorded them."""
     with np.load(path, allow_pickle=False) as data:
-        pair = tuple(map(str, data["pair"])) if "pair" in data else tuple(fallback_pair)
-        return pair, data["states"], data["ctrls"]
+        return tuple(map(str, data["pair"])), data["states"], data["ctrls"]
 
 
 def base_spot(env, n) -> Spot:
@@ -129,34 +136,30 @@ def base_spot(env, n) -> Spot:
 
 
 class DiscoveredPrimitive:
-    def __init__(self, relations: RelationSet, target: str, *, kinds: tuple | None = None,
-                 probes: str | None = None, steps: dict | None = None, scene: str | None = None) -> None:
+    def __init__(self, relations: RelationSet, target: str, *, probes: str, kinds: tuple | None = None,
+                 scene: str | None = None) -> None:
         self.R = relations
         self.scene = scene                        # the learning scene its states live in (None: pair worlds)
         self.composed: list = []                  # scenes composed by the learning's dreams (start states)
-        self.target = target                      # the primitive's key
-        self.goal_rel = target                    # the relation it makes
-        r = relations.get(self.goal_rel)
+        self.target = target                      # the primitive's key: the relation it makes
+        r = relations.get(target)
         if r.kind not in (CC, SC, HC):
             raise ValueError(f"unsupported relation kind {r.kind}")
         self.kind = r.kind
         self.rel_target = r
-        self.goal_mode = relations.bit(self.goal_rel)
+        self.goal_mode = relations.bit(target)
         # the hand-object relations under which X follows the hand (learned: their persistence under the hand's
         # moves, bep.babble.events): a hop then aims the hand where the node puts X (bep.motor.hog_motor.hand_target)
         self.carry_mask = sum(relations.bit(h.name) for h in relations.hc if h.carries)
         self.carry_rels = [h for h in relations.hc if h.carries]
+        self.hand_mask = sum(relations.bit(h.name) for h in relations.hc)     # the hand-object relations' bits
         self.name = f"prim_{target}"
-        self.eps = _ConstDict(EXPLORE["eps"])
-        self.steps = dict(steps or EXPLORE["step0"])
-        self.probes = load_probes(probes) if probes and Path(probes).exists() else None
-        self._derived_key = (probes_key(probes), _vocabulary_key(relations)) if self.probes is not None else None
-        self.probe_pairs = []
-        if self.probes is not None:
-            names = self.probes.get("types", LEGACY_TYPES)
-            self.probe_pairs = [(str(names[a]), str(names[b])) for a, b in self.probes["pair"]]
+        self.steps = dict(EXPLORE["step0"])
+        self.probes = load_probes(probes)
+        self._derived_key = (file_sig(probes)[0], _vocabulary_key(relations))
+        names = self.probes["types"]
+        self.probe_pairs = [(str(names[a]), str(names[b])) for a, b in self.probes["pair"]]
         self.kinds = tuple(kinds) if kinds else self._dominant_kinds()
-        self.target_tilt = self.R.rest_tilt
         # coordinates of z that tell two instances of the target relation apart (goal_gap)
         self.goal_slice = {SC: np.array([Z_QX]), HC: np.array([5, 6, 7, 8, 9, 10, Z_OPEN]),
                            CC: np.array([0, 1, 2])}[self.kind]
@@ -171,14 +174,12 @@ class DiscoveredPrimitive:
             self.training_pairs = tuple(sorted(set(self.training_pairs) | {(self.kinds[0], "spot")}))
         self.chain: list = []                     # (pair of kinds, end states, controls) from earlier primitives
         self.metric: dict = {}                    # mode -> learned distance weights (default: W)
-        self.pools = self._member_pools() if self.probes is not None else {}
+        self.pools = self._member_pools()
 
     # ------------------------------------------------------------ data from the probe
     def _shared(self, name: str, fn):
         """``fn()``, computed once per probes file and vocabulary in this process: every primitive of a vocabulary
         (exploration's, the library's, one per schema) derives the same from the probe."""
-        if self._derived_key is None:
-            return fn()
         k = (*self._derived_key, name)
         if k not in _DERIVED:
             for old in [d for d in _DERIVED if d[0] == k[0] and d[1] != k[1]]:
@@ -189,9 +190,8 @@ class DiscoveredPrimitive:
     @property
     def table_goal(self) -> bool:
         """Also explored with the table as Y (see the module's docstring)."""
-        return (self.scene is not None and EXPLORE["table_goal"] and self.kind == CC and not self.y_spot
-                and not self.x_is_part and not self.y_is_part
-                and self.rel_target.faces[1] in (FACE_ANY, FACE_NAMES.index("+z")))
+        return (self.scene is not None and self.accepts_spot and not self.y_spot and not self.x_is_part
+                and not self.y_is_part)
 
     def world(self, pair=None, body: str | None = None):
         """The world configurations are realised and archived states restored in: the learning scene (its
@@ -252,35 +252,31 @@ class DiscoveredPrimitive:
     def _dominant_kinds(self) -> tuple:
         """The pair of body kinds the target relation was observed with most often in the probe (either
         role order); object-object primitives need a free X."""
-        if self.probes is None:
-            raise ValueError("primitive kinds or probe data are required")
         if self.kind == HC:                       # hand-object: the body kinds of the events where it held
-            holds = self._holds("ev")[self.goal_rel]
+            holds = self._holds("ev")[self.target]
             pairs = [self.probe_pairs[i] for i in self.probes["ev_probe"][holds]]
             if not pairs:
-                raise ValueError(f"relation {self.goal_rel} never held in the probe")
+                raise ValueError(f"relation {self.target} never held in the probe")
             subject = Counter(p[0] for p in pairs).most_common(1)[0][0]
             return Counter(p for p in pairs if p[0] == subject).most_common(1)[0][0]
         s2, pairs = self.oriented()
-        holds = self._holds("s2")[self.goal_rel]
+        holds = self._holds("s2")[self.target]
         if self.kind == SC:
             holds = holds & (s2[:, VIEW_S.A_art] > 0)
         c = Counter(p for p, h in zip(pairs, holds) if h and (self.kind == SC or not is_fixture(p[0])))
         if not c:
-            raise ValueError(f"relation {self.goal_rel} never held with a free subject in the probe")
+            raise ValueError(f"relation {self.target} never held with a free subject in the probe")
         return c.most_common(1)[0][0]
 
     def observed_roles(self, share: float = 0.05) -> list:
         """Every (X kind, Y kind) the target relation held with in the probe, for at least ``share`` of its
         occurrences (hand-object and state relations: Y is irrelevant, recorded as "")."""
-        if self.probes is None:
-            return [tuple(self.kinds)]
         if self.kind == HC:
-            holds = self._holds("ev")[self.goal_rel]
+            holds = self._holds("ev")[self.target]
             c = Counter((self.probe_pairs[i][0], "") for i in self.probes["ev_probe"][holds])
         else:
             s2, pairs = self.oriented()
-            holds = self._holds("s2")[self.goal_rel]
+            holds = self._holds("s2")[self.target]
             if self.kind == SC:
                 holds = holds & (s2[:, VIEW_S.A_art] > 0)
             c = Counter((p[0], "") if self.kind == SC else p for p, h in zip(pairs, holds) if h)
@@ -331,15 +327,16 @@ class DiscoveredPrimitive:
         table or another body", ObjWorld.support_spec)."""
         if self.kind == CC:
             if target is None:
-                return getattr(env, "ref", "B")
-            if isinstance(target, str) and target not in getattr(env, "cubes", [target]):
-                return getattr(env, "ref", target)      # single-body world: the virtual reference
+                return env.ref
+            if isinstance(target, str) and target not in env.cubes:
+                return env.ref                          # single-body world: the virtual reference
             return target
-        if x in getattr(env, "fixtures", {}):
+        if x in env.fixtures:
             return base_spot(env, x)
         return Spot(0.0, 0.0, 0.0, support=True)
 
-    def accepts_spot(self, env, x: str) -> bool:
+    @property
+    def accepts_spot(self) -> bool:
         """Whether this learned object relation can hold with the table as Y: its face of Y accepts the table's
         top (the table spot's +z)."""
         return self.kind == CC and self.rel_target.faces[1] in (FACE_ANY, FACE_NAMES.index("+z"))
@@ -357,18 +354,13 @@ class DiscoveredPrimitive:
             z[..., 0:3] = 0.0                    # a grasp is the hand relative to X: X's pose relative to the table
             z[..., 3:5] = 0.0                    # is not part of it (lifted or not is the mode: support contact)
         raw_mode = self.R.mode(sens, S, features=features)
-        on_table = features[0]["c_xt"]           # with a table spot as reference: X touches its support
         mode = np.where((raw_mode & self.goal_mode) != 0, self.goal_mode, raw_mode)
         held = np.zeros(np.shape(raw_mode), bool)      # the hand holds X: a carry relation's grip, X anywhere
         for h in self.carry_rels:
-            held = held | h.grips_f(features[1])
-        out = {"z": z, "mode": mode, "raw_mode": raw_mode, "held": held, "tiltB": features[0]["tilt_y"],
-               "B_speed": np.linalg.norm(sens[..., S.B_vel], axis=-1) / characteristic_length(sens[..., S.B_ext]),
-               "A_speed": np.linalg.norm(sens[..., S.A_vel], axis=-1) / characteristic_length(sens[..., S.A_ext]),
-               "width_m": features[1]["width_m"],
-               "on_table": on_table}
-        out["pXY"] = out["z"][..., 0:3]
-        return out
+            held = held | h.holds_f(features[1])
+        return {"z": z, "mode": mode, "raw_mode": raw_mode, "held": held, "tiltB": features[0]["tilt_y"],
+                "B_speed": np.linalg.norm(sens[..., S.B_vel], axis=-1) / characteristic_length(sens[..., S.B_ext]),
+                "A_speed": np.linalg.norm(sens[..., S.A_vel], axis=-1) / characteristic_length(sens[..., S.A_ext])}
 
     def is_goal(self, rel):
         return rel["mode"] == self.goal_mode
@@ -378,14 +370,8 @@ class DiscoveredPrimitive:
         (a goal node is tracked by its own instance, any instance of the relation being a goal)."""
         return np.abs(np.asarray(z)[..., self.goal_slice] - np.asarray(z_target)[..., self.goal_slice]).sum(axis=-1)
 
-    def safety(self, rel, dt: float = CONTROL_DT):
-        """Leave Y alone: its tilt (relative to the learned resting tilt) and its speed, priced like time
-        spent away from the goal."""
-        w = EXEC["side_effect_weight"] * EXEC["phi_weight"] * dt
-        return w * (rel["tiltB"] / self.R.rest_tilt + rel["B_speed"])
-
     def failed(self, rel):
-        return "knocked_Y" if np.any(rel["tiltB"] > EXPLORE["knock_factor"] * self.target_tilt) else None
+        return "knocked_Y" if np.any(rel["tiltB"] > EXPLORE["knock_factor"] * self.R.rest_tilt) else None
 
     def transient(self, rel) -> bool:
         """X moving freely: no discovered relation holds and X is not at rest (falling, tipping)."""
@@ -436,12 +422,11 @@ class DiscoveredPrimitive:
     def precheck(self, cfg: GConfig, ctx) -> bool:
         return precheck(cfg, ctx) is None
 
-    def realize(self, env, cfg: GConfig, ctx, q_hint=None, backdrop=None, rng=None):
-        """Realise cfg in the primitive's world (``env`` is ignored, kept for the baseline API); in a scene, the
-        bystanders from ``backdrop`` (a state of it) where they stand clear (bep.world.hog.lay_bystanders)."""
+    def realize(self, cfg: GConfig, ctx, q_hint=None, backdrop=None, rng=None):
+        """Realise cfg in the primitive's world; in a scene, the bystanders from ``backdrop`` (a state of it) where
+        they stand clear (bep.world.hog.lay_bystanders)."""
         cfg = cfg.copy()
         cfg.pair = ctx_pair(ctx)
-        cfg.park = self.virtual_y
         cfg.virtual_y = self.virtual_y
         scene = self.world_of(ctx) if self.scene is not None else None
         r = realize(cfg, ctx, q_hint=q_hint, settle_s=EXPLORE["settle_s"], world=scene, backdrop=backdrop, rng=rng)
@@ -449,7 +434,7 @@ class DiscoveredPrimitive:
             return r
         env, state, ctrl, _ = r
         rel = self.rel(env, env.sensors())
-        if rel["tiltB"] > self.target_tilt:
+        if rel["tiltB"] > self.R.rest_tilt:
             return "unsettled"
         return state, ctrl, rel
 
@@ -515,10 +500,7 @@ class DiscoveredPrimitive:
         """An archived node's configuration, read in a scratch copy of its world's data (the world itself
         may be running a call: restoring into it would teleport its bodies)."""
         pair = ctx_pair(nd.B_pose)
-        # Archives produced by bep.learn store floating-hand states even when the solver drives the arm.
-        env = self.world(pair, body="float")
-        if env.nstate != nd.state.size:
-            env = self.world(pair, body="robot")
+        env = self.world(pair, body="float")             # archived states are the floating hand's
         scratch = getattr(env, "_scratch", None)
         if scratch is None:
             scratch = env._scratch = mujoco.MjData(env.model)
@@ -548,15 +530,9 @@ class DiscoveredPrimitive:
             return sx
         return (sx + kind_shape(pair[1]).length) / 2.0
 
-    def propose(self, cfg: GConfig, rng, op: str | None = None) -> tuple[str, GConfig]:
-        op = op or str(rng.choice(EXPLORE["ops"]))
+    def propose(self, cfg: GConfig, rng, op: str) -> tuple[str, GConfig]:
+        """A backward step of operator ``op`` from cfg (one the primitive has: bep.explore.explore.Arms)."""
         c = cfg.copy()
-        if op == "swap" and len(self.training_pairs) == 1:
-            op = "joint" if (self.x_is_part or self.y_is_part) else "XY"
-        if op == "joint" and not (self.x_is_part or self.y_is_part):
-            op = "XY"
-        if op == "XY" and self.x_is_part:
-            op = "joint"
         if op == "swap":
             pairs = [p for p in self.training_pairs if p != cfg.pair]
             pair = pairs[int(rng.integers(len(pairs)))]
@@ -567,7 +543,7 @@ class DiscoveredPrimitive:
             else:
                 c.qy = float(np.clip(c.qy + rng.normal(0, EXPLORE["joint_step"]), 0, 1))
             return "joint", c
-        if op == "rel" and self.pools:
+        if op == "rel":
             name = str(rng.choice(sorted(self.pools)))
             pool = self.pools[name]
             j = int(rng.integers(len(pool[1])))
@@ -582,8 +558,6 @@ class DiscoveredPrimitive:
                 c.width = float(np.clip(pool[3][j] * unit, 0, GRIP_MAX))
                 c.grip = int(rng.choice([GRIP_OPEN, GRIP_CLOSE, GRIP_HOLD]))
             return f"rel:{name}", c
-        if op == "rel":
-            op = "EX"
         if op in ("XY", "EX"):
             v = rng.normal(size=3)
             v /= np.linalg.norm(v)
@@ -800,7 +774,7 @@ class DiscoveredPrimitive:
                (np.linalg.norm(s2[:, S.B_vel], axis=1) < PROBE["rest_speed"] * characteristic_length(s2[:, S.B_ext]))
         if self.kind != CC:
             same = np.array([p[0] == self.kinds[0] for p in pairs])
-            ok = same & rest & ~self.R.holds_all(s2, S)[self.goal_rel]
+            ok = same & rest & ~self.R.holds_all(s2, S)[self.target]
         else:
             # a table spot as Y: X resting on the table wherever the probe left it relative to the other body
             same = np.array([p[0] == self.kinds[0] if self.y_spot else p == self.kinds for p in pairs])
@@ -811,7 +785,7 @@ class DiscoveredPrimitive:
                 ok &= f["c_xt"]
         return np.nonzero(ok)[0]
 
-    def sample_start(self, rng, chain: bool | None = None):
+    def sample_start(self, rng):
         """A start configuration: with probability composed_p (in a scene, once dreams composed some), a scene
         recombined from memory with the hand at home; else with probability chain_p (when earlier primitives
         exist), an end state of one of their executed calls (``_start_from_end``; an ordinary start when none can
@@ -819,26 +793,23 @@ class DiscoveredPrimitive:
         the roles as in a probe rest state in which the target does not hold.
         Returns (cfg, pair world, z, mode)."""
         from ..world.hog import _place
-        if self.probes is None:
-            raise RuntimeError("probe data needed for start states")
         if not hasattr(self, "_start_rows"):
             self._start_rows = self._start_rows_of()
         pair = self.kinds
         env = self.world()
-        if self.table_goal and chain is None and rng.random() < EXPLORE["table_p"]:
+        if self.table_goal and rng.random() < EXPLORE["table_p"]:
             got = self._stacked_start(rng)                   # the table as Y, X on another body
             if got is not None:
                 return got
-        if self.composed and chain is None and rng.random() < EXPLORE["composed_p"]:
+        if self.composed and rng.random() < EXPLORE["composed_p"]:
             got = self._scene_start(rng, self.composed[int(rng.integers(len(self.composed)))])
             if got is not None:                              # one of babble's restart states, roles drawn
                 return got
-        if self.chain and (rng.random() < EXPLORE["chain_p"] if chain is None else chain):
+        if self.chain and rng.random() < EXPLORE["chain_p"]:
             try:
                 return self._start_from_end(rng)            # where an earlier primitive actually ended
-            except RuntimeError:                            # none could be set up: an ordinary start (unless
-                if chain:                                   # a chained one was required)
-                    raise
+            except RuntimeError:                            # none could be set up: an ordinary start
+                pass
         ctx = self.sample_ctx(rng, pair)
         if self.kind == HC and not self.x_is_part:          # X resting on the table under the reference
             sx = kind_shape(pair[0])
@@ -848,7 +819,7 @@ class DiscoveredPrimitive:
             row = int(rng.choice(self._start_rows))
             cfg = self.cfg_from_view(self._s2o[row], np.r_[HOME_Q, 255.0], self._s2o_pairs[row])
             cfg = self.retarget(cfg, pair)                  # in Y's units (a table spot: same relative layout)
-        cfg.park = cfg.virtual_y = self.virtual_y
+        cfg.virtual_y = self.virtual_y
         d = env.data
         env.reset_robot()                                   # the hand (or the arm) at home, fingers open
         env.turn_home_hand(rng)                             # ... turned by a random yaw (floating hand)
@@ -873,7 +844,7 @@ def set_reference(env, ctx) -> None:
 def restore(env, state, ctrl, ctx):
     """Set a world to an archived state; in a pair world, fixture bases (model-level poses) come from the context."""
     for role, k in zip(("A", "B"), ctx_pair(ctx)):
-        if is_fixture(k) and role in getattr(env, "fixtures", {}):
+        if is_fixture(k) and role in env.fixtures:
             env.place_fixture(role, *ctx[:3])
     set_reference(env, ctx)
     env.set_state(state, ctrl)
@@ -896,15 +867,3 @@ def z_of(cfg: GConfig, kind=CC) -> np.ndarray:
     return np.concatenate([pn, sym_code(cfg.yawXY, sx.sym), pen, axis_code(np.asarray(cfg.rEX)[:, CLOSING], sx.sym),
                            [cfg.width / unit, cfg.qx, cfg.qy]])
 
-
-
-class _ConstDict(dict):
-    def __init__(self, v):
-        super().__init__()
-        self.v = v
-
-    def __getitem__(self, k):
-        return self.v
-
-    def get(self, k, default=None):
-        return self.v

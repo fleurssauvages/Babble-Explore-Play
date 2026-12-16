@@ -8,7 +8,7 @@ Per learning directory:
 * executor: each schema's last executor success (exploration's own test), and (``--exec n``) its success from n
   fixed start states (the same seeds for every directory: the comparable measure);
 * tasks (``--tasks n``): bep.brain.solve on
-  cubes4 (tower DCBA, restack DCBA>ABCD), n episodes on the floating hand (motor hog, plan once), success rate and median time;
+  cubes4 (tower DCBA, restack DCBA>ABCD), n episodes on the floating hand (motor hog), success rate and median time;
 The map's own calibration is reported at every sleep in epochs.jsonl (bep.explore.qmap).
 """
 from __future__ import annotations
@@ -70,7 +70,7 @@ def executor_fixed(d: Path, n: int, pool) -> dict:
 
 def tasks(d: Path, n: int, seed: int = 100, task: str = "tower") -> dict:
     cmd = [sys.executable, "-m", "bep.brain.solve", "--scene", "cubes4", "--task", task,
-           "--plan-once", "--motor", "hog", "--learning", str(d), "--episodes", str(n), "--seed", str(seed), "--json"]
+           "--motor", "hog", "--learning", str(d), "--episodes", str(n), "--seed", str(seed), "--json"]
     p = subprocess.run(cmd, capture_output=True, text=True)
     line = next((ln for ln in p.stdout.splitlines() if ln.startswith("SUMMARY ")), None)
     if line is None:
