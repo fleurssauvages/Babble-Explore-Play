@@ -20,12 +20,13 @@ from pathlib import Path
 
 import numpy as np
 
-CAMERA = dict(lookat=(0.55, 0.0, 0.08), distance=1.25, azimuth=150.0, elevation=-28.0)
+FORMAT_VERSION = 1
+CAMERA = dict(lookat=(0.55, 0.0, 0.08), distance=1.25, azimuth=150.0, elevation=-28.0)   # as bep.world.clips
 
 
 class StateLog:
-    """Records the simulation state at every ``frame()`` (called each control step during execution); ``hold``
-    and ``save`` end a recording."""
+    """Records the simulation state at every ``frame()`` (called each control step during execution), with the
+    interface of bep.world.clips.Recorder (frame, hold, save)."""
 
     def __init__(self, env, path: str | Path, meta: dict | None = None):
         self.env, self.path, self.meta = env, Path(path), dict(meta or {})
@@ -49,7 +50,7 @@ class StateLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         meta = {k: (json.dumps(v, default=str) if isinstance(v, (dict, list, tuple)) else v) for k, v in self.meta.items()}
         tmp = self.path.with_name(f"{self.path.stem}.{os.getpid()}.tmp.npz")
-        np.savez_compressed(tmp, control_dt=np.asarray(CONTROL_DT),
+        np.savez_compressed(tmp, replay_format_version=np.asarray(FORMAT_VERSION), control_dt=np.asarray(CONTROL_DT),
                             state_time=np.asarray(self.rows["time"], float),
                             **{k: np.asarray(self.rows[k]) for k in self.rows if k != "time"},
                             body_pos=self.body_pos, body_quat=self.body_quat,
@@ -58,10 +59,35 @@ class StateLog:
         return self.path
 
 
+class Tee:
+    """Several recorders driven as one (a clip and a state log)."""
+
+    def __init__(self, *recs):
+        self.recs = [r for r in recs if r is not None]
+
+    def frame(self, force: bool = False) -> None:
+        for r in self.recs:
+            r.frame(force)
+
+    def hold(self, seconds: float) -> None:
+        for r in self.recs:
+            r.hold(seconds)
+
+    def save(self) -> None:
+        for r in self.recs:
+            r.save()
+
+
 # ------------------------------------------------------------------ loading
 def load_recording(path: str | Path) -> dict:
-    with np.load(Path(path).expanduser()) as z:
-        out = {k: z[k] for k in z.files}
+    path = Path(path).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(path)
+    with np.load(path, allow_pickle=False) as z:
+        missing = sorted({"state_time", "qpos", "qvel", "meta_scene", "meta_body"} - set(z.files))
+        if missing:
+            raise ValueError(f"{path}: not a recording (missing {', '.join(missing)})")
+        out = {k: np.asarray(z[k]).copy() for k in z.files}
     for k in [k for k in out if k.startswith("meta_")]:
         out[k] = out[k].item() if out[k].shape == () else out[k]
     return out
@@ -69,12 +95,19 @@ def load_recording(path: str | Path) -> dict:
 
 def _world(rec: dict):
     """The recorded scene, rebuilt (same model layout), with the recorded model-level body poses."""
+    from .world.objects import body_kind, use_body
     from .world.scenes import SCENES, build_scene
-    env = build_scene(SCENES[str(rec["meta_scene"])], f"replay{os.getpid()}", body=str(rec["meta_body"]))
+    body, kind = str(rec["meta_body"]), body_kind()
+    use_body(body)
+    try:
+        env = build_scene(SCENES[str(rec["meta_scene"])], f"replay{os.getpid()}", body=body)
+    finally:
+        use_body(kind)
     m = env.model
     if m.nq != rec["qpos"].shape[1] or m.nv != rec["qvel"].shape[1]:
         raise ValueError("the scene rebuilt differs from the recorded one (the scene definition changed since)")
-    m.body_pos[:], m.body_quat[:] = rec["body_pos"], rec["body_quat"]
+    if rec.get("body_pos") is not None and rec["body_pos"].shape == m.body_pos.shape:
+        m.body_pos[:], m.body_quat[:] = rec["body_pos"], rec["body_quat"]
     return env
 
 
@@ -82,8 +115,13 @@ def _set_state(env, rec: dict, i: int) -> None:
     import mujoco
     d = env.data
     d.time = float(rec["state_time"][i])
-    d.qpos[:], d.qvel[:], d.act[:], d.ctrl[:] = rec["qpos"][i], rec["qvel"][i], rec["act"][i], rec["ctrl"][i]
-    d.mocap_pos[:], d.mocap_quat[:] = rec["mocap_pos"][i], rec["mocap_quat"][i]
+    d.qpos[:], d.qvel[:] = rec["qpos"][i], rec["qvel"][i]
+    if env.model.na and len(rec.get("act", [])):
+        d.act[:] = rec["act"][i]
+    if env.model.nu and len(rec.get("ctrl", [])):
+        d.ctrl[:] = rec["ctrl"][i]
+    if env.model.nmocap and len(rec.get("mocap_pos", [])):
+        d.mocap_pos[:], d.mocap_quat[:] = rec["mocap_pos"][i], rec["mocap_quat"][i]
     mujoco.mj_forward(env.model, d)
 
 
@@ -193,7 +231,10 @@ def export_video(path, out, *, speed: float = 1.0, fps: float | None = None, wid
     rec = load_recording(path)
     env = _world(rec)
     rel, first, last = _frames(rec["state_time"], start_s, end_s)
-    fps = 1.0 / float(rec["control_dt"]) if fps is None else float(fps)
+    dt = float(rec.get("control_dt", np.nan))
+    if not np.isfinite(dt) or dt <= 0:
+        dt = float(np.median(np.diff(rel[first:last + 1]))) if last > first else 0.01
+    fps = (1.0 / dt) if fps is None else float(fps)
     times = np.arange(rel[first], rel[last] + 0.5 * speed / fps, speed / fps)
     idx = np.clip(np.searchsorted(rel, times, side="left"), first, last)
     m = env.model

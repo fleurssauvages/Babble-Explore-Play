@@ -1,7 +1,6 @@
 """Progress on interactive terminals, with room for ordinary log lines."""
 from __future__ import annotations
 
-import os
 import sys
 import threading
 import time
@@ -12,6 +11,7 @@ def run_main(main) -> None:
     """Run a command's ``main`` and exit quietly when its output stream has gone away (a pipe whose reader closed,
     some terminal wrappers): Python would otherwise report a BrokenPipeError while flushing at exit.  Exit code 0
     when ``main`` finished, 1 when the broken stream interrupted it."""
+    import os
     finished = False
     try:
         main()

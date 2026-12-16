@@ -1,61 +1,99 @@
-"""Watson-Peters LBPS temperature of the MPPI weights (as the reference controller, Franka_MPPI)."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
-
 import numpy as np
 
 
-def _score(c: np.ndarray, alpha: float, delta: float, rho: float, spread: float) -> float:
-    """The LBPS objective: the weighted mean return less a penalty on the effective sample size."""
+@dataclass(frozen=True)
+class LBPSResult:
+    temperature: float
+    alpha: float
+    ess: float
+    score: float
+    finite_count: int
+    reward_norm: float
+    expected_return: float
+
+
+def _score_finite(c: np.ndarray, alpha: float, delta: float, rho: float, reward_norm: float):
+    """LBPS objective for an already-filtered finite cost vector.
+
+    Temperature search evaluates this function dozens of times per controller
+    update; filtering and slicing the same cost vector on every evaluation was
+    avoidable Python/NumPy overhead.
+    """
+    if c.size == 0:
+        return -math.inf, 0.0, -math.inf
     w = np.exp(np.clip(-alpha * (c - rho), -745.0, 0.0))
-    sw, sw2 = float(np.sum(w)), float(np.sum(w * w))
+    sw = float(np.sum(w))
+    sw2 = float(np.sum(w * w))
+    if sw <= 0.0 or sw2 <= 0.0:
+        return -math.inf, 0.0, -math.inf
     ess = sw * sw / sw2
-    return float(np.sum(w * (-c)) / sw) - spread * math.sqrt((1.0 - delta) / (delta * max(ess, 1e-300)))
+    expected_return = float(np.sum(w * (-c)) / sw)
+    penalty = reward_norm * math.sqrt((1.0 - delta) / (delta * max(ess, 1e-300)))
+    return expected_return - penalty, ess, expected_return
 
 
-def lbps_temperature(costs, delta: float, iterations: int = 32) -> float:
-    """The temperature of the weights exp(-cost / temperature) over finite ``costs``: the inverse of the alpha that
-    maximises the LBPS objective (bracketed by doubling, then golden-section search).  The objective's reward norm
-    is the costs' spread (invariant to a common baseline); 1 when they do not spread."""
-    c = np.asarray(costs, dtype=np.float64).reshape(-1)
-    rho = float(np.min(c))
-    spread = float(np.max(c) - rho)
-    if c.size <= 1 or spread <= 1e-12:
-        return 1.0
+def optimize_lbps_temperature(costs, *, delta: float, fallback_temperature: float, iterations: int = 32) -> LBPSResult:
+    """Watson-Peters LBPS temperature optimization, matching the reference controller."""
+    values = np.asarray(costs, dtype=np.float64).reshape(-1)
+    finite = values[np.isfinite(values)]
+    fallback_alpha = 1.0 / max(float(fallback_temperature), 1e-300)
+    if finite.size == 0:
+        return LBPSResult(float(fallback_temperature), fallback_alpha, 0.0, -math.inf, 0, 0.0, -math.inf)
+    rho = float(np.min(finite))
+    spread = float(np.max(finite) - rho)
+    # LBPS must be invariant to an additive cost baseline: MPPI weights only
+    # depend on cost differences.  Using max(abs(cost)) makes a large common
+    # task baseline artificially force alpha -> 0 (uniform weights).  Use the
+    # centered infinity norm, which for c-rho is exactly the finite cost spread.
+    reward_norm = spread
+    if finite.size <= 1 or spread <= 1e-12 or reward_norm <= 1e-15:
+        score, ess, er = _score_finite(finite, fallback_alpha, delta, rho, reward_norm)
+        return LBPSResult(float(fallback_temperature), fallback_alpha, ess, score, int(finite.size), reward_norm, er)
 
-    def score(a: float) -> float:
-        return _score(c, a, delta, rho, spread)
-
-    score0 = score(0.0)
+    score0, _, _ = _score_finite(finite, 0.0, delta, rho, reward_norm)
     alpha1 = 1.0 / spread
+    score1, _, _ = _score_finite(finite, alpha1, delta, rho, reward_norm)
     left, right = 0.0, alpha1
-    if score(alpha1) > score0:
-        prevprev, prev, prev_score = 0.0, alpha1, score(alpha1)
+    if score1 > score0:
+        prevprev, prev, prev_score = 0.0, alpha1, score1
+        bracketed = False
         for _ in range(40):
             nxt = prev * 2.0
-            nxt_score = score(nxt)
+            nxt_score, _, _ = _score_finite(finite, nxt, delta, rho, reward_norm)
             if nxt_score <= prev_score:
                 left, right = prevprev, nxt
+                bracketed = True
                 break
             prevprev, prev, prev_score = prev, nxt, nxt_score
-        else:
-            return 1.0 / prev
+        if not bracketed:
+            score, ess, er = _score_finite(finite, prev, delta, rho, reward_norm)
+            return LBPSResult(1.0 / max(prev, 1e-300), prev, ess, score, int(finite.size), reward_norm, er)
 
     golden = 0.6180339887498949
     a, b = left, right
-    x1, x2 = b - golden * (b - a), a + golden * (b - a)
-    f1, f2 = score(x1), score(x2)
+    c = b - golden * (b - a)
+    d = a + golden * (b - a)
+    fc, _, _ = _score_finite(finite, c, delta, rho, reward_norm)
+    fd, _, _ = _score_finite(finite, d, delta, rho, reward_norm)
     for _ in range(max(8, int(iterations))):
-        if f1 > f2:
-            b, x2, f2 = x2, x1, f1
-            x1 = b - golden * (b - a)
-            f1 = score(x1)
+        if fc > fd:
+            b, d, fd = d, c, fc
+            c = b - golden * (b - a)
+            fc, _, _ = _score_finite(finite, c, delta, rho, reward_norm)
         else:
-            a, x1, f1 = x1, x2, f2
-            x2 = a + golden * (b - a)
-            f2 = score(x2)
+            a, c, fc = c, d, fd
+            d = a + golden * (b - a)
+            fd, _, _ = _score_finite(finite, d, delta, rho, reward_norm)
     alpha = 0.5 * (a + b)
-    if score0 >= score(alpha):
+    score, ess, er = _score_finite(finite, alpha, delta, rho, reward_norm)
+    if score0 >= score:
         alpha = 0.0
-    return 1.0 / max(alpha, 1e-14 / spread)
+        score, ess, er = _score_finite(finite, alpha, delta, rho, reward_norm)
+    if alpha <= 1e-14 / spread:
+        alpha = 1e-14 / spread
+        score, ess, er = _score_finite(finite, alpha, delta, rho, reward_norm)
+    return LBPSResult(1.0 / alpha, alpha, ess, score, int(finite.size), reward_norm, er)

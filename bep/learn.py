@@ -9,9 +9,9 @@ Epoch k:
     yields schemas;
   * sleep (between epochs only): the relations are re-read from every stored event (bep.babble.events) and the
     archives remapped to the new vocabulary; then the dream (bep.brain.mind), the cost-to-go map's refit
-    (bep.explore.qmap), the schemas' splits and merges (bep.play.schemas), the search's heuristic
-    (bep.brain.heuristic) and the event predictor (bep.babble.predictor); the learning directory is snapshot in
-    <out>/epoch_<k> (the format of the tasks: bep.brain.solve --learning <out>/epoch_<k> runs them on it).
+    (bep.explore.qmap), the schemas' preconditions, splits and merges (bep.play.schemas), the search's heuristic
+    and the event predictor; the learning directory is snapshot in <out>/epoch_<k> (the format of the tasks:
+    bep.brain.solve --learning <out>/epoch_<k> runs them on it).
 
 Loops closed inside an epoch: play's failed calls become exploration start states; babble restarts from
 states the schemas reached (their goal states) as well as from rare events.  Across sleeps: the dream's states
@@ -40,8 +40,8 @@ from .terminal import ProgressBar, ascii_bar
 from .world.relations import RelationSet
 
 SNAPSHOT = ("relations.json", "relations.npz", "relations_all.json", "relations_all.npz", "probes.npz",
-            "primitives.json", "learning.json", "play.jsonl", "mind.jsonl", "dream_states.pkl", "qmap.npz",
-            "schemas.json", "heuristic.pkl")
+            "primitives.json", "learning.json", "play.jsonl", "mind.jsonl", "mind_scenes.pkl", "dream_states.pkl",
+            "dream_replays.pkl")
 
 
 def epoch_summary(info: dict, elapsed: float) -> str:
@@ -81,7 +81,7 @@ def epoch_summary(info: dict, elapsed: float) -> str:
             score = f"{ascii_bar(progress, 12)} {progress:.3f}"            # (learning progress: 0 ... 1)
         count = blocks[activity] if activity in blocks or activity in curiosity else "-"
         lines.append(f"{activity:<{width}}  {count:>6}  {time_bar}  {score}")
-    slept = info["sleep"]
+    slept = info.get("sleep") or {}
     if "relations" in slept:                 # what the sleep read from every event, and what got a schema
         lines.append(f"Relations  {len(slept['relations'])} discovered, {len(slept.get('schemas', []))} kept")
     return "\n".join(lines)
@@ -109,35 +109,35 @@ def remap_modes(archive, old_bits: list, new_bits: list) -> None:
 
 class Loop:
     def __init__(self, out: Path, scene: str, seed: int = 0, workers: int | None = None):
-        from .babble.predictor import PredictorExtension
-        from .brain.heuristic import HeuristicExtension
-        from .brain.mind import DreamExtension
-        from .explore.qmap import MapExtension
-        from .play.schemas import SchemaExtension
         from .workers import Pool
+        from .world.scenes import scene_name
+        scene = scene_name(scene)
         self.out, self.scene_name, self.seed = Path(out), scene, seed
         self.out.mkdir(parents=True, exist_ok=True)
         self.scene = scene_info(scene)
-        self.pool = Pool(self.scene, workers)
+        self.pool = Pool(self.scene, workers or LOOP["workers"])
         self.rng = np.random.default_rng(seed)
         self.arbiter = Arbiter(np.random.default_rng(seed + 1))
         self.events = Events()
         self.explorers: dict[str, Explorer] = {}
         self.prims: list[dict] = []
         self.R_all: RelationSet | None = None
+        self.vocab_version = 0
         self.player = Player(self.out, scene, seed)
         self.n_blocks = 0
         self.deadline = None                # the current epoch's end (time.time()), set by run_epoch
-        self.babble_novelty = 1.0           # the last babble block's share of new event keys
-        # sleep-time and activity extensions, in their sleep order: dreams (replays of remembered calls, before the
-        # models are refit), the cost-to-go map, the schemas' splits and merges, the search's learned heuristic,
-        # the event predictor (babble's competence)
-        self.dream, self.map, self.schemas = DreamExtension(self.out), MapExtension(), SchemaExtension(self.out)
-        self.heuristic, self.predictor = HeuristicExtension(), PredictorExtension()
+        self.extensions: list = []          # dreams, the map, schemas, heuristic, event predictor: sleep(loop) / ...
         state = self.out / "loop_state.pkl"
         if state.exists():                  # resume a run (next epochs after the saved ones)
             with open(state, "rb") as f:
                 saved = pickle.load(f)
+            from .world.objects import VIEW_DIM
+            width = saved["events"].rows.views.shape[-1]
+            if width != VIEW_DIM:           # recorded with another sensor layout: its states cannot be read now
+                self.pool.close()
+                raise SystemExit(f"{self.out} was learned with another sensor layout (pair views of {width} values, "
+                                 f"now {VIEW_DIM}): it cannot be resumed. Pass another --out (or --seed) to start a "
+                                 f"new run.")
             self.events, self.prims, self.epoch = saved["events"], saved["prims"], saved["epoch"]
             self.arbiter.hist = saved["arbiter"]
             self.R_all = RelationSet.load(self.out / "relations_all") if self.prims else None
@@ -153,11 +153,13 @@ class Loop:
     def _explorers(self) -> None:
         """One explorer per schema, its relations written in its folder; existing archives are kept (remapped
         to the current vocabulary's bits)."""
-        rels = RelationSet.load(self.out / "relations")      # every schema's modes: the whole vocabulary
+        from .babble.select import primitive_relations
+        vocab = RelationSet.load(self.out / "relations")
         keep = {}
         for p in self.prims:
             folder = self.out / f"prim_{p['target']}"
             folder.mkdir(parents=True, exist_ok=True)
+            rels = primitive_relations(vocab, p["target"])
             old_bits = old_keys = None
             if (folder / "relations.json").exists():
                 prev = RelationSet.load(folder / "relations")
@@ -182,22 +184,26 @@ class Loop:
             if ex is not None:                    # rebuilt at a sleep: its random streams continue
                 keep[p["target"]].rng, keep[p["target"]].n_sub = ex.rng, ex.n_sub
                 keep[p["target"]].fail_starts = ex.fail_starts
-                keep[p["target"]].fail_infos = ex.fail_infos
+                keep[p["target"]].fail_infos = getattr(ex, "fail_infos", [None] * len(ex.fail_starts))
         self.explorers = keep
 
     def sleep(self) -> dict:
         """Between epochs: relations re-read from every event, schemas updated, archives remapped, then the
-        extensions' sleep in order (the dream, the map, schema splits and merges, the heuristic, the event
-        predictor)."""
+        extensions' sleep in order (the dream, the map, schema preconditions, splits and merges, the heuristic,
+        the event predictor)."""
         t0 = time.time()
+        old = self.R_all
         self.events.trim(BABBLE["max_probes"])
-        R, vocab, prims, report = read_vocabulary(self.events, self.out, self.scene, self.R_all)
-        self.R_all, self.prims = R, self.schemas.keep_prims(prims, R)     # schemas merged into another stay merged
+        R, vocab, prims, report = read_vocabulary(self.events, self.out, self.scene, old)
+        for ext in self.extensions:                  # schemas merged into another stay merged
+            if hasattr(ext, "keep_prims"):
+                prims = ext.keep_prims(prims, R)
+        self.R_all, self.prims = R, prims
+        self.vocab_version += 1
         self._explorers()
-        self._write_library()
-        info = {"relations": [r.name for r in R], "schemas": [p["target"] for p in self.prims]}
-        for ext in (self.dream, self.map, self.schemas, self.heuristic, self.predictor):
-            info.update(ext.sleep(self))
+        info = {"relations": [r.name for r in R], "schemas": [p["target"] for p in prims]}
+        for ext in self.extensions:
+            info.update(ext.sleep(self) or {})
         self.player.compact()
         self.pool.restart()                  # memory: fresh workers each epoch (their caches are rebuilt anyway)
         info["sleep_s"] = round(time.time() - t0, 1)
@@ -207,51 +213,70 @@ class Loop:
     # --------------------------------------------------------- activities
     def activities(self) -> list[str]:
         acts = ["babble"] + [f"explore:{t}" for t in self.explorers]
-        if self.library():
+        if any((self.out / f"prim_{t}" / "archive.npz").exists() for t in self.explorers):
             acts.append("play")
-        return acts + self.schemas.activities(self)
+        for ext in self.extensions:
+            acts += ext.activities(self)
+        return acts
 
     def schema_bases(self, n: int, dream: bool = False) -> list:
         """n babble restart states: those the schemas reached (their goal states: practising from new skills), or
         with ``dream`` the dream's states (its composed scenes and the starts it replayed: exploration's scene
-        starts too), each restored as it is."""
+        starts too).  A state explored in the scene is restored as it is (pair None), one of a two-body world
+        embedded."""
+        def pair_of(ex, nd):
+            return None if ex.prim.scene is not None else ctx_pair(nd.B_pose)
         if dream:
-            nodes = self.dream.states
-        else:                                   # (a hand-object goal state on a table spot: no second body)
-            nodes = [nd for ex in self.explorers.values() for nd in ex.archive.nodes
-                     if nd.goal and (ex.prim.kind == "object-object" or ctx_pair(nd.B_pose)[1] != "spot")]
-            nodes = [{"state": nd.state, "ctrl": nd.ctrl} for nd in nodes]
+            nodes = [(None, sc["state"], sc["ctrl"]) for ext in self.extensions if hasattr(ext, "pool")
+                     for sc in ext.pool()]
+            if not nodes or n <= 0:
+                return []
+            pick = self.rng.integers(len(nodes), size=n)
+            return [{"pair": nodes[i][0], "state": nodes[i][1], "ctrl": nodes[i][2]} for i in pick]
+        nodes = [(pair_of(ex, nd), nd.state, nd.ctrl) for ex in self.explorers.values()
+                 for nd in ex.archive.nodes if nd.goal and ex.prim.kind == "object-object"]
+        nodes += [(pair_of(ex, nd), nd.state, nd.ctrl) for ex in self.explorers.values()
+                  for nd in ex.archive.nodes if nd.goal and ex.prim.kind != "object-object"
+                  and ctx_pair(nd.B_pose)[1] != "spot"]
         if not nodes or n <= 0:
             return []
-        return [nodes[i] for i in self.rng.integers(len(nodes), size=n)]
+        pick = self.rng.integers(len(nodes), size=n)
+        return [{"pair": nodes[i][0], "state": nodes[i][1], "ctrl": nodes[i][2]} for i in pick]
 
     def run_block(self, name: str) -> dict:
         t0 = time.time()
         self.n_blocks += 1
+        measured = True
         if name == "babble":
             start = len(self.events)
             # little left to discover: shorter blocks (the time goes to the other activities)
-            share = float(np.clip(self.babble_novelty / BABBLE["gate_novelty"], BABBLE["gate_min"], 1.0)) \
-                if self.prims else 1.0
+            nov = getattr(self, "babble_novelty", 1.0)
+            share = float(np.clip(nov / BABBLE["gate_novelty"], BABBLE["gate_min"], 1.0)) if self.prims else 1.0
             st = babble_block(self.pool, self.events, self.rng, task_seed(self.seed, 5000 + self.n_blocks),
                               n=max(8, int(BABBLE["block"] * share)),
                               schema_bases=self.schema_bases, table_dir=self.out, deadline=self.deadline)
             self.babble_novelty = st["novelty"]
-            # how well the event predictor foresaw the block's events (before its first fit: 1 - novelty)
-            c = self.predictor.babble_competence(self.events, start)
-            competence = 1.0 - st["novelty"] if c is None else c
+            competence = 1.0 - st["novelty"]
+            for ext in self.extensions:                      # how well the event predictor foresaw them
+                c = ext.babble_competence(self.events, start) if hasattr(ext, "babble_competence") else None
+                if c is not None:
+                    competence = st["predicted"] = c
+        elif name.startswith("explore:") and name.split(":", 1)[1] in self.explorers:
+            t = name.split(":", 1)[1]
+            st = self.explorers[t].run_block(self.pool, deadline=self.deadline)
+            competence = st["competence"]
         elif name == "play":
             self._write_library()
-            self.player.scenes = self.dream.states
+            self.player.scenes = next((e.scenes for e in self.extensions if hasattr(e, "scenes")), [])
             st, fails = self.player.run_block(self.pool, deadline=self.deadline)
-            self.add_failures(fails)
+            self.add_failures([info for lst in fails.values() for *_, info in lst])
             competence = st["competence"]
-        elif name.split(":", 1)[1] in self.explorers:
-            st = self.explorers[name.split(":", 1)[1]].run_block(self.pool, deadline=self.deadline)
-            competence = st["competence"]
+            if competence is None and st["calls"]:   # calls made but none predicted yet (no earlier fit): no
+                measured = False                     # measure, not a competence of 0 (play keeps its optimism)
         else:
-            st, competence = self.schemas.run(self, name)    # a schema variant's exploration
-        self.arbiter.update(name, competence)                # (None: nothing to do for now, set aside until the sleep)
+            st, competence = next(e for e in self.extensions if name in e.activities(self)).run(self, name)
+        if measured:                                 # (None: nothing to do for now, set aside until the sleep)
+            self.arbiter.update(name, competence)
         st.update(activity=name, wall_s=round(time.time() - t0, 2),
                   competence=None if competence is None else round(float(competence), 4))
         return st
@@ -261,21 +286,18 @@ class Loop:
         start states of their schema's exploration."""
         by: dict = {}
         for s in starts:
-            by.setdefault(s["primitive"], []).append(s)
+            if not s["ok"]:
+                by.setdefault(s["primitive"], []).append(s)
         for t, lst in by.items():
             ex = self.explorers.get(t)
             if ex is not None:
                 ex.add_failures([ex.prim.cfg_from_view(s["view"], s["ctrl"], s["pair"]) for s in lst], lst)
 
-    def library(self) -> list[dict]:
-        """The schemas explored so far (with an archive): those play, the dream and the tasks call."""
-        return [p for p in self.prims if (self.out / f"prim_{p['target']}" / "archive.npz").exists()]
-
     def _write_library(self) -> None:
         """The files load_library reads are current (archives and metrics are saved by the explorers); written
         only when changed (the workers rebuild their library when its files change, bep.play.play.library_version)."""
         path = self.out / "primitives.json"
-        text = json.dumps(self.library(), indent=1)
+        text = json.dumps([p for p in self.prims if (self.out / f"prim_{p['target']}" / "archive.npz").exists()], indent=1)
         if not path.exists() or path.read_text() != text:
             path.write_text(text)
 
@@ -305,6 +327,9 @@ class Loop:
                 self.arbiter.set_activities(self.activities())
                 run_block(self.arbiter.pick())
             wall = time.time() - t0
+            bar.update(wall, "updating library")
+            with bar.ticking("updating library"):
+                self._write_library()
             info = {"epoch": self.epoch, "wall_s": round(wall, 1), "blocks": blocks, "arbiter": self.arbiter.summary(),
                     "competence": {t: (ex.history[-1]["success"] if ex.history else None) for t, ex in self.explorers.items()}}
             if self.prims:
@@ -327,12 +352,18 @@ class Loop:
         if snap.exists():
             shutil.rmtree(snap)
         snap.mkdir()
-        self._write_library()
         for name in SNAPSHOT:
             if (self.out / name).exists():
                 shutil.copy2(self.out / name, snap / name)
-        for p in self.library():
-            shutil.copytree(self.out / f"prim_{p['target']}", snap / f"prim_{p['target']}")
+        (snap / "primitives.json").write_text(json.dumps(
+            [p for p in self.prims if (self.out / f"prim_{p['target']}" / "archive.npz").exists()], indent=1))
+        for p in self.prims:
+            src = self.out / f"prim_{p['target']}"
+            if (src / "archive.npz").exists():
+                shutil.copytree(src, snap / src.name)
+        for ext in self.extensions:
+            if hasattr(ext, "snapshot"):
+                ext.snapshot(self, snap)
         if LOOP["snapshots"] > 0:                   # bounded disk: the latest snapshots only
             for k in range(self.epoch - LOOP["snapshots"], -1, -1):
                 old = self.out / f"epoch_{k}"
@@ -344,6 +375,35 @@ class Loop:
         self.pool.close()
 
 
+def make_loop(args) -> Loop:
+    """The loop with its sleep-time and activity extensions, in their order: dreams (replays of remembered calls,
+    before the models are refit), the cost-to-go map, the schemas' preconditions (splits and merges), the search's
+    learned heuristic, the event predictor (babble's competence)."""
+    from .babble.predictor import PredictorExtension
+    from .brain.mind import DreamExtension
+    from .explore.qmap import MapExtension
+    from .play.schemas import SchemaExtension
+    loop = Loop(Path(args.out), args.scene, args.seed, args.workers)
+    dream = DreamExtension()
+    dream.load(loop)
+    from .brain.heuristic import HeuristicExtension
+    schemas = SchemaExtension()
+    schemas.load(loop)
+    loop.extensions += [dream, MapExtension(), schemas, HeuristicExtension(), PredictorExtension()]
+    return loop
+
+
+def set_mind(on: bool) -> None:
+    """Dream on or off, in this process and in the
+    pool's workers (BEP_CONFIG, read when they import the configuration)."""
+    import os
+    from .config import MIND
+    MIND["enabled"] = on
+    cfg = json.loads(os.environ.get("BEP_CONFIG", "{}") or "{}")
+    cfg.setdefault("MIND", {})["enabled"] = on
+    os.environ["BEP_CONFIG"] = json.dumps(cfg)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scene", default="cubes4", help="learning scene (bep.world.scenes.LEARNING)")
@@ -351,11 +411,14 @@ def main() -> None:
     ap.add_argument("--out", default=None)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--mind", choices=("on", "off"), default="on",
+                    help="dream (replays and composed scenes at sleep); off: no dream")
     args = ap.parse_args()
     args.out = args.out or f"runs/seed{args.seed}"
+    set_mind(args.mind == "on")
     from .world.objects import use_body
     use_body("float")
-    loop = Loop(Path(args.out), args.scene, args.seed, args.workers)
+    loop = make_loop(args)
     if loop.epoch >= args.epochs:
         print(f"{args.out} has already learned {loop.epoch} epochs (--epochs {args.epochs}): nothing to do. "
               f"Pass a larger --epochs to continue it, or another --out to start a new run.", flush=True)

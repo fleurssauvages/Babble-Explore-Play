@@ -47,7 +47,7 @@ class _Checker:
         self.d.mocap_pos[:], self.d.mocap_quat[:] = env.data.mocap_pos, env.data.mocap_quat
         pE, RE = env.hand_pose()
         self.held = None
-        if held is not None and held in env.cube_qadr:
+        if held is not None and held in getattr(env, "cube_qadr", {}):
             a = env.cube_qadr[held]
             pX = np.array(env.data.qpos[a:a + 3])
             RX = np.empty(9)
@@ -94,7 +94,7 @@ class _Path:
                                       abs(b[3] - a[3]) * self.angle / TRANSIT["rot_step"]))))
 
 
-def plan_transit(env, p0, R0, p1, R1, held: str | None) -> list | None:
+def plan_transit(env, p0, R0, p1, R1, held: str | None, rng=None) -> list | None:
     """Waypoints (p, R) from the hand pose (p0, R0) to (p1, R1), the last one being the target; [target] when the
     straight line is clear, None when no path was found (the caller keeps the straight hop)."""
     chk = _Checker(env, held)
@@ -119,7 +119,7 @@ def plan_transit(env, p0, R0, p1, R1, held: str | None) -> list | None:
 
     if clear(a, b, end=True):
         return [(np.asarray(p1, float), np.asarray(R1, float))]
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(0) if rng is None else rng
     lo = np.minimum(a[:3], b[:3]) - TRANSIT["margin"]
     hi = np.maximum(a[:3], b[:3]) + TRANSIT["margin"]
     lo[2] = max(lo[2], 0.0)

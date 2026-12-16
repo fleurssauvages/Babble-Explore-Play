@@ -5,14 +5,13 @@ they should end up), built by bep.brain.tasks and read through the discovered re
 
     cubes4      four cubes             the learning scene (babble, explore and play in the scene);
                                        tasks tower, arrange, restack
-    cubes6      six cubes              tower, learned from cubes4
+    cubes6      six cubes              tower, learned from cubes4 (bep.brain.solve --learned-from)
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
 
-import mujoco
 import numpy as np
 
 from ..config import TABLE_ANGLE, TABLE_RHO
@@ -29,8 +28,18 @@ class SceneSpec:
     fixtures: list = field(default_factory=list)          # fixture kinds, named P, Q, ...
     fixture_poses: list = field(default_factory=list)     # (x, y, yaw[, z]) of each fixture's base
     learned_from: list = field(default_factory=list)      # minimal scenes whose learning the scene reuses
+    start_rho: tuple = TABLE_RHO              # where free bodies start (radial band on the table)
+    tools: dict = field(default_factory=dict)  # name -> shape of free bodies placed within reach
     tasks: dict = field(default_factory=dict)  # task name -> (default parameter, help); builders: bep.brain.tasks
 
+
+LEGACY = {"pair_cubes": "cubes4", "2cubes": "cubes4", "3cubes": "cubes4"}   # earlier learning scenes (saved
+                                                                            # learnings name them)
+
+
+def scene_name(name: str) -> str:
+    """A scene's current name (learnings saved under an earlier name still resolve)."""
+    return LEGACY.get(name, name)
 
 SCENES = {
     "cubes4": SceneSpec("cubes4", "ABCD", ["cube"],
@@ -44,13 +53,8 @@ LEARNING = sorted(n for n, s in SCENES.items() if not s.learned_from)     # scen
 
 
 # ------------------------------------------------------------------ worlds
-def _free_kinds(spec: SceneSpec) -> dict[str, str]:
-    """Free body -> its kind (the scene's shapes, cycled)."""
-    return {n: spec.shapes[i % len(spec.shapes)] for i, n in enumerate(spec.objects)}
-
-
 def build_scene(spec: SceneSpec, tag: str = "app", body: str | None = None) -> ObjWorld:
-    shapes = _free_kinds(spec)
+    shapes = {n: spec.tools.get(n, spec.shapes[i % len(spec.shapes)]) for i, n in enumerate(spec.objects)}
     fix = {FIXTURE_NAMES[i]: k for i, k in enumerate(spec.fixtures)}
     assert not set(shapes) & set(fix), "body names clash"
     env = ObjWorld({n: LIBRARY[k] for n, k in shapes.items()}, {n: FIXTURES[k] for n, k in fix.items()}, tag=tag,
@@ -63,7 +67,7 @@ def build_scene(spec: SceneSpec, tag: str = "app", body: str | None = None) -> O
 def scene_pairs(spec: SceneSpec) -> list[tuple[str, str]]:
     """The (X, Y) kind pairs that exist in a scene: X a free body or a fixture's moving part, Y another
     body (what the probe samples)."""
-    kinds = _free_kinds(spec)
+    kinds = {n: spec.tools.get(n, spec.shapes[i % len(spec.shapes)]) for i, n in enumerate(spec.objects)}
     kinds.update({FIXTURE_NAMES[i]: k for i, k in enumerate(spec.fixtures)})
     if len(kinds) == 1:                              # a single body: probed against the virtual reference
         return [(next(iter(kinds.values())), "spot")]
@@ -72,7 +76,8 @@ def scene_pairs(spec: SceneSpec) -> list[tuple[str, str]]:
 
 def scene_kinds(spec: SceneSpec) -> tuple[list, list]:
     """Kinds of free bodies and of fixtures in a scene (what the probe needs)."""
-    return sorted(set(_free_kinds(spec).values())), sorted(set(spec.fixtures))
+    free = sorted({spec.tools.get(n, spec.shapes[i % len(spec.shapes)]) for i, n in enumerate(spec.objects)})
+    return free, sorted(set(spec.fixtures))
 
 
 # ------------------------------------------------------------------ layouts
@@ -93,8 +98,9 @@ def home_spots(env, gap: float = 0.04) -> dict[str, tuple[float, float]]:
     front of the robot (an ordered default scene), each clear of the fixtures and of the other bodies' spots by
     ``gap``.  Every placement of a body on the table aims at its own spot (bep.explore.library.resolve_target, the
     brains' ``spot``), so exploration, play and tasks read "X on the table" in one frame."""
-    if env.homes is not None:
-        return env.homes
+    homes = getattr(env, "_homes", None)
+    if homes is not None:
+        return homes
     fix = {n: env.model.body_pos[env.fix_bid[n]][:2] for n in env.fixtures}
     radius = {n: float(np.hypot(*np.asarray(env.shape(n).half, float)[:2])) for n in env.free}
     homes, taken = {}, []
@@ -117,7 +123,7 @@ def home_spots(env, gap: float = 0.04) -> dict[str, tuple[float, float]]:
                 break
         if not done:
             raise RuntimeError(f"no designated table spot for {n}")
-    env.homes = homes
+    env._homes = homes
     return homes
 
 
@@ -130,18 +136,43 @@ def table_spot_fn(env):
 def random_layout(env, rng) -> tuple[dict, dict]:
     """Fixtures at the scene's poses (or anywhere in their regions), joints at random, free bodies apart."""
     layout, joints = {}, {}
+    poses = getattr(env, "fixture_poses", {})
     for n, fx in env.fixtures.items():
         reg = fx.region
-        layout[n] = env.fixture_poses.get(n) or (rng.uniform(*reg[0]), rng.uniform(*reg[1]), rng.uniform(*reg[2]))
+        layout[n] = poses.get(n) or (rng.uniform(*reg[0]), rng.uniform(*reg[1]), rng.uniform(*reg[2]))
         joints[n] = float(rng.integers(2)) if rng.random() < 0.5 else float(rng.random())
     layout.update(table_layout(rng, env.free, env.shapes, _spot_fn(env, layout)))
     return layout, joints
 
 
+def _spots(rng, radii, rho, avoid, angle=TABLE_ANGLE):
+    out = []
+    for radius in radii:
+        for _ in range(2000):
+            r, a = rng.uniform(*rho), rng.uniform(-angle, angle)
+            p = np.array([r * np.cos(a), r * np.sin(a)])
+            if abs(p[1]) > 0.55 or p[0] > 0.97:
+                continue
+            if all(np.linalg.norm(p - q) > radius + other for q, other in (*out, *avoid)):
+                out.append((p, radius))
+                break
+        else:
+            raise RuntimeError("could not lay the scene out")
+    return [p for p, _ in out]
+
+
 def start_layout(env, spec: SceneSpec, rng):
-    """Fixtures at their poses (joints closed), the free bodies apart on the table (table_layout)."""
+    """Fixtures at their poses (joints closed), the free bodies apart in the scene's start band."""
     layout = {FIXTURE_NAMES[i]: p for i, p in enumerate(spec.fixture_poses)}
-    layout.update(table_layout(rng, env.free, env.shapes, _spot_fn(env, layout)))
+    radius = {n: float(np.linalg.norm(env.shape(n).half[:2])) for n in env.cubes}
+    avoid = [(np.array(p[:2]), radius[n]) for n, p in layout.items()]
+    names = [n for n in env.free if n not in spec.tools]
+    for n, p in zip(names, _spots(rng, [radius[n] for n in names], spec.start_rho, avoid)):
+        layout[n] = (float(p[0]), float(p[1]), env.shape(n).sample_yaw(rng))
+    for n in spec.tools:
+        occupied = avoid + [(np.array(layout[m][:2]), radius[m]) for m in layout if m in env.free]
+        p = _spots(rng, [radius[n]], (0.38, 0.5), occupied, angle=0.5)[0]
+        layout[n] = (float(p[0]), float(p[1]), env.shape(n).sample_yaw(rng))
     apply_layout(env, layout, joints={n: 0.0 for n in env.fixtures})
     return layout
 
@@ -151,28 +182,33 @@ _JSIZE = {0: (7, 6), 1: (4, 3), 2: (1, 1), 3: (1, 1)}         # mjtJoint: free, 
 
 
 def _joint_names(env) -> list[str]:
+    import mujoco
     return [mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_JOINT, j) for j in range(env.model.njnt)]
 
 
-EMBED_CLEARANCE = 0.06                  # m between an embedded pair (and the hand) and the other bodies' footprints
-
-
-def embed_pair(scene, pair_env, rng):
+def embed_pair(scene, pair_env, rng, names: tuple[str, str] | None = None, *, settle_steps: int = 30,
+               clearance: float = 0.06):
     """Put the state of a two-body world (bodies A, B and the hand, as ``pair_env`` holds it) into ``scene``:
-    A and B become two scene bodies of their kinds drawn at random, the robot takes the pair world's posture and
-    command, every other body is laid on the table apart from them and from the hand (EMBED_CLEARANCE beyond
-    their footprints).  A world without B (Y a table spot) gives one body.  Returns the names given to its roles,
-    or None when their kinds are not in the scene or nothing fits without interpenetration."""
+    A and B become two scene bodies of their kinds (``names``, else drawn at random), the robot takes the pair
+    world's posture and command, every other body is laid on the table apart from them and from the hand
+    (``clearance`` m beyond their footprints).  A world without B (Y a table spot) gives one body.  Returns the
+    names given to its roles, or None when their kinds are not in the scene or nothing fits without
+    interpenetration."""
+    import mujoco
     roles = [r for r in ("A", "B") if r in pair_env.free]
     if len(roles) < len(pair_env.cubes):              # (a fixture role: not embedded)
         return None
-    names = []
-    for r in roles:
-        pool = [n for n in scene.free if scene.kinds[n] == pair_env.kinds[r] and n not in names]
-        if not pool:
-            return None
-        names.append(str(pool[int(rng.integers(len(pool)))]))
+    kinds = [pair_env.kinds[r] for r in roles]
+    if names is None:
+        names = []
+        for k in kinds:
+            pool = [n for n in scene.free if scene.kinds.get(n) == k and n not in names]
+            if not pool:
+                return None
+            names.append(str(pool[int(rng.integers(len(pool)))]))
     names = tuple(names)
+    if any(n not in scene.free for n in names):
+        return None
     layout, joints = random_layout(scene, rng)
     apply_layout(scene, layout, settle_steps=1, joints=joints)
     dp, ds = pair_env.data, scene.data
@@ -192,7 +228,10 @@ def embed_pair(scene, pair_env, rng):
         ds.qvel[b:b + nv] = dp.qvel[a:a + nv]
     nu = min(len(ds.ctrl), len(dp.ctrl))
     ds.ctrl[:nu] = dp.ctrl[:nu]
-    scene.sync_mocap(ds)
+    if scene.floating:
+        a = scene.hand_qadr
+        ds.mocap_pos[scene.mocap_id] = ds.qpos[a:a + 3]
+        ds.mocap_quat[scene.mocap_id] = ds.qpos[a + 3:a + 7]
     mujoco.mj_forward(scene.model, ds)
     # the other bodies: away from X, Y and the hand
     pinch, _ = scene.hand_pose()
@@ -205,7 +244,7 @@ def embed_pair(scene, pair_env, rng):
         r_n = float(np.hypot(*scene.shapes[n].half[:2]))
         for _ in range(200):
             p = np.array(spot(rng))
-            if all(np.linalg.norm(p - q) > r_n + r + EMBED_CLEARANCE for q, r in taken):
+            if all(np.linalg.norm(p - q) > r_n + r + clearance for q, r in taken):
                 break
         else:
             return None
@@ -214,7 +253,7 @@ def embed_pair(scene, pair_env, rng):
     mujoco.mj_forward(scene.model, ds)
     if scene.bad_penetration(ds):
         return None
-    mujoco.mj_step(scene.model, ds, nstep=30)
+    mujoco.mj_step(scene.model, ds, nstep=settle_steps)
     ds.time = 0.0
     return names
 
@@ -222,4 +261,4 @@ def embed_pair(scene, pair_env, rng):
 @lru_cache(maxsize=None)
 def scene_world(name: str, body: str | None = None) -> ObjWorld:
     """The scene's world, one per process and scene (babble's probes and their reading)."""
-    return build_scene(SCENES[name], f"scene_{name}", body=body)
+    return build_scene(SCENES[scene_name(name)], f"scene_{name}", body=body)
