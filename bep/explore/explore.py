@@ -349,20 +349,20 @@ def worker_prim(spec: dict):
     folder = Path(spec["folder"])
     key = ("prim", str(folder), file_sig(folder / "relations.json", spec["probes"]))
     if key not in CACHE:
-        for k in [k for k in CACHE if isinstance(k, tuple) and k[:2] in (("prim", str(folder)), ("chain", str(folder)))]:
+        for k in [k for k in CACHE if isinstance(k, tuple) and len(k) >= 2 and k[1] == str(folder)
+                  and k[0] in ("prim", "chain", "composed")]:
             del CACHE[k]
         CACHE[key] = DiscoveredPrimitive(RelationSet.load(folder / "relations"), spec["target"],
                                          kinds=tuple(spec["kinds"]), probes=spec["probes"], scene=spec.get("scene"))
     prim = CACHE[key]
     composed = Path(spec["composed"]) if spec.get("composed") and prim.scene is not None else None
     skey = ("composed", str(folder), file_sig(composed) if composed else None)
-    if composed is not None and skey not in CACHE:        # the dreams' composed scenes: start states
+    if skey not in CACHE:                                # the dream's states: start states
+        from ..brain.mind import load_dream_states
         for k in [k for k in CACHE if isinstance(k, tuple) and k[:2] == ("composed", str(folder))]:
             del CACHE[k]
-        if composed.exists():
-            import pickle
-            with open(composed, "rb") as f:
-                prim.composed = [s for v in pickle.load(f).values() for s in v]   # (bep.brain.mind: by kind)
+        kinds = load_dream_states(composed) if composed is not None else {}
+        prim.composed = [s for states in kinds.values() for s in states]
         CACHE[skey] = True
     chain_files = [Path(p) / "ends.npz" for p in spec["chain"].values()]
     ckey = ("chain", str(folder), file_sig(*chain_files))

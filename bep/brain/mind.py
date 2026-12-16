@@ -24,6 +24,9 @@ calls only.
 """
 from __future__ import annotations
 
+import pickle
+from pathlib import Path
+
 import numpy as np
 
 from ..config import MIND, PLAY, PROBE, TABLE
@@ -220,6 +223,19 @@ def compose_task(task: dict) -> dict:
     return {"scenes": out}
 
 
+def load_dream_states(path: Path) -> dict[str, list]:
+    """Load states by kind, retaining older flat checkpoints as a single pool."""
+    kinds = {"replayed": [], "ends": [], "scenes": []}
+    if path.exists():
+        with path.open("rb") as f:
+            saved = pickle.load(f)
+        if isinstance(saved, list):
+            kinds["legacy"] = saved
+        else:
+            kinds.update(saved)
+    return kinds
+
+
 # ------------------------------------------------------------------ the loop extension
 class DreamExtension:
     """Sleep: replay remembered calls (counterfactuals, hindsight), recombine remembered scenes; the records
@@ -229,11 +245,7 @@ class DreamExtension:
         self.path = out / "dream_states.pkl"
         # the dream's states ({"state", "ctrl"}) by kind, the latest scenes_cap of each: one kind cannot crowd out
         # the others (a sleep ends many more calls than it composes scenes)
-        self.kinds: dict = {"replayed": [], "ends": [], "scenes": []}
-        if self.path.exists():                 # (a resumed run)
-            import pickle
-            with open(self.path, "rb") as f:
-                self.kinds = pickle.load(f)
+        self.kinds = load_dream_states(self.path)
 
     @property
     def states(self) -> list:
@@ -276,7 +288,6 @@ class DreamExtension:
         return [cands[i] for i in got]
 
     def sleep(self, loop) -> dict:
-        import pickle
         from ..config import task_seed
         from ..play.play import library_version
         if not loop.library():
