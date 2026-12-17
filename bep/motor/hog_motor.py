@@ -34,6 +34,8 @@ from ..world.objects import VIEW_S, at_rest
 from ..world.reach import reach_map
 from ..world.relations import CC, HC
 
+_EPS = 1e-6          # cost-to-go tolerance: a node of lower cost-to-go (or, entering the graph, the entry itself)
+
 
 class HandMotor:
     def __init__(self, env):
@@ -76,12 +78,12 @@ def _frame(view, which: str):
     return np.asarray(p, float), float(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
 
 
-def holding(prim, rel, view=None) -> bool:
+def holding(rel, view=None) -> bool:
     """The hand holds X: the grip of a relation under which X follows the hand (a carry relation, learned by
-    its persistence) holds, whatever X rests on (Relation.grips_f): the grip that is to lift X counts.  With
-    the pair ``view``, the Hand-of-God motor's own test too: both fingers touch X (a learned grip may not say
-    whether the fingers close on X, and an open hand around X does not take X along)."""
-    held = bool(rel["held"]) if "held" in rel else bool(int(rel["raw_mode"]) & prim.carry_mask)
+    its persistence) holds, whatever X rests on (Relation.holds_f, Primitive.rel's "held"): the grip that is to
+    lift X counts.  With the pair ``view``, the Hand-of-God motor's own test too: both fingers touch X (a learned
+    grip may not say whether the fingers close on X, and an open hand around X does not take X along)."""
+    held = bool(rel["held"])
     if held and view is not None:
         held = bool(view[VIEW_S.lf_A] > 0 and view[VIEW_S.rf_A] > 0)
     return held
@@ -93,7 +95,7 @@ def hand_target(prim, env, view, rel, cfg):
     pB, yawB = _frame(view, "B")
     pE, RE = env.hand_pose()
     keep_xy = prim.kind == HC and not prim.x_is_part             # X stays where it is, lifted above its support
-    if holding(prim, rel, view):
+    if holding(rel, view):
         # X carried to its place relative to Y, the hand keeping its current grip on X
         if keep_xy:                            # the node's height above the table, above what X stands over
             from ..world.objects import SPOT
@@ -113,9 +115,10 @@ class Hop:
     """Go to a node: its hand pose, then its gripper command (applied on arrival, given HOG['grip_s'] to act):
     the fingers close around a body once they are there, and a carried body is let go once it is in place.
     The pose target is fixed in the world when the hop starts (where the node puts the hand in the scene as it
-    is then): a target that followed X would chase a body the hand pushes instead of holding."""
+    is then): a target that followed X would chase a body the hand pushes instead of holding.  ``transit``: X's
+    name, the way there planned around the bodies (a graph entry: no validated edge leads there)."""
 
-    def __init__(self, env, motor, prim, cfg, rel, transit: str | None = None):
+    def __init__(self, env, motor, prim, cfg, transit: str | None = None):
         self.env, self.motor, self.prim, self.cfg = env, motor, prim, cfg
         self.target, self.t_grip, self.phase = None, 0.0, "move"
         self.transit, self.waypoints = transit, []            # transit: X's name, plan the way (bep.motor.transit)
@@ -129,7 +132,7 @@ class Hop:
                     return "unreachable"
                 if self.transit is not None:
                     from .transit import plan_transit
-                    held = self.transit if holding(self.prim, rel, view) else None
+                    held = self.transit if holding(rel, view) else None
                     way = plan_transit(self.env, self.motor.p, self.motor.R, *self.target, held)
                     self.waypoints = list(way[:-1]) if way else []
             if self.waypoints:
@@ -187,12 +190,6 @@ class MacroHop:
         return "done" if self.k >= self.n_cmd + self.n_settle else "moving"
 
 
-def make_hop(env, motor, prim, cfg, rel, transit: str | None = None):
-    """The hop toward a node: the hand to the node's configuration (see Hop); ``transit``: X's name, the way
-    there planned around the bodies (a graph entry: no validated edge leads there)."""
-    return Hop(env, motor, prim, cfg, rel, transit)
-
-
 # ------------------------------------------------------------------ exploration: forward validation
 def hog_validate(prim, env, rel0, task, out, view_fn):
     """One hop toward the task's target node (configuration ``task['cfg_target']``) from the realised state;
@@ -200,12 +197,12 @@ def hog_validate(prim, env, rel0, task, out, view_fn):
     current mode), as with Spike-MPPI (bep.explore.explore._validate)."""
     from ..explore.explore import TRANSIENT
     Zs, Ms, Ds, ids = task["solved"]
-    eligible = Ds <= task["D_max"] + 1e-9
+    eligible = Ds <= task["D_max"] + _EPS
     by_mode = {}
     m0 = int(rel0["mode"])
     motor = HandMotor(env)
     macro = task.get("cmd") is not None and int(round(task["cmd"][0])) > 0
-    hop = MacroHop(env, motor, task["cmd"]) if macro else make_hop(env, motor, prim, task["cfg_target"], rel0)
+    hop = MacroHop(env, motor, task["cmd"]) if macro else Hop(env, motor, prim, task["cfg_target"])
     traj_z, traj_m = [rel0["z"]], [m0]
     goal_hold, dt = 0, motor.dt
     best, since = np.inf, 0
@@ -237,7 +234,7 @@ def hog_validate(prim, env, rel0, task, out, view_fn):
             candidates, costs, indices = by_mode[m]
             if len(candidates):
                 dd = prim.distance(rel["z"], candidates, m)
-                hit = np.flatnonzero(dd < prim.eps[m])
+                hit = np.flatnonzero(dd < EXPLORE["eps"])
                 if len(hit):
                     b = hit[np.argmin(costs[hit])]
                     reached, Dj = int(indices[b]), float(costs[b])
@@ -252,7 +249,7 @@ def hog_validate(prim, env, rel0, task, out, view_fn):
             continue
         d = float(prim.goal_gap(rel["z"], task["z_target"])) if task["m_target"] == prim.goal_mode else \
             float(prim.distance(rel["z"], task["z_target"], task["m_target"]))
-        d += 1.0 * (m != task["m_target"])
+        d += EXEC["hop_mode_penalty"] * (m != task["m_target"])
         if d < best * (1.0 - EXPLORE["stall_rel"]):
             best, since = d, 0
         elif st == "moving":
@@ -281,10 +278,10 @@ def _hand_ctl(env):
 
 
 def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = EXEC["timeout_s"],
-                      on_step=None, stop=None, log: list | None = None, ctl=None) -> dict:
-    """A call (primitive, X, target) on the floating hand, planned by Spike-MPPI (bep.motor.hand_mppi) with the
-    primitive's cost (bep.motor.costs.PrimitiveCost): Phi, the barrier, the keep and leave-alone terms
-    and the discrete goal reward; no waypoint (the graph shaped Phi during exploration).
+                      on_step=None, stop=None, ctl=None) -> dict:
+    """A call (primitive, X, target) planned by Spike-MPPI with the primitive's cost (bep.motor.costs.PrimitiveCost:
+    Phi, the goal reward and the barrier): on the floating hand (bep.motor.hand_mppi, ctl None) or the arm (ctl, a
+    bep.motor.mppi.SpikeMPPI).
     Ends when the goal holds for EXEC['hold_s'] with what the hand leaves alone at rest (done: it stays),
     Phi stops improving for EXEC['stall_s'] (stalled), a watched relation breaks (broken), or at the timeout
     (results: done, stalled, broken, timeout or interrupted, with the time taken).
@@ -295,20 +292,13 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
     until a node of lower cost-to-go is reached; a hop that does not reach one within EXEC['hop_stall'] typical
     edge times ends the recovery, and Phi takes over again."""
     from .costs import PrimitiveCost
-    full = relation_graph(env, R)
-    graph = {i for i in full if i.y != TABLE}      # (the table instances are the brain's: the
-    watch = BreakWatch([i for i in graph if i.rel in [r.name for r in R.cc] and i.x != x])  # executor keeps and
-    kept = full if EXEC["cost_terms"] is not None else graph       # watches bodies; the listed terms' keep: all)
-    cost = PrimitiveCost(env, prim, field, x, target, keep=sorted(kept, key=str))
+    graph = {i for i in relation_graph(env, R) if i.y != TABLE}      # (the table instances are the brain's)
+    watch = BreakWatch([i for i in graph if i.rel in [r.name for r in R.cc] and i.x != x])
+    cost = PrimitiveCost(env, prim, field, x, target)
     pair = prim.role_pair(env, x, target)
-    ref = prim.reference(env, x, target)
-    g_cmd = float(env.data.ctrl[env.gi] * GRIP_MAX / 255.0)
-    if ctl is None:                                   # the floating hand's planner
-        ctl = _hand_ctl(env)
-        ctl.reset(g_cmd=g_cmd)
-    else:                                             # the arm's (bep.motor.mppi.SpikeMPPI)
-        ctl.reset(q_cmd=env.arm_q(), g_cmd=g_cmd)
-    dt = ctl.cfg.control_dt
+    ctl = _hand_ctl(env) if ctl is None else ctl
+    ctl.reset(g_cmd=float(env.data.ctrl[env.gi] * GRIP_MAX / 255.0))
+    dt = CONTROL_DT
     every = max(1, int(round(EXEC["watch_s"] / dt)))
     stall = int(round(EXEC["stall_s"] / dt))
     best, since, hold, recoveries = np.inf, 0, 0, 0
@@ -318,13 +308,13 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
     hop_s = EXEC["hop_stall"] * (nav.edge_s + 0.5)
     for k in range(int(round(timeout / dt))):
         sensors = env.sensors()
-        rel = cost.rel_now(sensors)
+        view, rel = cost.now(sensors)
         mode = int(rel["mode"])
-        held = prim.kind == CC and holding(prim, rel) and mode != prim.goal_mode   # X's place matters, the grasp
-                                                                                  # is kept: not compared
+        held = prim.kind == CC and holding(rel) and mode != prim.goal_mode   # X's place matters, the grasp
+                                                                              # is kept: not compared
         if aim is not None:                                   # recovering: follow the graph's edges
             cur, k_hop = aim
-            limit = nav.D[cur] if cur == aim_entry else nav.D[cur] - 1e-8
+            limit = nav.D[cur] + _EPS if cur == aim_entry else nav.D[cur] - _EPS
             j = nav.reached(rel["z"], mode, limit, pair=pair, held=held) if k > k_hop else None
             if j is not None and (j != cur or cur == aim_entry):
                 aim_entry = -1
@@ -337,22 +327,18 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
                     cost.set_waypoint(*nav.aim(j))
                     if env.floating and nav.command(j) is not None:     # a forward edge: replay its command
                         macro = MacroHop(env, HandMotor(env), nav.command(j))
-                if log is not None:
-                    log.append((round(k * dt, 2), "node", int(j), round(float(nav.D[j]), 2)))
             elif (k - k_hop) * dt > hop_s:
-                if log is not None:
-                    log.append((round(k * dt, 2), "hop stalled", int(cur)))
                 aim = None
                 failed_entries.update((recovery_entry, cur))
                 cost.clear_waypoint()
                 best, since = np.inf, 0
-        if cost.done(sensors) and at_rest(env.pair_view(sensors, x, ref), in_hand=True):    # holds and stays
+        if cost.done(sensors):                                # the goal holds and stays
             hold += 1
             if hold * dt >= EXEC["hold_s"]:
                 return {"result": "done", "time": k * dt}
         else:
             hold = 0
-        phi = float(cost.progress_value(rel["z"], mode))
+        phi = float(cost.phi(rel["z"], mode))
         if hold or phi < best * (1.0 - EXEC["stall_rel"]):
             best, since = min(best, phi), 0
         else:
@@ -362,23 +348,14 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
                 aim_entry = nav.entry(rel["z"], mode, exclude=failed_entries, pair=pair, held=held)
                 recovery_entry, aim = aim_entry, (aim_entry, k)
                 cost.set_waypoint(nav.Z[aim_entry], int(nav.M[aim_entry]))
-                if log is not None:
-                    log.append((round(k * dt, 2), "recover", int(rel["mode"]), round(phi, 2), "-> entry", aim_entry,
-                                "D", round(float(nav.D[aim_entry]), 2)))
             elif since >= stall and aim is None:
-                if log is not None:
-                    log.append((round(k * dt, 2), "stalled", int(rel["mode"]), round(phi, 2)))
                 return {"result": "stalled", "time": (k + 1) * dt}
         if macro is not None:                                 # a recorded command replayed, the planner idle
-            st = macro.step(env.pair_view(sensors, x, ref), rel)
-            if st != "moving":
+            if macro.step(view, rel) != "moving":
                 macro = None
                 ctl.reset(g_cmd=float(env.data.ctrl[env.gi] * GRIP_MAX / 255.0))
         else:
-            a, info = ctl.step(env.data, cost)
-            ctl.apply(env.data, a)
-            if log is not None and k % 20 == 0:
-                log.append((round(k * dt, 2), int(rel["mode"]), round(phi, 2), round(info["best_cost"], 1)))
+            ctl.apply(env.data, ctl.step(env.data, cost))
         if on_step is not None:
             on_step(k)
         if stop is not None and stop():
@@ -425,7 +402,7 @@ def run_primitive_hop(env, R, prim, field, x: str, target, *, timeout: float = E
         view = view_fn()
         rel = prim.rel(env, view, VIEW_S)
         z, m = rel["z"], int(rel["mode"])
-        held = prim.kind == CC and holding(prim, rel, view) and m != prim.goal_mode    # (as run_primitive_hog)
+        held = prim.kind == CC and holding(rel, view) and m != prim.goal_mode    # (as run_primitive_hog)
         if prim.is_goal(rel) and at_rest(view, in_hand=True):            # the goal holds and stays (nothing still falling)
             hold += 1
             if hold * dt >= EXEC["hold_s"]:
@@ -433,7 +410,7 @@ def run_primitive_hop(env, R, prim, field, x: str, target, *, timeout: float = E
         else:
             hold = 0
         if cur is not None:                                  # progress: a node of lower cost-to-go within eps
-            limit = nav.D[cur] + 1e-9 if joining else nav.D[cur] - 1e-6
+            limit = nav.D[cur] + _EPS if joining else nav.D[cur] - _EPS
             r = nav.reached(z, m, limit, pair=pair, held=held)
             if r is not None and (joining or r != cur):
                 cur, hop, t_hop = r, None, 0.0
@@ -443,11 +420,11 @@ def run_primitive_hop(env, R, prim, field, x: str, target, *, timeout: float = E
                 return {"result": "stalled", "time": k * dt}
             cur, hop, t_hop = nav.entry(z, m, exclude=failed, pair=pair, held=held), None, 0.0
             joining = True
-            hop = make_hop(env, motor, prim, prim.retarget(nav.cfg(cur), pair), rel, transit=x)
+            hop = Hop(env, motor, prim, prim.retarget(nav.cfg(cur), pair), transit=x)
         if hop is None:
             cmd = nav.command(cur)
             hop = MacroHop(env, motor, cmd) if cmd is not None else \
-                make_hop(env, motor, prim, prim.retarget(nav.aim_cfg(cur), pair), rel)
+                Hop(env, motor, prim, prim.retarget(nav.aim_cfg(cur), pair))
         st = hop.step(view, rel)
         t_hop += dt
         if st == "unreachable":
@@ -456,7 +433,7 @@ def run_primitive_hop(env, R, prim, field, x: str, target, *, timeout: float = E
             cur = None
         elif st == "done":
             hop = None                                       # next hop from wherever this one ended
-            if not nav.goal[cur] and nav.reached(z, m, nav.D[cur] - 1e-6, pair=pair, held=held) is None:
+            if not nav.goal[cur] and nav.reached(z, m, nav.D[cur] - _EPS, pair=pair, held=held) is None:
                 if fail(cur):                                # the hop did not get anywhere new
                     return {"result": "stalled", "time": (k + 1) * dt}
                 cur = None

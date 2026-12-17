@@ -35,8 +35,8 @@ A face entry no relation needs to tell the stored states apart becomes "any" (Oc
 Mirror keys (the same events seen with X and Y exchanged) are merged, keeping the order in which X is the
 body that moved.
 
-Every probe also feeds babble's Go-Explore memory (bep.babble.cells): the cell of each settled state, and the
-physical state the archive may restart from.
+Every probe also feeds babble's Go-Explore memory (bep.babble.cells): the cell of each settled state (read by
+the probe itself, bep.babble.probe), and the physical state the archive may restart from.
 """
 from __future__ import annotations
 
@@ -47,13 +47,12 @@ from scipy.spatial import cKDTree
 
 from ..config import BABBLE, EVENTS, PROBE
 from ..world.geometry import characteristic_length, quat_to_mat
-from ..world.objects import TYPES, VIEW_DIM, VIEW_S, at_rest, pair_world
+from ..world.objects import TYPES, VIEW_DIM, VIEW_S, at_rest
 from ..world.relations import (CC, CC_FLAGS, FACE_ANY, HC, SC, Relation, RelationSet, canonical_faces, cc_features,
                                hc_features, tilt_of)
 from .cells import Cells
 
 FLAGS = ("fingers", "hand", "xy", "xt", "yt", "hy")
-ORDERS = (("A", "B"), ("B", "A"))
 
 
 # ------------------------------------------------------------------ helpers
@@ -259,65 +258,45 @@ class Events:
         self.recs: list[dict] = []
         self.rows: Rows = Rows()
         self.cells = Cells()
+        self.kept_keys: set = set()              # keys and relations kept at the last reading (hysteresis)
+        self.kept_faces: set = set()
+        self._seen, self._seen_upto = Counter(), 0    # novelty's counts of the event keys, up to that row
 
     def add(self, recs: list[dict]) -> None:
         base = len(self.recs)
         for k, r in enumerate(recs):
             r["uid"] = base + k
         self.recs += recs
-        for r, cells in zip(recs, self._rows(recs)):
-            if cells is not None:
-                self.cells.visit(cells, r["commands"], None if "world" in r else r["pair"], r.get("origin"))
+        self._rows(recs)
+        for r in recs:
+            if r["commands"]:
+                self.cells.visit(r["cells"], r["commands"], r["origin"])
         self.cells.forget()
         for r in recs:
             _compact(r)
 
-    def __setstate__(self, state: dict) -> None:
-        """Event stores pickled in the earlier layout (every view per row, raw snapshots in the records) are
-        converted: their settled views stored once per probe and role order, their records compacted (the raw
-        snapshots may come from another sensor layout: the stored views are used, not rebuilt).  Stores from
-        before the cell archive start with an empty one (their records' physical states are dropped)."""
-        self.__dict__.update(state)
-        if not isinstance(self.rows, Rows):
-            self.rows = _convert_rows(self.rows)
-        if dict.__contains__(self.rows, "v_start"):
-            self.rows = _slim_rows(self.rows)
-        dict.pop(self.rows, "cell", None)
-        if "cells" not in state:
-            self.cells = Cells()
-        for r in self.recs:
-            _compact(r)
-
-    def _rows(self, recs) -> list:
-        """Per command and ordered pair: views, flags, motion, key (appended to self.rows).  A probe of a scene
-        (``world``) is read for every ordered pair with a body the hand concerned (``involved``) or whose bodies
-        touch in one of its settled states or at its rest, the orders of a pair next to each other (order o and o ^ 1 are mirrors); a probe of a two-body world for (A, B) and
-        (B, A).  Returns, per probe, the cells of its settled states (None: a probe without commands)."""
+    def _rows(self, recs) -> None:
+        """Per command and ordered pair: views, flags, motion, factored keys (appended to self.rows).  A probe is
+        read for every ordered pair with a body the hand concerned (``involved``) or whose bodies touch in one of
+        its settled states or at its rest, the orders of a pair next to each other (order o and o ^ 1 are
+        mirrors)."""
         from ..world.scenes import scene_world
         new = defaultdict(list)
         views, n_views = [], len(self.rows.views)
-        cells_out = []
         for r in recs:
             cmds = r["commands"]
             if not cmds:
-                cells_out.append(None)
                 continue
             sets = np.array([r["s_init"]] + [c["s_set"] for c in cmds])
             st = np.array([c["s_start"] for c in cmds])
             en = np.array([c["s_end"] for c in cmds])
             rest = r["s_rest"]
-            if "world" in r:
-                env = scene_world(r["world"])
-                cells_out.append([scene_cell(env, s) for s in sets])
-                bodies = involved(env, sets, st, en)
-                states = np.concatenate([sets, rest[None]])
-                orders = [o for i, a in enumerate(env.cubes) for b in env.cubes[i + 1:]
-                          if a in bodies or b in bodies or (env.pair_view(states, a, b)[:, VIEW_S.A_B] > 0).any()
-                          for o in ((a, b), (b, a))]
-            else:
-                env = pair_world(*r["pair"])
-                cells_out.append(cell_of(env.pair_view(sets, "A", "B")))
-                orders = ORDERS
+            env = scene_world(r["world"])
+            bodies = involved(env, sets, st, en)
+            states = np.concatenate([sets, rest[None]])
+            orders = [o for i, a in enumerate(env.cubes) for b in env.cubes[i + 1:]
+                      if a in bodies or b in bodies or (env.pair_view(states, a, b)[:, VIEW_S.A_B] > 0).any()
+                      for o in ((a, b), (b, a))]
             for o, (x, y) in enumerate(orders):
                 vs = env.pair_view(sets, x, y)
                 v0, v1 = env.pair_view(st, x, y), env.pair_view(en, x, y)
@@ -325,8 +304,7 @@ class Events:
                 f = flags(vs).astype(np.int8)
                 mo = motion(v0, v1, vs[:-1], vs[1:])
                 jd = joint_dir(vs[:-1], vs[1:])
-                pair = (env.kinds[x], env.kinds[y]) if "world" in r else \
-                    (tuple(r["pair"]) if o == 0 else tuple(r["pair"][::-1]))
+                pair = (env.kinds[x], env.kinds[y])
                 base = n_views                                  # vs[0..n], then the rest view
                 views += [vs, vr[None]]
                 n_views += len(vs) + 1
@@ -342,7 +320,6 @@ class Events:
                     new["f1"].append(f[j + 1])
                     new["mo"].append(int(mo[j]))
                     new["jd"].append(int(jd[j]))
-                    new["key"].append(key_of(f[j], f[j + 1], int(mo[j]), int(jd[j])))
                     new["i_pre"].append(base + j)
                     new["i_set"].append(base + j + 1)
                     new["i_rest"].append(base + len(vs))
@@ -355,13 +332,12 @@ class Events:
                     new["i_start"].append(start)
                     new["i_end"].append(end)
                     new["touch_end"].append(bool(touch_end[j]))
-                    dE = v1[j][VIEW_S.ee_pos] - v0[j][VIEW_S.ee_pos]
-                    new["dEz"].append(float(dE[2]))
-                    new["cmdc"].append(command_class(cmds[j]["kind"], dE))
+                    new["cmdc"].append(command_class(cmds[j]["kind"], v1[j][VIEW_S.ee_pos] - v0[j][VIEW_S.ee_pos]))
                     new["factors"].append(tuple(factor_keys(f[j], f[j + 1], int(mo[j]), int(jd[j]))))
+                    new["key"].append(key_of(f[j], f[j + 1], int(mo[j]), int(jd[j])))
         rows = self.rows
         for k, v in new.items():
-            if k in ("key", "pair", "kind", "cmdc", "factors"):
+            if k in ("pair", "kind", "cmdc", "factors", "key"):
                 arr = np.empty(len(v), dtype=object)
                 arr[:] = v
             else:
@@ -370,16 +346,15 @@ class Events:
                              else np.concatenate([dict.__getitem__(rows, k), arr]))
         if views:
             rows.views = np.concatenate([rows.views] + [v.astype(VIEW_DTYPE) for v in views])
-        return cells_out
 
     def __len__(self):
-        return len(self.rows.get("key", []))
+        return len(self.rows.get("uid", []))
 
     def trim(self, max_probes: int) -> None:
         """Keep ``max_probes`` probes (and their rows and views): memory over long runs.  The most recent half
         stays as it is; of the older probes, those whose events are rarest in the store are kept (a probe's
-        value: the mean over its rows of 1 / the count of the row's event key), so a rare event is not forgotten as fast as a common one
-        (a reservoir stratified by event)."""
+        value: the mean over its rows of 1 / the count of the row's event key), so a rare event is not forgotten
+        as fast as a common one (a reservoir stratified by event)."""
         n = len(self.recs)
         if n <= max_probes:
             return
@@ -403,56 +378,22 @@ class Events:
         self.recs = [r for k, r in enumerate(self.recs) if kept[k]]
         for k, r in enumerate(self.recs):
             r["uid"] = k
-        if getattr(self, "_seen", None) is not None:
-            self._seen_upto = len(self)                      # the counts stay (novelty: what was seen)
+        self._seen_upto = len(self)                          # the counts stay (novelty: what was seen)
 
     def novelty(self, start: int) -> float:
         """Share of the events since row ``start`` whose key had been seen fewer than min_members times before
-        them (what is still new).  The counts are kept between calls (``_seen`` up to row ``_seen_upto``);
-        trimmed rows stay counted (they were seen)."""
-        keys = self.rows["key"]
-        seen, upto = getattr(self, "_seen", None), getattr(self, "_seen_upto", -1)
-        if seen is None or upto != start:
-            seen = Counter(k for k in keys[:start] if k is not None)
+        them (what is still new).  The counts are kept between calls (up to row ``_seen_upto``); trimmed rows
+        stay counted (they were seen)."""
+        keys = self.rows.get("key", [])
+        if self._seen_upto != start:
+            self._seen = Counter(k for k in keys[:start] if k is not None)
         new = [k for k in keys[start:] if k is not None]
         rare = 0
         for k in new:
-            rare += seen[k] < EVENTS["min_members"]
-            seen[k] += 1
-        self._seen, self._seen_upto = seen, len(keys)
-        return rare / len(new) if new else 0.0
-
-
-def _convert_rows(old: dict) -> Rows:
-    """Rows of the earlier layout (v_pre, v_set, v_rest per row) -> Rows: a probe and role order's rows are
-    consecutive commands, whose views are its v_pre, then the last command's v_set, then v_rest."""
-    rows = Rows()
-    if not old or not len(old.get("key", [])):
-        return rows
-    uid, order = old["uid"], old["order"]
-    n = len(uid)
-    first = np.r_[True, (uid[1:] != uid[:-1]) | (order[1:] != order[:-1])]
-    starts = np.flatnonzero(first)
-    ends = np.r_[starts[1:], n]
-    views, i_pre, i_set, i_rest, base = [], np.empty(n, int), np.empty(n, int), np.empty(n, int), 0
-    for a, b in zip(starts, ends):
-        views += [old["v_pre"][a:b], old["v_set"][b - 1:b], old["v_rest"][b - 1:b]]
-        i_pre[a:b] = base + np.arange(b - a)
-        i_set[a:b] = i_pre[a:b] + 1
-        i_rest[a:b] = base + (b - a) + 1
-        base += b - a + 2
-    rows.views = np.concatenate(views).astype(VIEW_DTYPE)
-    for k, v in old.items():
-        if k in Rows.VIRTUAL:
-            continue
-        if k in ("v_start", "v_end"):
-            v = v.astype(VIEW_DTYPE)
-        elif k in ("f0", "f1"):
-            v = np.asarray(v).astype(np.int8)
-        dict.__setitem__(rows, k, v)
-    for k, v in (("i_pre", i_pre), ("i_set", i_set), ("i_rest", i_rest)):
-        dict.__setitem__(rows, k, v)
-    return rows
+            rare += self._seen[k] < EVENTS["min_members"]
+            self._seen[k] += 1
+        self._seen_upto = len(self)
+        return rare / len(new) if len(new) else 0.0
 
 
 COLUMN_DTYPES = {"uid": np.int32, "cmd": np.int8, "order": np.int8, "mo": np.int8, "jd": np.int8, "reset": bool,
@@ -473,41 +414,20 @@ def _repack_views(rows: Rows) -> None:
         dict.__setitem__(rows, k, np.where(v >= 0, np.searchsorted(used, np.maximum(v, 0)), -1).astype(np.int32))
 
 
-def _slim_rows(rows: Rows) -> Rows:
-    """Rows of the layout with a start and an end view per row (v_start, v_end) -> the slim layout: touch_end,
-    and those views only where probes.npz writes them (i_start, i_end); compact column types."""
-    v0, v1 = dict.pop(rows, "v_start"), dict.pop(rows, "v_end")
-    f0, f1 = np.asarray(rows["f0"]), np.asarray(rows["f1"])
-    move = rows["kind"] == "move"
-    want_start = move & (rows["mo"] == 3)
-    want_end = move & ~want_start & ((f0[:, 1] != 0) | (f1[:, 1] != 0))
-    n0, i_start, i_end = len(rows.views), np.full(len(v0), -1), np.full(len(v1), -1)
-    i_start[want_start] = n0 + np.arange(want_start.sum())
-    i_end[want_end] = n0 + want_start.sum() + np.arange(want_end.sum())
-    rows.views = np.concatenate([rows.views, v0[want_start].astype(VIEW_DTYPE), v1[want_end].astype(VIEW_DTYPE)])
-    dict.__setitem__(rows, "touch_end", hand_touch(v1))
-    dict.__setitem__(rows, "i_start", i_start)
-    dict.__setitem__(rows, "i_end", i_end)
-    for k, t in COLUMN_DTYPES.items():
-        if dict.__contains__(rows, k):
-            dict.__setitem__(rows, k, np.asarray(dict.__getitem__(rows, k)).astype(t))
-    return rows
-
-
 RAW = ("s_start", "s_end", "s_set", "state", "ctrl")
 
 
 def _compact(r: dict) -> None:
-    """Drop a probe record's raw sensor snapshots and physical states once its rows exist (the rows keep their
-    pair views, the cell archive the states it may restart from): later readers use its pair and commands."""
-    r.pop("s_rest", None)
-    r.pop("s_init", None)
+    """Drop a probe record's raw sensor snapshots, cells and physical states once its rows exist (the rows keep
+    their pair views, the cell archive the states it may restart from)."""
+    for k in ("s_rest", "s_init", "cells"):
+        r.pop(k)
     for c in r["commands"]:
         for k in RAW:
-            c.pop(k, None)
+            c.pop(k)
 
 
-# ------------------------------------------------------------------ keys: candidates, contingency, chunks
+# ------------------------------------------------------------------ keys: candidates, contingency
 def hand_touch(v: np.ndarray) -> np.ndarray:
     """(N,) the hand touches X or Y in views v (N, VIEW_DIM)."""
     S = VIEW_S
@@ -562,7 +482,7 @@ def key_table(ev: Events) -> list[dict]:
             if a:
                 for k in fk:
                     n_kc[(k, c)] += 1
-    prev = getattr(ev, "kept_keys", set())
+    prev = ev.kept_keys
     kf = EVENTS["keep_frac"]
     by_key = defaultdict(list)
     for (k, c), n in n_kc.items():
@@ -597,36 +517,13 @@ def key_table(ev: Events) -> list[dict]:
     return out
 
 
-def chunks(ev: Events, kept: set) -> list[dict]:
-    """Pairs of kept keys that follow each other within a probe (same role order) reliably."""
-    R = ev.rows
-    nxt = Counter()
-    first = Counter()
-    by = defaultdict(dict)
-    for i, (u, j, o, fk) in enumerate(zip(R["uid"], R["cmd"], R["order"], R["factors"])):
-        by[(u, o)][j] = [k for k in fk if k in kept]
-    for seq in by.values():
-        for j, ks in seq.items():
-            for k in ks:
-                first[k] += 1
-                for k2 in seq.get(j + 1, []):
-                    nxt[(k, k2)] += 1
-    return [{"first": a, "then": b, "n": n, "p": round(n / first[a], 3)} for (a, b), n in nxt.most_common()
-            if n >= EVENTS["min_members"] and n / first[a] >= EVENTS["chunk_p"]]
-
-
 # ------------------------------------------------------------------ relations from the kept keys
 def _hand_free_at_rest(v) -> np.ndarray:
     S = VIEW_S
     return (v[:, S.lf_A] <= 0) & (v[:, S.rf_A] <= 0) & (v[:, S.hand_A] <= 0) & (v[:, S.hand_B] <= 0)
 
 
-def _at_rest(v) -> np.ndarray:
-    return at_rest(v)
-
-
-def relations_from_events(ev: Events, old: RelationSet | None = None,
-                          registry: dict | None = None) -> tuple[RelationSet, dict]:
+def relations_from_events(ev: Events, old: RelationSet | None, registry: dict) -> tuple[RelationSet, dict]:
     """The relations of the kept keys (see the module docstring), and a report.  ``old``: the relations of
     the previous sleep; ``registry``: every name given so far and the definition (Relation.key) it was last
     given to (updated in place).  A relation keeps the name of its definition; otherwise of an old relation
@@ -637,12 +534,10 @@ def relations_from_events(ev: Events, old: RelationSet | None = None,
     R = ev.rows
     table = key_table(ev)
     kept = {t["key"] for t in table if t["kept"]}
-    keys = R["key"]
-    has = lambda k: np.array([k in fk for fk in R["factors"]], bool) if len(keys) else np.zeros(0, bool)   # noqa: E731
+    n_rows = len(ev)
+    has = lambda k: np.array([k in fk for fk in R["factors"]], bool) if n_rows else np.zeros(0, bool)   # noqa: E731
     rels, report = [], {"keys": table, "relations": []}
-    if EVENTS["report_chunks"]:
-        report["chunks"] = chunks(ev, kept)
-    prev_faces = getattr(ev, "kept_faces", set())
+    prev_faces = ev.kept_faces
     need = lambda kind, faces: EVENTS["min_members"] * (EVENTS["keep_frac"] if (kind, faces) in prev_faces else 1.0)  # noqa: E731
     new_faces = set()
     # ---------- object-object: X now touches Y, read at rest after letting go (both role orders), grouped by the
@@ -650,12 +545,12 @@ def relations_from_events(ev: Events, old: RelationSet | None = None,
     first_row = {}
     for i, (u, o) in enumerate(zip(R["uid"], R["order"])):
         first_row.setdefault((int(u), int(o)), i)
-    i_rest = np.asarray(dict.__getitem__(R, "i_rest")) if len(keys) else np.zeros(0, int)
+    i_rest = np.asarray(dict.__getitem__(R, "i_rest")) if n_rows else np.zeros(0, int)
     u_rest, inv = np.unique(i_rest, return_inverse=True)        # one rest view per probe and role order
     rest = R.views[u_rest]
     fr = cc_features(rest, VIEW_S, "AB")
     canon = canonical_faces(fr["c_face"], CC, fr["symA"], fr["symB"])
-    free_rest = _hand_free_at_rest(rest) & _at_rest(rest)
+    free_rest = _hand_free_at_rest(rest) & at_rest(rest)
     stable = (canon >= 0).all(-1) & free_rest
     groups = defaultdict(set)                            # faces -> {(uid, order)}
     if "xy=1" in kept:              # the hand can make X touch Y: the contact's states, wherever it holds at rest
@@ -692,7 +587,7 @@ def relations_from_events(ev: Events, old: RelationSet | None = None,
     # ---------- hand-object: X followed the hand, read from the settled states after the events of the kept keys
     # in which it did, grouped by the faces of X its parts touch (left finger, right finger, palm)
     follow_keys = {k for k in kept if MOTION[3] in k.replace(":", "|").split("|")}
-    if len(keys) and follow_keys:
+    if n_rows and follow_keys:
         followed = np.array([any(k in follow_keys for k in fk) for fk in R["factors"]], bool)
         idx = np.flatnonzero(followed)
         fh = hc_features(R.view("v_set", idx), VIEW_S, rotation=False)
@@ -758,15 +653,15 @@ def relations_from_events(ev: Events, old: RelationSet | None = None,
     # ---------- hand-object persistence: the share of babble's moves, from a state where the relation holds, after
     # which it still holds and X changed (moved, tipped or followed the hand): what the hand can carry.  A relation
     # that merely survives the hand moving (the hand away from X) changes nothing and does not count
-    moves = (R["kind"] == "move") & ~np.asarray(R["reset"], bool) if len(keys) else np.zeros(0, bool)
-    changed = np.asarray(R["mo"]) != 0 if len(keys) else np.zeros(0, bool)
+    moves = (R["kind"] == "move") & ~np.asarray(R["reset"], bool) if n_rows else np.zeros(0, bool)
+    changed = np.asarray(R["mo"]) != 0 if n_rows else np.zeros(0, bool)
     for rel in (r for r in rels if r.kind == HC):
         h = rel.holds_f(fv)
         before = moves & h[R["i_pre"]]
         n = int(before.sum())
         rel.stats.update(persistence_n=n, persistence=round(float((h[R["i_set"]] & changed)[before].mean()), 3)
                          if n >= EVENTS["min_members"] else 0.0)
-    _name(rels, old, ev, registry, f_all=f_all, fv=fv)
+    _name(rels, old, ev, registry, f_all, fv)
     ev.kept_keys, ev.kept_faces = kept, new_faces
     # ---------- resting tilt: bodies at rest touching nothing but the table
     alone = ~fr["c_xy"] & free_rest
@@ -777,12 +672,12 @@ def relations_from_events(ev: Events, old: RelationSet | None = None,
     out = RelationSet(rels, rest_tilt)
     report["relations"] = [r.to_json() for r in rels]
     report["rest_tilt"] = rest_tilt
-    report["events"] = int(len(keys))
+    report["events"] = n_rows
     report["kept_keys"] = sorted(kept)
     return out, report
 
 
-def _name(rels, old, ev, registry=None, f_all=None, fv=None) -> None:
+def _name(rels, old, ev, registry: dict, f_all, fv) -> None:
     """r0, r1, ... / g0, ... / s0, ...: a relation whose definition (Relation.key) was named before keeps that
     name; otherwise one that holds on mostly the same stored states as a relation of ``old`` (Jaccard index
     above ``EVENTS['jaccard']``: a subset or a superset is another relation) takes its name; otherwise the lowest
@@ -794,10 +689,6 @@ def _name(rels, old, ev, registry=None, f_all=None, fv=None) -> None:
     records made under the old one no longer speak for it."""
     import json
     prefix = {CC: "r", HC: "g", SC: "s"}
-    registry = {} if registry is None else registry
-    for n, e in list(registry.items()):                         # (the earlier layout: name -> key)
-        if not isinstance(e, dict):
-            registry[n] = {"key": e, "tag": f"{n}#0", "v": 0}
     by_key = {e["key"]: n for n, e in registry.items()}
     used, tags = set(), {}
     for r in rels:
@@ -807,8 +698,7 @@ def _name(rels, old, ev, registry=None, f_all=None, fv=None) -> None:
             used.add(n)
             tags[id(r)] = registry[n]["tag"]
     if old is not None and len(ev):
-        views = {CC: f_all if f_all is not None else cc_features(ev.rows.views, VIEW_S, "AB"),
-                 HC: fv if fv is not None else hc_features(ev.rows.views, VIEW_S, rotation=False)}
+        views = {CC: f_all, HC: fv}
         for r in rels:
             if not r.name.endswith("?"):
                 continue
@@ -818,7 +708,7 @@ def _name(rels, old, ev, registry=None, f_all=None, fv=None) -> None:
                 if o is not None:
                     r.name = o.name
                     used.add(o.name)
-                    tags[id(r)] = registry.get(o.name, {}).get("tag", o.stats.get("tag", f"{o.name}#0"))
+                    tags[id(r)] = registry[o.name]["tag"]
                 continue
             fr = r.holds_f(views[r.kind])
             best, score = None, 0.0
@@ -834,7 +724,7 @@ def _name(rels, old, ev, registry=None, f_all=None, fv=None) -> None:
                 r.name = best.name
                 used.add(best.name)
                 if score >= EVENTS["same_states"]:
-                    tags[id(r)] = registry.get(best.name, {}).get("tag", best.stats.get("tag", f"{best.name}#0"))
+                    tags[id(r)] = registry[best.name]["tag"]
     for r in rels:
         if r.name.endswith("?"):
             k = 0
@@ -857,31 +747,27 @@ def _name(rels, old, ev, registry=None, f_all=None, fv=None) -> None:
 
 # ------------------------------------------------------------------ bep.babble.probe's file format
 def save_probes(ev: Events, path) -> None:
-    """probes.npz in bep.babble.probe's format, one record per probe and role order: s1 the settled start, s2
-    the rest after letting go; events: the moves X followed (kind 0 before, kind 2 settled after) and the other
-    moves touching X (kind 1, followed = X followed the hand)."""
+    """probes.npz, one record per probe and role order (in store order): s2 the rest after letting go, the pair
+    of kinds (indices into ``types``); events: the states of the moves X followed (before and settled after) and
+    of the other moves touching X (at the command's end), ``ev_probe`` their record."""
     R = ev.rows
-    recs = {}
-    for i, (u, o) in enumerate(zip(R["uid"], R["order"])):
-        key = (int(u), int(o))
-        if key not in recs:
-            # the first row of a probe and role order is its first command: its pre view is the settled start
-            recs[key] = {"s1": R.view("v_pre", i), "s2": R.view("v_rest", i),
-                         "pair": [TYPES.index(R["pair"][i][0]), TYPES.index(R["pair"][i][1])], "events": []}
-        if R["kind"][i] != "move":
-            continue
-        f0, f1 = R["f0"][i], R["f1"][i]
-        if R["mo"][i] == 3 and R["i_start"][i] >= 0:              # X followed the hand
-            recs[key]["events"].append((R.views[R["i_start"][i]], True, 0))
-            recs[key]["events"].append((R.view("v_set", i), True, 2))
-        elif (f0[1] or f1[1]) and R["i_end"][i] >= 0:
-            recs[key]["events"].append((R.views[R["i_end"][i]], bool(R["mo"][i] == 3), 1))
-    order = sorted(recs)
-    rr = [recs[k] for k in order]
-    evs = [(n, e) for n, r in enumerate(rr) for e in r["events"]]
-    np.savez_compressed(path, s1=np.array([r["s1"] for r in rr], float), s2=np.array([r["s2"] for r in rr], float),
-                        attached=np.zeros(len(rr), bool), moved=np.ones(len(rr), bool),
-                        pair=np.array([r["pair"] for r in rr]), types=np.array(TYPES), focus=np.zeros(len(rr), bool),
-                        ev_s=np.array([e[0] for _, e in evs], float).reshape(-1, VIEW_DIM),
-                        ev_follow=np.array([e[1] for _, e in evs], bool),
-                        ev_kind=np.array([e[2] for _, e in evs], int), ev_probe=np.array([n for n, _ in evs], int))
+    if not len(ev):
+        np.savez_compressed(path, s2=np.zeros((0, VIEW_DIM)), pair=np.zeros((0, 2), int), types=np.array(TYPES),
+                            ev_s=np.zeros((0, VIEW_DIM)), ev_probe=np.zeros(0, int))
+        return
+    uid, order = np.asarray(R["uid"]), np.asarray(R["order"])
+    # a probe and role order's rows are consecutive, its first row's pre view the settled start
+    new = np.r_[True, (uid[1:] != uid[:-1]) | (order[1:] != order[:-1])]
+    first, rec = np.flatnonzero(new), np.cumsum(new) - 1                 # each row's record
+    pairs = R["pair"][first]
+    # the stored start views are those of the moves X followed, the end views those of the other moves touching
+    # X (Events._rows): a followed move gives its start and its settled state, in that order
+    i_start, i_end = np.asarray(R["i_start"]), np.asarray(R["i_end"])
+    fol, tch = np.flatnonzero(i_start >= 0), np.flatnonzero(i_end >= 0)
+    rows = np.concatenate([fol, tch, fol])
+    view = np.concatenate([i_start[fol], i_end[tch], np.asarray(dict.__getitem__(R, "i_set"))[fol]])
+    o = np.lexsort((np.r_[np.zeros(len(fol) + len(tch)), np.ones(len(fol))], rows))
+    np.savez_compressed(path, s2=R.view("v_rest", first).astype(float),
+                        pair=np.array([[TYPES.index(x), TYPES.index(y)] for x, y in pairs], int).reshape(-1, 2),
+                        types=np.array(TYPES), ev_s=R.views[view[o]].astype(float).reshape(-1, VIEW_DIM),
+                        ev_probe=rec[rows[o]])

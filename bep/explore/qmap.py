@@ -26,9 +26,10 @@ Calibration: at every sleep the map is scored on held-out nodes (the same nodes 
 the symmetric images; rank correlation with the time-to-goal labels outside the goal mode), reported in
 epochs.jsonl.
 
-``NetField`` replaces the field of every schema the map has goal states for (wrap_library): same interface as bep.explore.field.ModeField (the validated graph
-is kept for hops and coverage), with Phi_k from the map outside the goal mode (the goal mode keeps the
-relation residual).  Native rollouts get the network through bep.motor.native (``net`` in the spec).
+``NetField`` replaces the field of every schema the map has goal states for (wrap_library): same interface as
+bep.explore.field.ModeField (the validated graph is kept for hops and coverage), with Phi_k from the map outside
+the goal mode (Phi is 0 in the goal mode).  Native rollouts get the network through bep.motor.native.bridge
+(``net_spec``: the ensemble mean).
 """
 from __future__ import annotations
 
@@ -47,23 +48,12 @@ FEAT = ZDIM + 2
 
 
 def feat(z: np.ndarray) -> np.ndarray:
-    """(..., FEAT [+ mode bits]) map inputs: z in the fixed metric, + signed distance of the pinch point to X's box
-    and of X's box to Y's (object units: max coordinate - 1); columns of z beyond ZDIM (optional extra inputs)
-    are passed as they are."""
+    """(..., FEAT) map inputs: z in the fixed metric, + signed distance of the pinch point to X's box and of X's box
+    to Y's (object units: max coordinate - 1)."""
     z = np.asarray(z, float)
     s_hand = np.abs(z[..., 5:8]).max(-1, keepdims=True) - 1.0
     s_xy = np.abs(z[..., 0:3]).max(-1, keepdims=True) - 1.0
-    return np.concatenate([z[..., :ZDIM] * W_FIXED, s_hand, s_xy, z[..., ZDIM:]], axis=-1)
-
-
-def with_bits(z: np.ndarray, mode, nb: int) -> np.ndarray:
-    """z with the mode's first ``nb`` bits appended (nothing when nb = 0)."""
-    z = np.asarray(z, float)
-    if not nb:
-        return z
-    m = np.broadcast_to(np.asarray(mode, np.int64), z.shape[:-1])
-    bits = ((m[..., None] >> np.arange(nb)) & 1).astype(float)
-    return np.concatenate([z, np.where(m[..., None] < 0, 0.0, bits)], axis=-1)
+    return np.concatenate([z * W_FIXED, s_hand, s_xy], axis=-1)
 
 
 # ------------------------------------------------------------------ the network (torch)
@@ -75,32 +65,22 @@ def _torch():
 class Net:
     """E encoders FEAT -> h -> h -> 2k, as grouped weights (one batched matmul per layer)."""
 
-    def __init__(self, E: int, h: int, k: int, seed: int = 0, nb: int = 0):
+    def __init__(self, E: int, h: int, k: int, seed: int = 0):
         torch = _torch()
         g = torch.Generator().manual_seed(seed)
 
         def layer(i, o):
             w = torch.randn(E, i, o, generator=g) * (2.0 / i) ** 0.5
             return w.requires_grad_(), torch.zeros(E, 1, o, requires_grad=True)
-        self.E, self.h, self.k, self.nb = E, h, k, nb
-        self.W1, self.b1 = layer(FEAT + nb, h)
+        self.E, self.h, self.k = E, h, k
+        self.W1, self.b1 = layer(FEAT, h)
         self.W2, self.b2 = layer(h, h)
         self.W3, self.b3 = layer(h, 2 * k)
-        self.mu = torch.zeros(FEAT + nb)
-        self.sd = torch.ones(FEAT + nb)
+        self.mu = torch.zeros(FEAT)
+        self.sd = torch.ones(FEAT)
 
     def params(self):
         return [self.W1, self.b1, self.W2, self.b2, self.W3, self.b3]
-
-    def embed(self, x):
-        """x: (N, FEAT) or (E, N, FEAT) -> (E, N, 2k)."""
-        torch = _torch()
-        x = (x - self.mu) / self.sd
-        if x.dim() == 2:
-            x = x.unsqueeze(0).expand(self.E, -1, -1)
-        h = torch.relu(torch.bmm(x, self.W1) + self.b1)
-        h = torch.relu(torch.bmm(h, self.W2) + self.b2)
-        return torch.bmm(h, self.W3) + self.b3
 
     def dist(self, es, eg):
         """Quasimetric between embeddings es (E, N, 2k) and eg (E, N, 2k) -> (E, N)."""
@@ -125,9 +105,8 @@ class FrozenNet:
     needs (np_embed, NetField, the native code).  Loading the map this way keeps torch (~180 MB per process) out
     of the pool's workers."""
 
-    def __init__(self, st: dict, E: int, h: int, k: int, nb: int = 0):
+    def __init__(self, st: dict):
         self.st = {key: np.asarray(v, np.float32) for key, v in st.items()}
-        self.E, self.h, self.k, self.nb = E, h, k, nb
 
     def state(self) -> dict:
         return self.st
@@ -168,9 +147,8 @@ def _farthest(Z: np.ndarray, n: int) -> np.ndarray:
     return np.array(pick)
 
 
-def schema_data(archive, prim, nb: int = 0) -> dict | None:
-    """Labelled samples, goal states and trajectory pairs of one schema's archive (with symmetric images; with
-    ``nb`` > 0, every state also carries its mode's bits)."""
+def schema_data(archive, prim) -> dict | None:
+    """Labelled samples, goal states and trajectory pairs of one schema's archive (with symmetric images)."""
     Z, M, L = archive.samples()
     ok = np.isfinite(L) & (M >= 0)
     if ok.sum() < 20:
@@ -189,7 +167,6 @@ def schema_data(archive, prim, nb: int = 0) -> dict | None:
     if tr.sum() < 20:
         return None
     Zi, src = symmetry_images(Z[tr], prim)
-    Zi = with_bits(Zi, M[tr][src], nb)
     Li = L[tr][src]
     if len(Li) > QMAP["max_samples"]:                     # long runs: a random subset per fit
         keep = np.random.default_rng(len(Li)).choice(len(Li), QMAP["max_samples"], replace=False)
@@ -197,13 +174,11 @@ def schema_data(archive, prim, nb: int = 0) -> dict | None:
     goal_nodes = [nd for nd in archive.nodes if nd.goal]
     if not goal_nodes:
         return None
-    Gi, gsrc = symmetry_images(np.array([nd.z for nd in goal_nodes]).reshape(-1, ZDIM), prim)
-    Gi = with_bits(Gi, np.array([nd.mode for nd in goal_nodes])[gsrc], nb)
+    Gi, _ = symmetry_images(np.array([nd.z for nd in goal_nodes]).reshape(-1, ZDIM), prim)
     G = Gi[_farthest(Gi, QMAP["goals"])]
     # consecutive trajectory samples of the same validated motion: d(z_t, z_t+1) <= dt
-    sZ, sT, sR = np.array(archive.sZ), np.array(archive.sT), np.array(archive.sR)
-    sZ = with_bits(sZ.reshape(len(sZ), -1), np.array(archive.sM), nb) if len(sZ) else sZ
-    pairs = np.zeros((0, 2, ZDIM + nb)), np.zeros(0)
+    sZ, sT, sR = np.array(archive.sZ).reshape(-1, ZDIM), np.array(archive.sT), np.array(archive.sR)
+    pairs = np.zeros((0, 2, ZDIM)), np.zeros(0)
     if len(sZ) > 1:
         s_held = held[len(archive.nodes):]                # (the held nodes' motions are not trained on)
         dR = sR[:-1] - sR[1:]
@@ -211,7 +186,7 @@ def schema_data(archive, prim, nb: int = 0) -> dict | None:
         pairs = np.stack([sZ[i], sZ[i + 1]], axis=1), dR[i]
     return {"Z": Zi, "L": Li, "G": G, "P": pairs[0], "dP": pairs[1],
             "cap": float(Li.max() + 3.0),
-            "Zh": with_bits(Z[hs], M[hs], nb), "Lh": L[hs]}
+            "Zh": Z[hs], "Lh": L[hs]}
 
 
 def _unit_hash(z) -> float:
@@ -240,11 +215,10 @@ def _compiled(fn):
 
 
 class QMap:
-    def __init__(self, path: Path | None = None, nb: int = 0, *, inference: bool = False):
+    def __init__(self, path: Path | None = None, *, inference: bool = False):
         """``inference``: load the trained map for evaluation only (FrozenNet: numpy, no torch; it cannot be fit)."""
-        self.nb = nb                                    # extra input columns (0: z only)
         self.inference = inference
-        self.net = None if inference else Net(QMAP["ensemble"], QMAP["hidden"], QMAP["embed"], nb=nb)
+        self.net = None if inference else Net(QMAP["ensemble"], QMAP["hidden"], QMAP["embed"])
         self.goals: dict[str, np.ndarray] = {}         # schema -> goal z (G, ZDIM)
         self.caps: dict[str, float] = {}
         self.calibration: dict = {}
@@ -252,16 +226,16 @@ class QMap:
         if path is not None and Path(path).exists():
             self.load(path)
 
-    def fit(self, data: dict[str, dict], steps: int | None = None) -> dict:
+    def fit(self, data: dict[str, dict]) -> dict:
         torch = _torch()
         threads = torch.get_num_threads()
         torch.set_num_threads(QMAP["threads"])             # sleep: the pool's workers are idle
         try:
-            return self._fit(data, steps)
+            return self._fit(data)
         finally:
             torch.set_num_threads(threads)
 
-    def _fit(self, data: dict[str, dict], steps: int | None = None) -> dict:
+    def _fit(self, data: dict[str, dict]) -> dict:
         torch = _torch()
         t0 = time.time()
         names = [n for n, d in data.items() if d is not None]
@@ -276,9 +250,9 @@ class QMap:
             X = feat(np.concatenate([data[n]["Z"] for n in names]))
             self.net.mu = torch.tensor(X.mean(0), dtype=torch.float32)
             self.net.sd = torch.tensor(X.std(0) + 1e-3, dtype=torch.float32)
-        steps = steps or (QMAP["warm_steps"] if self.fitted and not new_schema else QMAP["steps"])
+        steps = QMAP["warm_steps"] if self.fitted and not new_schema else QMAP["steps"]
         opt = torch.optim.Adam(self.net.params(), lr=QMAP["lr"])
-        (loss_fn, _), hist = self._loss(data, names), []
+        loss_fn, hist = self._loss(data, names), []
         for step in range(steps):
             loss = loss_fn()
             opt.zero_grad()
@@ -313,7 +287,7 @@ class QMap:
         rng = np.random.default_rng(0)
         B = max(64, QMAP["batch"] // len(names))
         tau, sw, tw = QMAP["tau"], QMAP["spread_w"], QMAP["traj_w"]
-        empty = np.zeros((0, FEAT + self.nb))
+        empty = np.zeros((0, FEAT))
         blocks, segs, off = [], [], 0
         for n in names:                                   # one table of inputs: per schema X, G, P0, P1
             d = data[n]
@@ -330,8 +304,7 @@ class QMap:
         # the fit), so the networks agree where the data is dense and disagree where it is thin (their spread is
         # the map's uncertainty, QMAP['uncertainty'])
         E = self.net.W1.shape[0]
-        boot = [rng.poisson(1.0, size=(E, s["nX"])).astype(np.float32) if QMAP["bootstrap"]
-                else np.ones((E, s["nX"]), np.float32) for s in segs]
+        boot = [rng.poisson(1.0, size=(E, s["nX"])).astype(np.float32) for s in segs]
 
         cuts = [[B, s["nG"], B] + ([B, B] if s["nP"] else []) for s in segs]
         has = [bool(s["nP"]) for s in segs]                                          # rows of each schema, in order
@@ -365,13 +338,8 @@ class QMap:
             return loss
         # compiled once per shape of the batch (the schemas' row counts): not at every sleep
         sig = (tuple(tuple(c) for c in cuts), tuple(has), B, tau, sw, tw)
-        cache = self.__dict__.setdefault("_steps", {})
-        if not QMAP["compile"]:
-            step = core
-        elif sig in cache:                                # (core reads only these and the same network)
-            step = cache[sig]
-        else:
-            step = cache[sig] = _compiled(core)
+        cache = self.__dict__.setdefault("_steps", {})   # (core reads only these and the same network)
+        step = cache[sig] if sig in cache else cache.setdefault(sig, _compiled(core))
 
         def loss_fn():
             rows, li, lj, dp, wb = [], [], [], [], []
@@ -391,7 +359,7 @@ class QMap:
             W = (net.mu, net.sd, *net.params())
             return step(x, torch.from_numpy(np.concatenate(li)), torch.from_numpy(np.concatenate(lj)), dP,
                         torch.from_numpy(np.concatenate(wb, axis=1)), W)
-        return loss_fn, rng                               # rng: the calibration draws after the batches
+        return loss_fn
 
     def goal_embed(self, name: str) -> np.ndarray:
         st = self.net.state()
@@ -400,18 +368,17 @@ class QMap:
     def save(self, path: Path) -> None:
         st = self.net.state()
         np.savez_compressed(path, **st, **{f"goals__{n}": g for n, g in self.goals.items()},
-                            caps=json.dumps(self.caps), nb=self.nb)
+                            caps=json.dumps(self.caps))
 
     def load(self, path: Path) -> None:
         with np.load(path) as f:
             st = {k: f[k] for k in ("W1", "b1", "W2", "b2", "W3", "b3", "mu", "sd")}
             self.goals = {k[len("goals__"):]: f[k] for k in f.files if k.startswith("goals__")}
             self.caps = json.loads(str(f["caps"]))
-            self.nb = int(f["nb"]) if "nb" in f.files else 0
         if self.inference:
-            self.net = FrozenNet(st, QMAP["ensemble"], QMAP["hidden"], QMAP["embed"], nb=self.nb)
+            self.net = FrozenNet(st)
         else:
-            self.net = Net(QMAP["ensemble"], QMAP["hidden"], QMAP["embed"], nb=self.nb)
+            self.net = Net(QMAP["ensemble"], QMAP["hidden"], QMAP["embed"])
             self.net.load(st)
         self.fitted = True
 
@@ -421,7 +388,7 @@ class NetField:
     """A schema's field with Phi from the map (ModeField's interface; the validated graph is the base field's)."""
 
     def __init__(self, base: ModeField, qmap: QMap, name: str):
-        self.base, self.name, self.nb = base, name, qmap.nb
+        self.base, self.name = base, name
         self.st = qmap.net.state()
         self.goal_emb = qmap.goal_embed(name)
         self.tau = QMAP["tau"]
@@ -429,14 +396,11 @@ class NetField:
         # the data's extent: a network extrapolates freely away from its samples, so outside the box of the field's
         # samples (per mode, weighted coordinates) Phi is the map at the state clipped into the box plus the field's
         # slope kappa x the clipped distance: it never decreases away from the data
-        self.support: dict = {}
+        self.support = {m: self._box(tree, base.W[m], base.kappas[m]) for m, (tree, _) in base.trees.items()}
         self.support_pooled = None
-        if QMAP["support_q"] > 0:
-            for m, (tree, _) in base.trees.items():
-                self.support[m] = self._box(tree, base.W[m], base.kappas[m])
-            if base.pooled is not None:
-                tree, _, kp = base.pooled
-                self.support_pooled = self._box(tree, base.W_pooled, kp)
+        if base.pooled is not None:
+            tree, _, kp = base.pooled
+            self.support_pooled = self._box(tree, base.W_pooled, kp)
 
     def __getattr__(self, item):
         return getattr(self.base, item)
@@ -465,13 +429,13 @@ class NetField:
             zc[np.ix_(sel, np.nonzero(pos)[0])] = cw[:, pos] / W[pos]
         return zc, pen
 
-    def value(self, z, mode, rel=None):
+    def value(self, z, mode):
         z = np.asarray(z, float)
         shape = z.shape[:-1]
         zf = z.reshape(-1, z.shape[-1])
         mf = np.broadcast_to(np.asarray(mode), shape).reshape(-1)
-        zc, pen = self.clip(zf, mf) if self.support or self.support_pooled is not None else (zf, 0.0)
-        m, s = np_phi(self.st, self.goal_emb, with_bits(zc, mf, self.nb), self.tau)
+        zc, pen = self.clip(zf, mf)
+        m, s = np_phi(self.st, self.goal_emb, zc, self.tau)
         out = m + QMAP["uncertainty"] * s + pen
         out[mf == self.base.goal_mode] = 0.0     # any instance of the target relation is the goal
         return np.minimum(out, self.cap).reshape(shape)
@@ -482,48 +446,23 @@ class NetField:
         shape = z.shape[:-1]
         zf = z.reshape(-1, z.shape[-1])
         mf = np.broadcast_to(np.asarray(mode), shape).reshape(-1)
-        out, _ = np_phi(self.st, self.goal_emb, with_bits(zf, mf, self.nb), self.tau)
+        out, _ = np_phi(self.st, self.goal_emb, zf, self.tau)
         out = np.array(out, float)
         out[mf == self.base.goal_mode] = 0.0
         return np.minimum(out, self.cap).reshape(shape)
 
-    def explored(self, mode):
-        return np.ones(np.shape(mode), bool)
-
     def net_spec(self) -> dict:
-        """The network for the native rollouts (bep.motor.native.fused: ``net`` in the spec)."""
+        """The network for the native rollouts (bep.motor.native.fused: ``net`` in the spec; its ensemble mean, as
+        raw_value)."""
         st = self.st
         E, _, h = st["W1"].shape
-        return {"E": int(E), "in": FEAT + self.nb, "nb": int(self.nb), "h": int(h), "k2": int(st["W3"].shape[-1]),
+        return {"E": int(E), "in": FEAT, "h": int(h), "k2": int(st["W3"].shape[-1]),
                 "W1": st["W1"].astype(float).ravel(), "b1": st["b1"].astype(float).ravel(),
                 "W2": st["W2"].astype(float).ravel(), "b2": st["b2"].astype(float).ravel(),
                 "W3": st["W3"].astype(float).ravel(), "b3": st["b3"].astype(float).ravel(),
                 "mu": st["mu"].astype(float), "sd": st["sd"].astype(float), "wz": np.asarray(W_FIXED, float),
                 "goals": self.goal_emb.astype(float).ravel(), "G": int(self.goal_emb.shape[1]),
-                "tau": float(self.tau), "unc": float(QMAP["uncertainty"]),
-                "support": {int(m): _support_spec(v) for m, v in self.support.items()},
-                "support_pooled": None if self.support_pooled is None else _support_spec(self.support_pooled)}
-
-
-def _support_spec(v) -> dict:
-    W, lo, hi, kappa = v
-    return {"W": W, "lo": lo, "hi": hi, "kappa": kappa}
-
-
-def install_native() -> None:
-    """Native rollouts use the map's Phi when a field has one (bep.motor.native.bridge._field)."""
-    from ..motor.native import bridge
-    if getattr(bridge, "_loop_net", False):
-        return
-    orig = bridge._field
-
-    def _field(spec, field):
-        orig(spec, field)
-        if hasattr(field, "net_spec"):
-            spec["net"] = field.net_spec()
-            spec["cap"] = float(field.cap)
-    bridge._field = _field
-    bridge._loop_net = True
+                "tau": float(self.tau)}
 
 
 def wrap_library(lib: dict, qmap: QMap) -> dict:
@@ -550,11 +489,3 @@ class MapExtension:
         if info.get("fitted"):
             self.qmap.save(path)
         return {"map": info}
-
-    def activities(self, loop) -> list:
-        return []
-
-    def snapshot(self, loop, snap: Path) -> None:
-        if (loop.out / "qmap.npz").exists():
-            import shutil
-            shutil.copy2(loop.out / "qmap.npz", snap / "qmap.npz")

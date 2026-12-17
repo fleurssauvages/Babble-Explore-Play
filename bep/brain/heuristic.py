@@ -18,8 +18,8 @@ literals: a learned, context-aware version of the additive heuristic of classica
   BRAIN['h_expectile'] < 1/2: the model estimates the shorter ways of reaching it, not the average detour.
 * A small MLP (torch at fit time, numpy at search time) with a softplus output (a cost is positive).
 
-The heuristic is fitted at every sleep (``HeuristicExtension``: after the dream, saved in heuristic.pkl with the
-schemas as lifted operators, bep.brain.regression), and a solve loads it (``load_heuristic``).  It is not
+The heuristic is fitted from scratch at every sleep (``HeuristicExtension``: after the dream, saved in heuristic.pkl
+with the schemas as lifted operators, bep.brain.regression), and a solve loads it (``load_heuristic``).  It is not
 admissible: it guides the search, which still checks every plan step with
 the effect models.
 """
@@ -51,84 +51,49 @@ def literal_keys(state, inst, mode: str) -> dict:
     return out
 
 
-CHAIN_SOURCES = ("executed",)
-
-
 def chains(recs: list[dict]) -> list[list[dict]]:
-    """The recorded chains of calls (play's episodes), each in its order."""
+    """The recorded chains of executed calls (play's episodes), each in its order."""
     by = defaultdict(list)
     for r in recs:
-        if r.get("source", "executed") not in CHAIN_SOURCES or "episode" not in r or "step" not in r:
-            continue
-        by[(r.get("epoch"), r["episode"])].append(r)
+        if r["source"] == "executed":
+            by[(r["epoch"], r["episode"])].append(r)
     return [sorted(c, key=lambda r: r["step"]) for c in by.values()]
 
 
-def call_costs(chain: list[dict], models: dict | None) -> list[float]:
-    """What each call of a chain costs: its time (``models`` None), or, in the planner's units, the expected time
-    with retries the effect models give a successful call, (p t_ok + (1 - p) t_fail) / p, and 0 for a failed one
-    (its time is part of the retries of the call that succeeds)."""
-    if models is None:
-        return [float(r["time"]) for r in chain]
-    from ..play.effect import record_shapes
-    out = []
-    for r in chain:
-        m = models.get(r["primitive"])
-        if m is None:
-            out.append(float(r["time"]))
-            continue
-        if not r["success"]:
-            out.append(0.0)
-            continue
-        m.set_shapes(record_shapes(r), r.get("parts", []))
-        rels = {tuple(i) for i in r["before"]}
-        p = max(m.p_ok(rels, r["pose_before"], r["x"], r["target"]), BRAIN["min_p"])
-        t_ok = m.time(rels, r["pose_before"], r["x"], r["target"], True)
-        t_fail = m.time(rels, r["pose_before"], r["x"], r["target"], False)
-        out.append((p * t_ok + (1 - p) * t_fail) / p)
-    return out
-
-
-def training_rows(recs: list[dict], R, models: dict | None = None) -> list[tuple[dict, float, float]]:
-    """(features, cost until the literal is made or broken, weight) along every chain (``call_costs``: seconds,
-    or the planner's expected cost with ``models``; weight: the chain's records' least weight); literals and
-    features over the relations of R."""
+def training_rows(recs: list[dict], R) -> list[tuple[dict, float, float]]:
+    """(features, seconds until the literal is made or broken, weight) along every chain (weight: the chain's
+    records' least weight); literals and features over the relations of R."""
     names = {r.name for r in R}
     cc, hc, sc = ([r.name for r in rs] for rs in (R.cc, R.hc, R.sc))
     rows = []
     for c in chains(recs):
         before = [{tuple(i) for i in r["before"] if i[0] in names} for r in c]
-        after = [{tuple(i) for i in r["after"] if i[0] in names} for r in c]
-        times = np.cumsum([0.0] + call_costs(c, models))
+        times = np.cumsum([0.0] + [float(r["time"]) for r in c])
         w = min(float(r.get("weight", 1.0)) for r in c)
-        r0 = c[0]
-        insts = candidate_instances(r0["objects"], cc, hc, sc, r0.get("parts", []))
+        insts = candidate_instances(c[0]["objects"], cc, hc, sc, c[0].get("parts", []))
+        after = [{tuple(i) for i in r["after"]} for r in c]
+        B = np.array([[i in s for i in insts] for s in before])                       # (calls, literals)
+        A = np.array([[i in s for i in insts] for s in after])
         for i, s in enumerate(before):
-            for inst in insts:
-                holds = inst in s
-                for j in range(i, len(c)):
-                    if (inst in after[j]) != holds:
-                        rows.append((literal_keys(s, inst, "break" if holds else "make"),
-                                     float(times[j + 1] - times[i]), w))
-                        break
+            change = A[i:] != B[i]                    # where each literal first stops being as it was at call i
+            first = change.argmax(0)
+            for m in np.flatnonzero(change.any(0)):
+                rows.append((literal_keys(s, insts[m], "break" if B[i, m] else "make"),
+                             float(times[i + first[m] + 1] - times[i]), w))
     return rows
 
 
 class LiteralCost:
     """The learned cost of one literal in a state (seconds), and the heuristic of a goal (their sum)."""
 
-    def fit(self, recs: list[dict], R, seed: int = 0, models: dict | None = None, warm=None) -> "LiteralCost":
-        """``models``: the effect models, to label in the planner's units (BRAIN['h_units'] "planner"); ``warm``:
-        the previous fit, whose weights the network starts from (its input columns matched by key; a third of
-        the steps: most of the data was fitted before)."""
+    def fit(self, recs: list[dict], R, seed: int = 0) -> "LiteralCost":
         import torch
-        rows = training_rows(recs, R, models)
-        self.n_rows = len(rows)
+        rows = training_rows(recs, R)
+        self.n_rows, self.loss, self.W, self._cache = len(rows), float("nan"), None, {}
         self.known = {k for f, *_ in rows for k in f if ":" in k}     # (mode, relation) pairs seen in training
-        if not rows:
-            self.W = None
-            return self
         self.keys = sorted({k for f, *_ in rows for k in f})
+        if not rows:
+            return self
         col = {k: j for j, k in enumerate(self.keys)}
         X = np.zeros((len(rows), len(self.keys)))
         for n, (f, *_) in enumerate(rows):
@@ -142,23 +107,9 @@ class LiteralCost:
         yt = torch.tensor(y, dtype=torch.float32)
         h = BRAIN["h_hidden"]
         net = torch.nn.Sequential(torch.nn.Linear(X.shape[1], h), torch.nn.ReLU(), torch.nn.Linear(h, 1))
-        steps = BRAIN["h_steps"]
-        if getattr(warm, "W", None) is not None and warm.W[0].shape[0] == h:
-            W1, b1, W2, b2 = warm.W
-            old = getattr(warm, "_col", {})
-            with torch.no_grad():
-                w1 = net[0].weight.clone()
-                for k, j in col.items():
-                    if k in old:
-                        w1[:, j] = torch.tensor(W1[:, old[k]], dtype=torch.float32)
-                net[0].weight.copy_(w1)
-                net[0].bias.copy_(torch.tensor(b1, dtype=torch.float32))
-                net[2].weight.copy_(torch.tensor(W2, dtype=torch.float32))
-                net[2].bias.copy_(torch.tensor(b2, dtype=torch.float32))
-            steps = max(50, steps // 3)
         opt = torch.optim.Adam(net.parameters(), lr=1e-2, weight_decay=1e-4)
         tau = BRAIN["h_expectile"]
-        for _ in range(steps):
+        for _ in range(BRAIN["h_steps"]):
             pred = torch.nn.functional.softplus(net(Xt)[:, 0])
             e = yt - pred
             loss = (wt * torch.where(e > 0, tau, 1 - tau) * e * e).sum() / wt.sum()
@@ -168,53 +119,44 @@ class LiteralCost:
         self.loss = float(loss.item())
         self.W = [p.detach().numpy().astype(float) for p in net.parameters()]
         self._col = col
-        self._cache: dict = {}
         return self
-
-    def literal(self, state: frozenset, inst, mode: str) -> float:
-        """Seconds until the literal is made (mode "make") or broken ("break") from the state."""
-        key = (state, inst, mode)
-        if key not in self._cache:
-            x = np.zeros(len(self.keys))
-            for k, v in literal_keys(state, inst, mode).items():
-                j = self._col.get(k)
-                if j is not None:
-                    x[j] = v
-            W1, b1, W2, b2 = self.W
-            z = np.maximum(((x - self.mu) / self.sd) @ W1.T + b1, 0.0) @ W2.T + b2
-            self._cache[key] = float(np.logaddexp(0.0, z[0]))            # softplus
-        return self._cache[key]
 
     def __call__(self, goal, state: frozenset) -> float:
         """The heuristic: the sum of the unmet literals' costs (BRAIN['goal_weight_s'] for a literal whose relation
-        and mode training never saw)."""
-        def cost(inst, mode):
+        and mode training never saw), the literals not costed before in one forward pass."""
+        lits = [(i, "make") for i in goal.require if i not in state] + [(i, "break") for i in goal.forbid if i in state]
+        lits += [(i, "break") for i in state if i[0] in goal.hc]
+        h, todo = 0.0, []
+        for inst, mode in lits:
             if self.W is None or f"{mode}:{inst[0]}" not in self.known:
-                return BRAIN["goal_weight_s"]
-            return self.literal(state, inst, mode)
-        h = sum(cost(i, "make") for i in goal.require if i not in state)
-        h += sum(cost(i, "break") for i in goal.forbid if i in state)
-        if goal.hand_free:
-            h += sum(cost(i, "break") for i in state if i[0] in goal.hc)
+                h += BRAIN["goal_weight_s"]
+            elif (state, inst, mode) in self._cache:
+                h += self._cache[(state, inst, mode)]
+            else:
+                todo.append((inst, mode))
+        if todo:
+            x = np.zeros((len(todo), len(self.keys)))
+            for n, (inst, mode) in enumerate(todo):
+                for k, v in literal_keys(state, inst, mode).items():
+                    j = self._col.get(k)
+                    if j is not None:
+                        x[n, j] = v
+            W1, b1, W2, b2 = self.W
+            z = np.logaddexp(0.0, np.maximum(((x - self.mu) / self.sd) @ W1.T + b1, 0.0) @ W2.T + b2)[:, 0]
+            for (inst, mode), c in zip(todo, z):
+                self._cache[(state, inst, mode)] = float(c)
+            h += float(z.sum())
         return h
 
     def report(self) -> dict:
-        return {"rows": self.n_rows, "features": len(getattr(self, "keys", [])),
-                "loss": round(getattr(self, "loss", float("nan")), 3)}
+        return {"rows": self.n_rows, "features": len(self.keys), "loss": round(self.loss, 3)}
 
 
 # ------------------------------------------------------------------ fitted at sleep, loaded by solve
-def fit_heuristic(recs: list[dict], R, seed: int = 0, models: dict | None = None, warm=None) -> dict:
-    """The learned literal costs and the schemas as lifted operators, from the run's records (``models``: the
-    effect models already fitted on them, else fitted here; ``warm``: the previous heuristic, whose network the
-    fit continues from)."""
+def fit_heuristic(recs: list[dict], R, seed: int = 0) -> dict:
+    """The learned literal costs and the schemas as lifted operators, from the run's records."""
     from .regression import Regression
-    if BRAIN["h_units"] == "planner" and models is None:
-        from ..play.play import fit_models
-        models = fit_models(R, sorted({r["primitive"] for r in recs}), recs)
-    lc = LiteralCost().fit(recs, R, seed=seed, models=models if BRAIN["h_units"] == "planner" else None,
-                           warm=None if warm is None else warm.get("literal"))
-    return {"literal": lc, "regression": Regression().fit(recs, R)}
+    return {"literal": LiteralCost().fit(recs, R, seed=seed), "regression": Regression().fit(recs, R)}
 
 
 def save_heuristic(h: dict, path) -> None:
@@ -239,9 +181,6 @@ def load_heuristic(path) -> dict | None:
     if CACHE.get("heuristic_key") != key:
         with open(path, "rb") as f:
             CACHE["heuristic"], CACHE["heuristic_key"] = pickle.load(f), key
-        lc = CACHE["heuristic"]["literal"]
-        if getattr(lc, "W", None) is not None:
-            lc._cache = {}
     return CACHE["heuristic"]
 
 
@@ -249,20 +188,8 @@ class HeuristicExtension:
     """Sleep: fit the heuristic on the run's records (after the dream) and write heuristic.pkl."""
 
     def sleep(self, loop) -> dict:
-        if not loop.player.history or BRAIN["heuristic"] != "learned":
+        if not loop.player.history:
             return {}
-        recs = loop.player.fit_records()                    # as play's models (no file parsed)
-        from ..world.relations import RelationSet
-        models = loop.player.models(RelationSet.load(loop.out / "relations"), [p["target"] for p in loop.prims])
-        h = fit_heuristic(recs, loop.R_all, seed=loop.seed, models=models,
-                          warm=load_heuristic(loop.out / "heuristic.pkl"))
+        h = fit_heuristic(loop.player.fit_records(), loop.R_all, seed=loop.seed)
         save_heuristic(h, loop.out / "heuristic.pkl")
         return {"heuristic": h["literal"].report()}
-
-    def activities(self, loop) -> list:
-        return []
-
-    def snapshot(self, loop, snap) -> None:
-        import shutil
-        if (loop.out / "heuristic.pkl").exists():
-            shutil.copy2(loop.out / "heuristic.pkl", snap / "heuristic.pkl")

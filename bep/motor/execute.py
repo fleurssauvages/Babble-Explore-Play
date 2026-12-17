@@ -7,8 +7,8 @@ from ..config import EXEC
 
 def execute_call(env, R, prim, field, ctl, x: str, target, *, timeout: float = EXEC["timeout_s"], on_step=None,
                  stop=None, learning: bool = False) -> dict:
-    """One primitive call in a world with N bodies, the same in play and in tasks: the primitive's cost on
-    these roles (X, target), keeping every relation that holds and does not involve X as subject, and
+    """One primitive call in a world with N bodies, the same in play and in tasks: the primitive on these roles
+    (X, target), watching every relation between bodies that holds and does not involve X as subject, and
     stopping as "broken" once one of them has stayed broken for EXEC['hold_s'] (e.g. grasping a body that
     supports another).  On the
     floating hand in learning (play), the Hand-of-God motor's straight hops along the validated graph (fast);

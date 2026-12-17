@@ -65,9 +65,6 @@ class Pool:
         """``map`` without waiting: ``.get()`` the results."""
         return self.pool.map_async(call, [(name, a) for a in args], chunksize=1)
 
-    def imap_unordered(self, name: str, args: list):
-        return self.pool.imap_unordered(call, [(name, a) for a in args], chunksize=1)
-
     def apply_async(self, name: str, arg, callback, error_callback):
         return self.pool.apply_async(call, ((name, arg),), callback=callback, error_callback=error_callback)
 

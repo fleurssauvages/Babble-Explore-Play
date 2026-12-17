@@ -16,7 +16,6 @@ from pathlib import Path
 import numpy as np
 
 from ..world.relations import ZDIM
-from ..world.objects import LEGACY_TYPES, TYPES
 
 # a recorded motor command of an edge: [kind (0 none, 1 move, 2 finger), move dx, dy, dz in X's yaw frame (m),
 # turn (rad), finger command]
@@ -46,7 +45,7 @@ class Archive:
     e_tries: list[int] = field(default_factory=list)                         # validations of each edge
     e_succ: list[int] = field(default_factory=list)                          # ... that succeeded
     e_cmd: list[np.ndarray] = field(default_factory=list)                    # recorded motor command (CMD_DIM)
-    # Field samples from successful trajectories: (z, mode, target node, remaining seconds, source node: -1 unknown)
+    # Field samples from successful trajectories: (z, mode, target node, remaining seconds, source node)
     sZ: list[np.ndarray] = field(default_factory=list)
     sM: list[int] = field(default_factory=list)
     sT: list[int] = field(default_factory=list)
@@ -87,9 +86,9 @@ class Archive:
         a, b = self.e_succ[k] + 1.0, self.e_tries[k] - self.e_succ[k] + 1.0
         return a * b / ((a + b) ** 2 * (a + b + 1.0))
 
-    def best_edges(self, D=None) -> np.ndarray:
+    def best_edges(self) -> np.ndarray:
         """For each node, the edge of its shortest path to the goal (-1: none)."""
-        D = np.array([nd.D for nd in self.nodes]) if D is None else D
+        D = np.array([nd.D for nd in self.nodes])
         best = np.full(len(self.nodes), np.inf)
         out = np.full(len(self.nodes), -1)
         for k, (i, j, _) in enumerate(self.edges):
@@ -128,10 +127,9 @@ class Archive:
         return D
 
     # ----------------------------------------------------------- size budget
-    def prune_to(self, budget: int, distance, goal_share: float = 0.33, group=None) -> int:
-        """Keep at most ``budget`` nodes (0: no budget): the graph keeps a constant size, renewing itself where it is
-        dense.  Only nodes no shortest path runs through may go (no node's successor toward the goal, not a goal
-        seed).  Goal nodes beyond the share exploration keeps them at (goal_share of the others, so at most
+    def prune_to(self, budget: int, distance, goal_share: float, group) -> int:
+        """Keep at most ``budget`` nodes: the graph keeps a constant size, renewing itself where it is dense.
+        Only nodes no shortest path runs through may go (no node's successor toward the goal, not a goal seed).  Goal nodes beyond the share exploration keeps them at (goal_share of the others, so at most
         budget x goal_share / (1 + goal_share)) go first, then the others: first those that cannot reach the goal,
         then the most redundant, i.e. nearest (``distance(z, Z, mode)``, the schema's metric) to another node of
         the same mode with no higher cost-to-go.  Their edges and trajectory samples go with them.  Returns the
@@ -139,26 +137,19 @@ class Archive:
         whose context they were found in): a rare context is not thinned against a crowded one."""
         removed = 0
         goal_cap = int(budget * goal_share / (1.0 + goal_share))
-        while budget and len(self.nodes) > budget:
+        while len(self.nodes) > budget:
             D = self.dijkstra()
-            succ = np.full(len(self.nodes), -1)
-            best = np.full(len(self.nodes), np.inf)
-            for k, (i, j, _) in enumerate(self.edges):
-                c = self.edge_cost(k) + D[j]
-                if c < best[i]:
-                    best[i], succ[i] = c, j
+            be = self.best_edges()
+            succ = np.array([self.edges[k][1] if k >= 0 else -1 for k in be], int)
             goal = np.array([nd.goal for nd in self.nodes])
             protected = np.zeros(len(self.nodes), bool)
             protected[succ[(succ >= 0) & np.isfinite(D)]] = True
             protected |= goal & np.array([nd.parent < 0 for nd in self.nodes])
             Z = np.array([nd.z for nd in self.nodes]).reshape(len(self.nodes), -1)
             M = np.array([nd.mode for nd in self.nodes])
-            if group is not None:
-                names = [group(nd) for nd in self.nodes]
-                codes = {g: c for c, g in enumerate(sorted(set(names)))}
-                G = np.array([codes[g] for g in names])
-            else:
-                G = np.zeros(len(self.nodes), int)
+            names = [group(nd) for nd in self.nodes]
+            codes = {g: c for c, g in enumerate(sorted(set(names)))}
+            G = np.array([codes[g] for g in names])
 
             def ranked(cand):
                 """Candidates, most removable first (unreachable, then most redundant); never a node alone in its
@@ -193,26 +184,22 @@ class Archive:
         for nd in self.nodes:
             nd.parent = remap(nd.parent)                      # a removed parent: the node aims at its successor
         ek = [k for k, (i, j, _) in enumerate(self.edges) if keep[i] and keep[j]]
-        cmds = self.e_cmd if len(self.e_cmd) == len(self.edges) else [NO_CMD.copy() for _ in self.edges]
         self.edges = [(remap(self.edges[k][0]), remap(self.edges[k][1]), self.edges[k][2]) for k in ek]
         self.e_tries = [self.e_tries[k] for k in ek]
         self.e_succ = [self.e_succ[k] for k in ek]
-        self.e_cmd = [cmds[k] for k in ek]
-        src = self.sS if len(self.sS) == len(self.sT) else [-1] * len(self.sT)
-        sk = [k for k, (t, a) in enumerate(zip(self.sT, src)) if keep[t] and (a < 0 or keep[a])]
+        self.e_cmd = [self.e_cmd[k] for k in ek]
+        sk = [k for k, (t, a) in enumerate(zip(self.sT, self.sS)) if keep[t] and keep[a]]
         self.sZ = [self.sZ[k] for k in sk]
         self.sM = [self.sM[k] for k in sk]
         self.sR = [self.sR[k] for k in sk]
         self.sT = [remap(self.sT[k]) for k in sk]
-        self.sS = [remap(src[k]) if src[k] >= 0 else -1 for k in sk]
+        self.sS = [remap(self.sS[k]) for k in sk]
 
     def cap_edges(self, cap: int) -> int:
-        """At most ``cap`` outgoing edges per node (0: no cap): beyond it, the edges that lead to the goal at the
+        """At most ``cap`` outgoing edges per node: beyond it, the edges that lead to the goal at the
         highest expected cost (c / p + the cost-to-go where they arrive) are dropped, with the trajectory
         samples of node pairs no edge links any more (the field's data stays bounded at a constant node count).
         Returns the edges removed."""
-        if cap <= 0:
-            return 0
         D = np.array([nd.D for nd in self.nodes])
         by: dict = {}
         for k, (i, j, _) in enumerate(self.edges):
@@ -225,16 +212,14 @@ class Archive:
         if not drop:
             return 0
         ek = [k for k in range(len(self.edges)) if k not in drop]
-        cmds = self.e_cmd if len(self.e_cmd) == len(self.edges) else [NO_CMD.copy() for _ in self.edges]
         self.edges = [self.edges[k] for k in ek]
         self.e_tries = [self.e_tries[k] for k in ek]
         self.e_succ = [self.e_succ[k] for k in ek]
-        self.e_cmd = [cmds[k] for k in ek]
+        self.e_cmd = [self.e_cmd[k] for k in ek]
         linked = {(i, j) for i, j, _ in self.edges}
-        src = self.sS if len(self.sS) == len(self.sT) else [-1] * len(self.sT)
-        sk = [k for k, (t, a) in enumerate(zip(self.sT, src)) if a < 0 or (a, t) in linked]
+        sk = [k for k, (t, a) in enumerate(zip(self.sT, self.sS)) if (a, t) in linked]
         self.sZ, self.sM, self.sR = [self.sZ[k] for k in sk], [self.sM[k] for k in sk], [self.sR[k] for k in sk]
-        self.sT, self.sS = [self.sT[k] for k in sk], [src[k] for k in sk]
+        self.sT, self.sS = [self.sT[k] for k in sk], [self.sS[k] for k in sk]
         return len(drop)
 
     def solved_arrays(self):
@@ -262,17 +247,15 @@ class Archive:
             z=np.array([n.z for n in nd]), mode=np.array([n.mode for n in nd]),
             state=np.array([n.state for n in nd]), ctrl=np.array([n.ctrl for n in nd]),
             B_pose=np.array([n.B_pose for n in nd]), op=np.array([n.op for n in nd]),
-            types=np.asarray(TYPES),
             parent=np.array([n.parent for n in nd]), goal=np.array([n.goal for n in nd]),
             tries=np.array([n.tries for n in nd]), D=np.array([n.D for n in nd]),
             raw=np.array([n.raw for n in nd], np.int64),
             edges=np.array(self.edges, dtype=float).reshape(-1, 3),
             e_tries=np.array(self.e_tries, int), e_succ=np.array(self.e_succ, int),
-            e_cmd=np.array(self.e_cmd if len(self.e_cmd) == len(self.edges) else [NO_CMD] * len(self.edges),
-                           float).reshape(-1, CMD_DIM),
-            sZ=np.array(self.sZ).reshape(len(self.sZ), -1 if self.sZ else (len(nd[0].z) if nd else ZDIM)),
+            e_cmd=np.array(self.e_cmd, float).reshape(-1, CMD_DIM),
+            sZ=np.array(self.sZ).reshape(len(self.sZ), ZDIM),
             sM=np.array(self.sM, int), sT=np.array(self.sT, int), sR=np.array(self.sR, float),
-            sS=np.array(self.sS if len(self.sS) == len(self.sT) else [-1] * len(self.sT), int),
+            sS=np.array(self.sS, int),
         )
 
     @staticmethod
@@ -280,22 +263,16 @@ class Archive:
         a = Archive()
         with np.load(path, allow_pickle=False) as f:
             # NPZ members are decompressed on every lookup. Read each column once.
-            columns = [f[key] for key in ("z", "mode", "state", "ctrl", "B_pose", "op", "parent", "goal", "tries", "D")]
-            types = tuple(map(str, f["types"])) if "types" in f else LEGACY_TYPES
-            if types != tuple(TYPES):
-                poses = columns[4]
-                for index in (3, 4):
-                    poses[:, index] = [TYPES.index(types[int(i)]) for i in poses[:, index]]
-            raws = f["raw"] if "raw" in f else np.full(len(columns[0]), -1)
+            columns = [f[key] for key in ("z", "mode", "state", "ctrl", "B_pose", "op", "parent", "goal", "tries", "D",
+                                          "raw")]
             a.nodes = [Node(z, int(mode), state, ctrl, pose, str(op), int(parent), bool(goal), int(tries), float(d),
-                            int(raw)) for z, mode, state, ctrl, pose, op, parent, goal, tries, d, raw
-                       in zip(*columns, raws)]
+                            int(raw)) for z, mode, state, ctrl, pose, op, parent, goal, tries, d, raw in zip(*columns)]
             a.edges = [(int(i), int(j), float(c)) for i, j, c in f["edges"]]
-            a.e_tries = [int(x) for x in f["e_tries"]] if "e_tries" in f else [1] * len(a.edges)
-            a.e_succ = [int(x) for x in f["e_succ"]] if "e_succ" in f else [1] * len(a.edges)
-            a.e_cmd = [np.asarray(c, float) for c in f["e_cmd"]] if "e_cmd" in f else [NO_CMD.copy() for _ in a.edges]
+            a.e_tries = [int(x) for x in f["e_tries"]]
+            a.e_succ = [int(x) for x in f["e_succ"]]
+            a.e_cmd = list(f["e_cmd"])
             a.sZ, a.sM = list(f["sZ"]), [int(x) for x in f["sM"]]
             a.sT, a.sR = [int(x) for x in f["sT"]], [float(x) for x in f["sR"]]
-            a.sS = [int(x) for x in f["sS"]] if "sS" in f else [-1] * len(a.sT)
+            a.sS = [int(x) for x in f["sS"]]
         a.dijkstra()
         return a

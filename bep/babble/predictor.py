@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import numpy as np
 
-from .events import key_table
-
 CLASSES = ("move-up", "move-down", "move-flat", "move-none", "close", "open", "retract")
 
 
@@ -35,7 +33,7 @@ class EventPredictor:
         import torch
         torch.set_num_threads(8)
         R = ev.rows
-        self.keys = [t["key"] for t in key_table(ev) if t["kept"]]
+        self.keys = sorted(ev.kept_keys)              # the keys the sleep's reading kept (relations_from_events)
         if not self.keys:
             return {"fitted": False}
         X = predictor_inputs(R)
@@ -88,6 +86,3 @@ class PredictorExtension:
         if self.predictor.st is None:
             return None
         return float(np.exp(-self.predictor.surprise(ev.rows, start)))
-
-    def activities(self, loop) -> list:
-        return []

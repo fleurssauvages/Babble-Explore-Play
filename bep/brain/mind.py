@@ -2,8 +2,8 @@
 
 The dream restores play's recorded start states and runs the schemas' calls from them with the learning's
 executor; its records (mind.jsonl) are tagged by source ("dreamed", "relabeled") and weighted below executed
-calls (MIND['weight']) in every model fit: the effect models, the preconditions and their splits.  Competences
-and held-out checks use executed calls only.
+calls (MIND['weight']) in every model fit: the effect models and the schemas' splits.  Competences use executed
+calls only.
 
 * Replay: play's executed calls are replayed from their recorded start states, each at most once, drawn from the
   whole history by recency and by how much their outcome surprised the success model (failed and successful ones,
@@ -17,19 +17,21 @@ and held-out checks use executed calls only.
   layout are put in relation with each other at those poses.  A support is never moved once something rests on
   it, so the instances compose into stacks and rows.  A scene is kept only if, after settling, every composed
   instance holds with every body at rest.
-* The dream's states, its composed scenes, the starts it replayed and where its calls ended at rest
-  (dream_states.pkl; dream_replays.pkl keeps the starts and ends apart for a resume), are the scene starts of babble (bep.learn.Loop.schema_bases) and of exploration (its start
-  states, bep.explore); a dreamed call that failed hands its start to its schema's exploration, as a failed play
-  call does (bep.learn.Loop.add_failures).
+* The dream's states, its composed scenes, the starts it replayed and where its calls ended at rest (the latest
+  MIND['scenes_cap'] of each kind, dream_states.pkl), are scene starts of babble (bep.learn.Loop.schema_bases), of exploration
+  (its start states, bep.explore) and of play; a dreamed call that failed hands its start to its schema's
+  exploration, as a failed play call does (bep.learn.Loop.add_failures).
 """
 from __future__ import annotations
+
+import pickle
+from pathlib import Path
 
 import numpy as np
 
 from ..config import MIND, PLAY, PROBE, TABLE
 from ..world.geometry import Spot, characteristic_length, quat_to_mat, yaw_q
-from ..world.graph import as_tuples, relation_graph
-from ..world.objects import VIEW_S
+from ..world.graph import as_tuples, object_poses, relation_graph
 
 
 # ------------------------------------------------------------------ poses
@@ -101,7 +103,7 @@ def compose(env, R, rng, poses: dict) -> dict | None:
             _, pXY, yawXY = same[int(rng.integers(len(same)))]
             pv, yv = _pose(env, v)
             pu = pv + yaw_rot(yv) @ pXY
-            env.place_cube(u, float(pu[0]), float(pu[1]), yv + yawXY, z=float(pu[2]), quat=yaw_q(yv + yawXY))
+            env.place(u, float(pu[0]), float(pu[1]), yv + yawXY, z=float(pu[2]), quat=yaw_q(yv + yawXY))
             support[u] = v
             moved.add(u)
             made.append((q, u, v))
@@ -128,32 +130,25 @@ def _tag(rec: dict, source: str, **kw) -> dict:
     return rec
 
 
-def _context_record(env, R, lib, rec: dict, t: str, x: str, target) -> dict:
-    """A relabelled call's record: the original call's facts, its context at the start read for primitive t.  It
-    finished as far as t goes (result "done"); its duration is the original call's, not the time t's relation
+def _relabeled(env, lib, rec: dict, t: str, x: str, target) -> dict:
+    """A relabelled call's record: the original call's facts, its contact flags at the start read for primitive t.
+    It finished as far as t goes (result "done"); its duration is the original call's, not the time t's relation
     took, so it is marked unknown (``time_known``: the duration models leave it out)."""
     from ..babble.events import flags
-    from ..play.play import _tgt
-    prim, field, *_ = lib[t]
-    view0 = env.pair_view(env.sensors(), x, prim.reference(env, x, target))
-    rel0 = prim.rel(env, view0, VIEW_S)
-    z0, m0 = rel0["z"], int(rel0["mode"])
-    phi0, hop0 = float(field.value(z0, m0)), float(field.roadmap.near(z0, m0))
+    from ..play.play import _tgt, call_view
     out = {k: rec[k] for k in ("objects", "parts", "shapes", "before", "after", "pose_before", "pose_after",
-                               "relations", "rel_keys", "time", "state0", "ctrl0") if k in rec}
+                               "relations", "rel_keys", "time", "state0", "ctrl0")}
     out.update(primitive=t, x=x, target=_tgt(target), success=True, result="done", time_known=False,
-               flags0=[int(v) for v in flags(view0)],
-               phi0=round(phi0, 3), hop0=round(hop0, 3) if np.isfinite(hop0) else None)
+               flags0=[int(v) for v in flags(call_view(env, env.sensors(), lib[t][0], x, target))])
     return out
 
 
 def dream_state(task: dict) -> dict:
     """Replay one remembered call's start: hindsight relabels, counterfactual calls, and the relative poses of
     the relation instances met (for recombination)."""
-    from ..explore.field import covered
     from ..explore.library import bindings, resolve_target
     from ..play.effect import displacement, made_instance
-    from ..play.play import _library, _tgt, call_and_record
+    from ..play.play import _library, _tgt, call_and_record, covered_view
     from ..world.relations import CC, HC
     env, R, lib, _ = _library(task["run"], task["version"], task["scene"])
     rng = np.random.default_rng(task["seed"])
@@ -165,7 +160,7 @@ def dream_state(task: dict) -> dict:
             out["poses"].setdefault(q, []).extend(lst)
     _restore(env, rec["state0"], rec["ctrl0"])
     remember()
-    origin = {"dream_of": [rec.get("epoch"), rec.get("episode"), rec.get("step")]}
+    origin = {"dream_of": [rec["epoch"], rec["episode"], rec["step"]]}
     # hindsight: what the call made of X instead of its goal (an object-object relation only if X moved: one
     # that appears while X stays put held but for the hand, bep.play.effect.call_succeeded)
     if not rec["success"]:
@@ -184,27 +179,27 @@ def dream_state(task: dict) -> dict:
                 continue
             if call[0] == rec["primitive"] and _tgt(call[2]) == rec["target"]:
                 continue
-            _restore(env, rec["state0"], rec["ctrl0"])
-            out["recs"].append(_tag(_context_record(env, R, lib, rec, *call), "relabeled", **origin))
-    # counterfactuals: other calls from the same start
-    _restore(env, rec["state0"], rec["ctrl0"])
-    rels = as_tuples(relation_graph(env, R))
+            out["recs"].append(_tag(_relabeled(env, lib, rec, *call), "relabeled", **origin))
+    # counterfactuals: other calls from the same start (nothing above moved the scene)
+    g0, p0 = relation_graph(env, R), object_poses(env)
+    rels, sens = as_tuples(g0), env.sensors()
     cands = []
     for t in lib:
-        prim, field, *_ = lib[t]
+        prim = lib[t][0]
         for x, y in bindings(env, prim):
-            target = resolve_target(env, y, rng, x)
+            target = resolve_target(env, y, x)
             if made_instance(prim.kind, t, x, target) in rels:
                 continue
             if t == rec["primitive"] and x == rec["x"] and (_tgt(target) == rec["target"] or y == "spot"):
                 continue
-            rel = prim.rel(env, env.pair_view(env.sensors(), x, prim.reference(env, x, target)), VIEW_S)
-            if covered(prim, field, rel["z"], int(rel["mode"]), pair=prim.role_pair(env, x, target)):
-                cands.append((t, x, target))
-    for i in rng.permutation(len(cands))[:MIND["dream_alternatives"]]:
-        t, x, target = cands[int(i)]
-        _restore(env, rec["state0"], rec["ctrl0"])
-        r, start = call_and_record(env, R, lib, t, x, target)
+            view = covered_view(env, sens, lib, (t, x, target))
+            if view is not None:
+                cands.append(((t, x, target), view))
+    for k, i in enumerate(rng.permutation(len(cands))[:MIND["dream_alternatives"]]):
+        call, view = cands[int(i)]
+        if k:
+            _restore(env, rec["state0"], rec["ctrl0"])
+        r, start, *_ = call_and_record(env, R, lib, call, g0, p0, view)
         out["recs"].append(_tag(r, "dreamed", **origin))
         if not start["ok"]:                       # where a dreamed call failed: a start for its schema's exploration
             out["fails"].append(start)
@@ -228,20 +223,33 @@ def compose_task(task: dict) -> dict:
     return {"scenes": out}
 
 
-# ------------------------------------------------------------------ the loop extensions
+def load_dream_states(path: Path) -> dict[str, list]:
+    """Load states by kind, retaining older flat checkpoints as a single pool."""
+    kinds = {"replayed": [], "ends": [], "scenes": []}
+    if path.exists():
+        with path.open("rb") as f:
+            saved = pickle.load(f)
+        if isinstance(saved, list):
+            kinds["legacy"] = saved
+        else:
+            kinds.update(saved)
+    return kinds
+
+
+# ------------------------------------------------------------------ the loop extension
 class DreamExtension:
     """Sleep: replay remembered calls (counterfactuals, hindsight), recombine remembered scenes; the records
     join the fits of this sleep (it runs first: before the map's and the schemas' extensions)."""
 
-    def __init__(self):
-        self.scenes: list = []
-        self.replayed: list = []               # the start states the dreams replayed (play's executed calls)
-        self.ends: list = []                   # where dreamed calls ended (at rest)
+    def __init__(self, out):
+        self.path = out / "dream_states.pkl"
+        # the dream's states ({"state", "ctrl"}) by kind, the latest scenes_cap of each: one kind cannot crowd out
+        # the others (a sleep ends many more calls than it composes scenes)
+        self.kinds = load_dream_states(self.path)
 
-    def pool(self) -> list:
-        """The dream's states: its composed scenes and the starts it replayed (babble's and exploration's scene
-        starts)."""
-        return [{"state": sc["state"], "ctrl": sc["ctrl"]} for sc in self.scenes] + list(self.replayed) + list(self.ends)
+    @property
+    def states(self) -> list:
+        return [s for v in self.kinds.values() for s in v]
 
     @staticmethod
     def _pick(loop, rng, n: int) -> list:
@@ -250,21 +258,24 @@ class DreamExtension:
         how much its outcome surprised the current success model (-log p of what happened), failures and
         successes in MIND['dream_fail_share'] (a dream of failures only would teach a world of failure contexts)."""
         from ..world.relations import RelationSet
-        done = {tuple(r["dream_of"]) for r in loop.player.mind if r.get("dream_of")}
-        cands = [r for r in loop.player.history if "state0" in r and r.get("source", "executed") == "executed"
-                 and (r.get("epoch"), r.get("episode"), r.get("step")) not in done]
+        done = {tuple(r["dream_of"]) for r in loop.player.mind}
+        cands = [r for r in loop.player.history if (r["epoch"], r["episode"], r["step"]) not in done]
         if not cands:
             return []
-        R = RelationSet.load(loop.out / "relations")
-        models = loop.player.models(R, [p["target"] for p in loop.prims])
-        w = np.empty(len(cands))
+        models = loop.player.models(RelationSet.load(loop.out / "relations"), [p["target"] for p in loop.prims])
+        p = np.full(len(cands), 0.5)
+        by: dict = {}
         for i, r in enumerate(cands):
-            m = models.get(r["primitive"])
-            p = 0.5 if m is None else float(np.clip(m.success.predict(m.phi(r)[:m.nrel])[0], 1e-3, 1 - 1e-3))
-            age = max(0, loop.epoch - int(r.get("epoch") or 0))
-            w[i] = 0.5 ** (age / MIND["dream_half_life"]) * -np.log(p if r["success"] else 1.0 - p)
-        fails = [i for i, r in enumerate(cands) if not r["success"]]
-        oks = [i for i, r in enumerate(cands) if r["success"]]
+            by.setdefault(r["primitive"], []).append(i)
+        for t, idx in by.items():
+            m = models.get(t)
+            if m is not None:
+                p[idx] = m.success.predict(np.array([m.phi(cands[i])[:m.nrel] for i in idx]))
+        p = np.clip(p, 1e-3, 1 - 1e-3)
+        ok = np.array([r["success"] for r in cands])
+        age = np.maximum(0, loop.epoch - np.array([r["epoch"] for r in cands]))
+        w = 0.5 ** (age / MIND["dream_half_life"]) * -np.log(np.where(ok, p, 1.0 - p))
+        fails, oks = list(np.flatnonzero(~ok)), list(np.flatnonzero(ok))
 
         def draw(idx, k):
             if not idx or k <= 0:
@@ -277,22 +288,16 @@ class DreamExtension:
         return [cands[i] for i in got]
 
     def sleep(self, loop) -> dict:
-        import json
-        import pickle
         from ..config import task_seed
         from ..play.play import library_version
-        if not MIND["enabled"] or not loop.prims:
-            return {}
-        loop._write_library()
-        if not (loop.out / "primitives.json").exists() or not json.loads((loop.out / "primitives.json").read_text()):
+        if not loop.library():
             return {}
         epoch = loop.epoch
         rng = np.random.default_rng(task_seed(loop.seed + 13, epoch))
         pick = self._pick(loop, rng, MIND["dream_states"] * loop.pool.n)
         if not pick:
             return {"dream": {"replayed": 0}}
-        version = library_version(loop.out)
-        base = {"run": str(loop.out), "version": version, "scene": loop.scene_name}
+        base = {"run": str(loop.out), "version": library_version(loop.out), "scene": loop.scene_name}
         outs = loop.pool.map("bep.brain.mind:dream_state",
                              [dict(base, rec=r, seed=task_seed(loop.seed + 17, epoch * 1000 + k))
                               for k, r in enumerate(pick)])
@@ -302,8 +307,7 @@ class DreamExtension:
         loop.player.add_mind(recs)
         fails = [s for o in outs for s in o["fails"]]
         loop.add_failures(fails)                  # dreamed failures: exploration starts, as play's are
-        self.ends = (self.ends + [e for o in outs for e in o["ends"]])[-MIND["scenes_cap"]:]
-        # recombination: scenes from the remembered relative poses (babble's and exploration's starts)
+        # recombination: scenes from the remembered relative poses
         poses: dict = {}
         for o in outs:
             for q, lst in o["poses"].items():
@@ -313,17 +317,14 @@ class DreamExtension:
             got = loop.pool.map("bep.brain.mind:compose_task",
                                 [dict(base, poses=poses, n=2, seed=task_seed(loop.seed + 19, epoch * 1000 + k))
                                  for k in range(loop.pool.n)])
-            scenes = [s for g in got for s in g["scenes"]]
-        self.scenes = (self.scenes + scenes)[-MIND["scenes_cap"]:]
-        with open(loop.out / "mind_scenes.pkl", "wb") as f:
-            pickle.dump(self.scenes, f)
-        # the dream's states (its composed scenes and the starts it replayed): exploration's scene starts
-        self.replayed = (self.replayed + [{"state": np.asarray(r["state0"], float), "ctrl": np.asarray(r["ctrl0"], float)}
-                                          for r in pick])[-MIND["scenes_cap"]:]
-        with open(loop.out / "dream_states.pkl", "wb") as f:
-            pickle.dump(self.pool(), f)
-        with open(loop.out / "dream_replays.pkl", "wb") as f:       # the two lists apart, for a resume
-            pickle.dump({"replayed": self.replayed, "ends": self.ends}, f)
+            scenes = [{"state": s["state"], "ctrl": s["ctrl"]} for g in got for s in g["scenes"]]
+        # the dream's states: the starts it replayed, where its calls ended, its composed scenes
+        ends = [e for o in outs for e in o["ends"]]
+        replayed = [{"state": np.asarray(r["state0"], float), "ctrl": np.asarray(r["ctrl0"], float)} for r in pick]
+        for k, new in (("replayed", replayed), ("ends", ends), ("scenes", scenes)):
+            self.kinds[k] = (self.kinds[k] + new)[-MIND["scenes_cap"]:]
+        with open(self.path, "wb") as f:
+            pickle.dump(self.kinds, f)
         by = {}
         for r in recs:
             c = by.setdefault(r["source"], [0, 0])
@@ -331,21 +332,5 @@ class DreamExtension:
             c[1] += 1
         return {"dream": {"replayed": len(pick), "failed_replayed": sum(not r["success"] for r in pick),
                           "records": {k: f"{a}/{b}" for k, (a, b) in by.items()},
-                          "failure_starts": len(fails), "ends_kept": len(self.ends),
-                          "scenes": len(scenes), "scenes_kept": len(self.scenes)}}
-
-    def activities(self, loop) -> list:
-        return []
-
-    def load(self, loop) -> None:
-        import pickle
-        p = loop.out / "mind_scenes.pkl"
-        if p.exists():
-            with open(p, "rb") as f:
-                self.scenes = pickle.load(f)
-        p = loop.out / "dream_replays.pkl"
-        if p.exists():
-            with open(p, "rb") as f:
-                d = pickle.load(f)
-            self.replayed, self.ends = list(d["replayed"]), list(d["ends"])
-
+                          "failure_starts": len(fails), "ends": len(ends), "scenes": len(scenes),
+                          "states_kept": len(self.states)}}

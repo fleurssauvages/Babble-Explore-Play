@@ -16,8 +16,8 @@ import numpy as np
 
 from ..config import EXEC, HAND, TABLE
 from .geometry import Spot
-from .objects import VIEW_DIM, VIEW_S
-from .relations import RelationSet, hc_features
+from .objects import VIEW_DIM, VIEW_S, VIEW_SLICES
+from .relations import RelationSet, cc_features, hc_features, sc_features
 
 
 @dataclass(frozen=True)
@@ -40,47 +40,47 @@ def relation_graph(env, R: RelationSet, sens: np.ndarray | None = None) -> set[I
 
 def relation_graphs(env, R: RelationSet, sens_list) -> list[set[Inst]]:
     """relation_graph of several states (sensor rows) in a single batched evaluation."""
-    objs = env.cubes
+    sens = np.asarray(sens_list)
+    objs, kd = env.cubes, env.kinds
+    outs = [set() for _ in range(len(sens))]
+
+    def views(targets):                             # (states x targets, VIEW_DIM), state-major
+        return np.stack([env.pair_view(sens, x, y) for x, y in targets], axis=1).reshape(-1, VIEW_DIM)
+
+    def add(holds, ok, insts):                      # holds (states x insts,): the instances that hold and apply
+        for i, j in zip(*np.nonzero(np.asarray(holds).reshape(len(sens), -1) & np.asarray(ok, bool))):
+            outs[i].add(insts[j])
+
     pairs = [(x, y) for x in objs for y in objs if x != y] or [(x, Spot(0.0, 0.0, 0.0)) for x in objs]  # a lone body
-    n = len(pairs)
-    views = np.stack([env.pair_view(np.asarray(sens_list), x, y) for x, y in pairs], axis=1).reshape(-1, VIEW_DIM)
-    h = R.holds_all(views, VIEW_S)
+    v = views(pairs)
+    fc, fs = cc_features(v, VIEW_S), sc_features(v, VIEW_S)
+    for r in R.cc:
+        add(r.holds_f(fc), [isinstance(y, str) and r.applies(kd.get(x), kd.get(y)) for x, y in pairs],
+            [Inst(r.name, x, y) for x, y in pairs])
+    # state relations: one view per moving part
+    first = {}
+    for k, (x, _) in enumerate(pairs):
+        first.setdefault(x, k)
+    parts = [(x, k) for x, k in first.items() if x in env.fixtures]
+    for r in R.sc:
+        add(r.holds_f(fs).reshape(len(sens), -1)[:, [k for _, k in parts]], [r.applies(kd.get(x)) for x, _ in parts],
+            [Inst(r.name, x, "") for x, _ in parts])
     # hand-object relations: each body against a table spot under it, as exploration reads them (the pair view then
     # reads "X touches the table" as "X touches its support", the table or another body: ObjWorld.support_spec)
-    hviews = np.stack([env.pair_view(np.asarray(sens_list), x, Spot(0.0, 0.0, 0.0, support=True))
-                       for x in objs], axis=1).reshape(-1, VIEW_DIM)
-    fh = hc_features(hviews, VIEW_S, rotation=False)
-    hh = {r.name: r.holds_f(fh) for r in R.hc}
-    first, kd = {}, getattr(env, "kinds", {})
-    for k, (x, y) in enumerate(pairs):
-        first.setdefault(x, k)                      # hand-object and state relations: one view per body
-    outs = []
-    for i in range(len(sens_list)):
-        out = set()
-        for k, (x, y) in enumerate(pairs):
-            for r in R.cc:
-                if isinstance(y, str) and h[r.name][i * n + k] and r.applies(kd.get(x), kd.get(y)):
-                    out.add(Inst(r.name, x, y))
-        for j, x in enumerate(objs):
-            for r in R.hc:
-                if hh[r.name][i * len(objs) + j] and r.applies(kd.get(x)):
-                    out.add(Inst(r.name, HAND, x))
-        for x, k in first.items():
-            if x in getattr(env, "fixtures", {}):
-                for r in R.sc:
-                    if h[r.name][i * n + k] and r.applies(kd.get(x)):
-                        out.add(Inst(r.name, x, ""))
-        outs.append(out)
-    from .relations import cc_features
-    for x in objs:                                  # every body against the table
-        if x in getattr(env, "fixtures", {}):
-            continue
-        ft = cc_features(np.stack([env.pair_view(np.asarray(s), x, table_spot(env, s, x)) for s in sens_list]),
-                         VIEW_S, "AB")
+    fh = hc_features(views([(x, Spot(0.0, 0.0, 0.0, support=True)) for x in objs]), VIEW_S, rotation=False)
+    for r in R.hc:
+        add(r.holds_f(fh), [r.applies(kd.get(x)) for x in objs], [Inst(r.name, HAND, x) for x in objs])
+    # every free body against the table: the table spot under it (table_spot)
+    free = [x for x in objs if x not in env.fixtures]
+    if free and R.cc:
+        tv = []
+        for x in free:
+            t = env.pair_view(sens, x, Spot(0.0, 0.0, 0.0))
+            t[..., VIEW_SLICES["B_pos"][:2]] = sens[..., env.sidx[f"{x}_pos"][:2]]
+            tv.append(t)
+        ft = cc_features(np.stack(tv, axis=1).reshape(-1, VIEW_DIM), VIEW_S)
         for r in R.cc:
-            if r.applies(kd.get(x), "spot"):
-                for i in np.flatnonzero(np.asarray(r.holds_f(ft)).reshape(-1)):
-                    outs[i].add(Inst(r.name, x, TABLE))
+            add(r.holds_f(ft), [r.applies(kd.get(x), "spot") for x in free], [Inst(r.name, x, TABLE) for x in free])
     return outs
 
 

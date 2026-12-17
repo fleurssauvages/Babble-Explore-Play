@@ -4,9 +4,9 @@
 A probe runs in the learning scene.  It starts from a random relational configuration of two bodies and the
 hand (``sample_config``: X near or apart from Y, the hand near X, in the bodies' own units; the hand in the
 robot's working posture, pointing down, most of the time: a body schema) given to two bodies of the scene, the
-others laid apart on the table (bep.world.scenes.embed_pair); or from an archived state restored as it was: a
-state of a rarely seen or still promising cell (bep.babble.cells, as Go-Explore returns to cells), or a state a
-schema reached (a two-body state, embedded the same way).  The hand then issues motor commands, each either
+others laid apart on the table (bep.world.scenes.embed_pair); or from an archived scene state restored as it
+was: a state of a rarely seen or still promising cell (bep.babble.cells, as Go-Explore returns to cells), a state
+a schema reached or one of the dream's.  The hand then issues motor commands, each either
 
 * a straight move (the hand keeps its orientation, with a small random turn about the vertical): up, down or
   flat, of random direction and length within that class, or
@@ -20,7 +20,7 @@ and after each command the scene is left to settle with the command held, in a b
 open, the hand withdraws and the scene rests (``rest``): what holds after letting go.
 
 Every command records the sensors at its start, at its end and after settling, and its end state (so the
-archive can restart from it).  Nothing here names a relation.
+archive can restart from it); every settled state its cell.  Nothing here names a relation.
 """
 from __future__ import annotations
 
@@ -34,22 +34,17 @@ from ..world.geometry import random_rotation, rotvec_mat
 from .cells import choose_class
 from .events import command_class, focus_pair, scene_cell
 from ..world.hog import GRIP_CLOSE, GRIP_HOLD, GRIP_OPEN, HAND_MIN_Z, TRAIN_REGION, GConfig, realize
-from ..world.objects import FIXTURES, is_fixture, kind_shape, pair_world
+from ..world.objects import FIXTURES, is_fixture, kind_shape
 from ..world.reach import reach_map
 from ..world.relations import to_metric_shapes
 
 
 # ------------------------------------------------------------------ configurations
-def sample_config(rng, shapes, fixtures, pairs=None) -> GConfig:
-    """A random relational configuration of two bodies of the scene and the hand, in the bodies' own units.
-    X is a free body or (when the scene has fixtures) a moving part; Y any body.  ``pairs``: the (X, Y)
-    kind pairs that exist in the scene (default: every combination of its kinds)."""
+def sample_config(rng, pairs) -> GConfig:
+    """A random relational configuration of two bodies and the hand, in the bodies' own units, the (X, Y) kinds
+    drawn among ``pairs`` (those of the scene: X a free body or a moving part, Y any body)."""
     P = PROBE
-    if pairs:
-        pair = tuple(pairs[int(rng.integers(len(pairs)))])
-    else:
-        subject = fixtures if fixtures and (not shapes or rng.random() < P["part_frac"]) else shapes
-        pair = (str(rng.choice(subject)), str(rng.choice([*shapes, *fixtures])))
+    pair = tuple(pairs[int(rng.integers(len(pairs)))])
     sx, sy = kind_shape(pair[0]), kind_shape(pair[1])
     sweep = P["segments"] * P["segment"] * sx.length
     z0 = (sx.half[2] - sy.half[2]) / (sx.half[2] + sy.half[2])           # both resting on the table
@@ -179,9 +174,7 @@ def _bandit(task) -> dict:
     """The cell archive's bandit table of this block (written by bep.babble.discovery.babble_block), loaded once
     per worker and block."""
     from ..workers import CACHE
-    path = task.get("bandit")
-    if path is None:
-        return {}
+    path = task["bandit"]
     if CACHE.get("bandit_path") != path:
         import pickle
         with open(path, "rb") as f:
@@ -191,22 +184,16 @@ def _bandit(task) -> dict:
 
 
 def _start(rng, scene: dict, base):
-    """A settled start in the scene's world: an archived state restored as it was (``base['state']``: of the
-    scene when ``base['pair']`` is None, else of a two-body world, embedded), or a random configuration of two
-    of its bodies (None: nothing could be set up)."""
+    """A settled start in the scene's world: an archived scene state restored as it was (``base``), or a random
+    configuration of two of its bodies (None: nothing could be set up)."""
     from ..world.scenes import embed_pair, scene_world
     env = scene_world(scene["name"])
-    if base is not None and base.get("state") is not None:
-        if base.get("pair") is None:
-            env.set_state(base["state"], base["ctrl"])
-            mujoco.mj_forward(env.model, env.data)
-            return env
-        pw = pair_world(*base["pair"])
-        pw.set_state(base["state"], base["ctrl"])
-        mujoco.mj_forward(pw.model, pw.data)
-        return env if embed_pair(env, pw, rng) else None
+    if base is not None:
+        env.set_state(base["state"], base["ctrl"])
+        mujoco.mj_forward(env.model, env.data)
+        return env
     for _ in range(50):
-        cfg = sample_config(rng, scene["shapes"], scene["fixtures"], scene["pairs"])
+        cfg = sample_config(rng, scene["pairs"])
         if rng.random() < BABBLE["down_p"]:            # the robot's working posture, any yaw
             cfg.rEX = ee_down_rot(float(rng.uniform(-np.pi, np.pi)))
         r = realize(cfg, sample_ctx(rng, cfg.pair), settle_s=PROBE["settle_s"], check_speed=False)
@@ -216,13 +203,13 @@ def _start(rng, scene: dict, base):
 
 
 def probe(task) -> list[dict]:
-    """Probes ``task['ids']`` (each with its own seed); ``task['bases']``: archived states to restart from;
-    ``task['bandit']``: the file of the cell archive's bandit table."""
+    """Probes ``task['ids']`` (each with its own seed); ``task['bases']``: archived scene states to restart from
+    (None: a random start); ``task['bandit']``: the file of the cell archive's bandit table."""
     from ..workers import CACHE
     scene = CACHE["scene"]
     table = _bandit(task)
     out = []
-    deadline = task.get("deadline")
+    deadline = task["deadline"]
     for k, (i, base) in enumerate(zip(task["ids"], task["bases"])):
         if k and deadline is not None and time.time() >= deadline:     # the epoch's budget is spent
             break
@@ -232,19 +219,17 @@ def probe(task) -> list[dict]:
             continue
         t0 = float(env.data.time)
         s_init = _settled(env)
-        x, y = focus_pair(env, s_init)
+        x, _ = focus_pair(env, s_init)
         L = kind_shape(env.kinds[x]).length
-        rec = {"id": int(i), "world": scene["name"], "pair": (env.kinds[x], env.kinds[y]),
-               "restart": base is not None, "s_init": s_init, "commands": [],
-               "origin": None if base is None else base.get("cell")}
-        s_last = rec["s_init"]                          # the latest settled state: the current cell
+        rec = {"id": int(i), "world": scene["name"], "s_init": s_init, "commands": [],
+               "cells": [scene_cell(env, s_init)], "origin": None if base is None else base.get("cell")}
         plan = [None] * BABBLE["commands"] + ["open", "retract"]
         for which in plan:
             s_start = env.sensors().copy()
             cls = None
-            if which is None:
-                cell = scene_cell(env, s_last)
-                cls = choose_class(rng, table.get(cell), [_grip_class(env), "move-up", "move-down", "move-flat"])
+            if which is None:                           # from the current cell (the latest settled state)
+                avail = [_grip_class(env), "move-up", "move-down", "move-flat"]
+                cls = choose_class(rng, table.get(rec["cells"][-1]), avail)
                 kind, fn = _command(rng, env, L, cls)
             elif which == "open":
                 kind, fn = "open", lambda: (_grip(env, OPEN, BABBLE["release_s"]), True)[1]
@@ -254,6 +239,7 @@ def probe(task) -> list[dict]:
             if not fn():
                 continue
             s_last = _settled(env)
+            rec["cells"].append(scene_cell(env, s_last))
             rec["commands"].append({"kind": kind, "cls": cls, "reset": which is not None, "s_start": s_start,
                                     "s_end": env.sensors().copy(), "s_set": s_last,
                                     "state": env.get_state().copy(), "ctrl": env.data.ctrl.copy()})

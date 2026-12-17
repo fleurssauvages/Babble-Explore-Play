@@ -41,7 +41,7 @@ what was learned. Each block is the counterpart of a mechanism of development or
 | Episodic memory | hippocampal index | `bep/babble/events.py`, `bep/explore/archive.py`, `bep/play/play.py` |
 | Schemas | Piaget's schemas, accommodation | `bep/play/schemas.py`, `bep/brain/heuristic.py` |
 | Cognitive map | build a predictive map | `bep/explore/qmap.py` |
-| Prefrontal cortex (basal ganglia) | goal-directed vs habitual control | `bep/brain/brain.py` |
+| Prefrontal cortex | goal-directed planning | `bep/brain/brain.py` |
 | Motor control | value, dopamine burst, withdrawal reflex | `bep/motor` |
 
 ### Curiosity
@@ -127,7 +127,7 @@ experience.
 ### Schemas
 
 `bep/play/schemas.py`, `bep/brain/heuristic.py` · A schema is a skill that makes one relation, for example "cube A
-on cube B". It has a goal, preconditions (when it can be used) and an estimate of how long it takes from a given
+on cube B". It has a goal, effects learned from play (when it succeeds, what it changes) and an estimate of how long it takes from a given
 situation, all learned from play.
 
 <p align="center">
@@ -146,7 +146,7 @@ towards the goal.
   <sub><i>Figure 11. Vertical slices of the executor's cost (dark: low, white: high).</i></sub>
 </p>
 
-### Prefrontal cortex and basal ganglia
+### Prefrontal cortex
 
 `bep/brain` · This is the planner. The task is given as an example arrangement (for example, a finished tower), read as
 relations that must hold, must not hold, or do not matter. The planner searches for a sequence of schema calls with
@@ -184,7 +184,6 @@ epoch. Rerunning with a larger `--epochs` continues the run where it stopped.
 
 - `--seed 7 --out runs/seed7` starts a separate run with seed `7` (default `0`).
 - `--workers 4` limits learning to four worker processes (default: every core).
-- `--mind off` learns without dreams, hence without their scenes (default `on`).
 
 Each epoch is a fixed budget of wall time (30 s of activities, then sleep). Run nothing else heavy alongside, or the
 epoch learns less.
@@ -257,13 +256,13 @@ bep/
 ├── play/               play
 │   ├── play.py             chained calls and their records
 │   ├── effect.py           what each call does: success, time, relations
-│   └── schemas.py          preconditions, splits and merges
+│   └── schemas.py          splits and merges
 │
 ├── brain/              planning and tasks
-│   ├── brain.py            search over predicted relation graphs, habits
+│   ├── brain.py            search over predicted relation graphs
 │   ├── heuristic.py        learned cost of each unmet goal literal, from play's chains
 │   ├── mind.py             dreams: replays, composed scenes, simulated calls
-│   ├── tasks.py            tower, restack, arrange, example
+│   ├── tasks.py            tower, restack, arrange
 │   └── solve.py            run a task in a scene (records it for bep.replay)
 │
 ├── motor/              execution
@@ -292,7 +291,7 @@ export PYTHONPATH=$PWD
 ```
 
 Python ≥ 3.10, MuJoCo 3.3, NumPy, SciPy, PyTorch (CPU), pybind11 with a C++17 compiler (native rollouts, built on
-first use), imageio + ffmpeg and Pillow for clips, an EGL or OSMesa GL for offscreen rendering.
+first use), imageio + ffmpeg and Pillow for videos and GIFs, an EGL or OSMesa GL for offscreen rendering.
 
 ## Related work
 

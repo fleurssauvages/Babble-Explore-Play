@@ -47,30 +47,28 @@ class Cells:
         self.rng = np.random.default_rng(seed)
         self.seen: dict[str, int] = {}
         self.stale: dict[str, int] = {}                 # returns since the cell last led to a new cell
-        self.states: dict[str, list] = {}               # cell -> [(pair or None, state, ctrl)], at most cell_states
+        self.states: dict[str, list] = {}               # cell -> [(state, ctrl)], at most cell_states
         self.bandit: dict[str, np.ndarray] = {}         # cell -> (len(CLASSES), 2): tries, summed novelty
 
     def __len__(self) -> int:
         return len(self.seen)
 
-    def visit(self, cells: list[str], cmds: list[dict], pair, origin: str | None) -> None:
+    def visit(self, cells: list[str], cmds: list[dict], origin: str | None) -> None:
         """One probe: ``cells[0]`` its settled start, ``cells[j + 1]`` the settled state after command j;
-        ``origin``: the cell it returned to (None: a fresh start or a schema's state); ``pair``: the two-body
-        world's kinds its states belong to (None: states of the learning scene)."""
+        ``origin``: the cell it returned to (None: a fresh start or a schema's state)."""
         self.seen[cells[0]] = self.seen.get(cells[0], 0) + 1
         new = False
         for j, c in enumerate(cmds):
             nxt = cells[j + 1]
             n = self.seen.get(nxt, 0)
             new |= n == 0
-            if not c["reset"] and c.get("cls") in CLASSES:
+            if not c["reset"]:
                 b = self.bandit.setdefault(cells[j], np.zeros((len(CLASSES), 2), np.float32))
                 k = CLASSES.index(c["cls"])
                 b[k, 0] += 1
                 b[k, 1] += 1.0 / np.sqrt(1.0 + n)
             self.seen[nxt] = n + 1
-            if "state" in c:
-                self._keep(nxt, n + 1, (None if pair is None else tuple(pair), c["state"], c["ctrl"]))
+            self._keep(nxt, n + 1, (c["state"], c["ctrl"]))
         if origin is not None and new:
             self.stale[origin] = 0
 
@@ -110,6 +108,6 @@ class Cells:
             c = names[i]
             self.stale[c] = self.stale.get(c, 0) + 1
             lst = self.states[c]
-            pair, state, ctrl = lst[int(rng.integers(len(lst)))]
-            out.append({"pair": pair, "state": state, "ctrl": ctrl, "cell": c})
+            state, ctrl = lst[int(rng.integers(len(lst)))]
+            out.append({"state": state, "ctrl": ctrl, "cell": c})
         return out

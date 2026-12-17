@@ -1,12 +1,12 @@
 // Fused rollout + cost evaluation for the discovery pipeline (bep).
 //
 // Each rollout is simulated with the MuJoCo C API on the caller's own mjModel (shared through
-// model._address) and the cost of every control step is computed in place from the sensor data:
-// pair view -> relational features -> discovered relation tests -> mode bitmask -> field Phi (or
-// distance to a target state) + safety + keep + leave-alone terms.  Rollouts run in parallel
-// threads; nothing but the N costs goes back to Python.  The arithmetic mirrors
-// bep/world/{objects,relations}.py, bep/explore/{field,primitive}.py and bep/motor/costs.py (see bep/motor/native/bridge.py, which builds
-// the specification and checks it against the Python implementation).
+// model._address) and its cost is computed in place from the sensor data of every control step:
+// pair view -> relational features -> discovered relation tests -> mode bitmask -> the goal reward and the
+// barrier per step, and Phi (the field, or the distance to a waypoint) at the last state.  Rollouts run in
+// parallel threads; nothing but the N costs goes back to Python.  The arithmetic mirrors
+// bep/world/{objects,relations}.py, bep/explore/{field,primitive,qmap}.py and bep/motor/costs.py (see
+// bep/motor/native/bridge.py, which builds the specification).
 #include <mujoco/mujoco.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -160,27 +160,21 @@ struct ModeTree {                              // compacted field samples of one
   int n;
 };
 
-struct Box {                                   // the extent of a mode's samples (weighted coordinates)
-  std::vector<double> W, lo, hi;
-  double kappa = 0;
-};
-
-// Phi from a learned quasimetric (bep.loop.qmap.NetField): an ensemble of MLP encoders of z, the MRN distance
-// to the schema's goal embeddings, a soft minimum over them, the ensemble mean (+ unc x std).  Optional: only
-// when the spec has a "net" entry; otherwise Phi comes from the compacted samples as before.
+// Phi from a learned quasimetric (bep.explore.qmap.NetField.raw_value): an ensemble of MLP encoders of z, the MRN
+// distance to the schema's goal embeddings, a soft minimum over them, the ensemble mean.  Only when the spec has a
+// "net" entry; otherwise Phi comes from the compacted samples.
 struct NetPhi {
-  int E = 0, in = 0, h = 0, k2 = 0, G = 0, nb = 0;     // nb: the mode's bits appended to the input
+  int E = 0, in = 0, h = 0, k2 = 0, G = 0;
   std::vector<double> W1, b1, W2, b2, W3, b3, mu, sd, wz, goals;
-  double tau = 0.05, unc = 0.0;
-  double eval(const double* z, int64_t m) const {
-    std::vector<double> x(in), h1(h), h2(h), e(k2);
+  double tau = 0.05;
+  double eval(const double* z) const {
+    std::vector<double> x(in), h1(h), h2(h), e(k2), d(G);
     for (int j = 0; j < 14; ++j) x[j] = z[j] * wz[j];
     x[14] = std::max({std::fabs(z[5]), std::fabs(z[6]), std::fabs(z[7])}) - 1.0;
     x[15] = std::max({std::fabs(z[0]), std::fabs(z[1]), std::fabs(z[2])}) - 1.0;
-    for (int b = 0; b < nb; ++b) x[16 + b] = m < 0 ? 0.0 : double((m >> b) & 1);
     for (int j = 0; j < in; ++j) x[j] = (x[j] - mu[j]) / sd[j];
     const int k = k2 / 2;
-    double sum = 0, sum2 = 0;
+    double sum = 0;
     for (int m = 0; m < E; ++m) {
       for (int o = 0; o < h; ++o) {
         double a = b1[m * h + o];
@@ -197,7 +191,6 @@ struct NetPhi {
         for (int i = 0; i < h; ++i) a += h2[i] * W3[(m * h + i) * k2 + o];
         e[o] = a;
       }
-      std::vector<double> d(G);
       double dmin = INFINITY;
       for (int g = 0; g < G; ++g) {
         const double* q = goals.data() + (size_t(m) * G + g) * k2;
@@ -209,26 +202,21 @@ struct NetPhi {
       }
       double acc = 0;
       for (int g = 0; g < G; ++g) acc += std::exp(-(d[g] - dmin) / tau);
-      double v = dmin - tau * std::log(acc);
-      sum += v; sum2 += v * v;
+      sum += dmin - tau * std::log(acc);
     }
-    double mean = sum / E, var = std::max(0.0, sum2 / E - mean * mean);
-    return mean + unc * std::sqrt(var);
+    return sum / E;
   }
 };
 
 struct Features {
-  double p[3], yaw, sym, tilt_x, tilt_y;       // object-object (A relative to B)
-  bool c_xy, c_xt, c_yt, c_hx, c_hy;            // + the hand touches X / Y (relations.cc_features)
+  double p[3], yaw, sym, symB;                 // object-object (A relative to B)
+  bool c_xy, c_hx, c_hy;                       // + the hand touches X / Y (relations.cc_features)
   double hp[3], ax[3], width;                  // hand relative to A: pinch point, closing-axis code, opening
   bool c_l, c_r, c_h;
-  int hf[3], hn[3];                            // faces of A under the left finger, right finger, palm (touching,
-  double hd[3];                                // approached) and their distances (relations.hand_faces)
-  int cf[2], cn[2];                            // A's and B's faces of their contact (relations.pair_faces)
-  double cd, symB;
+  int hf[3];                                   // faces of A touched by the left finger, right finger, palm
+  int cf[2];                                   // A's and B's faces of their contact (relations.pair_faces)
   double qA, qB;
   bool artA, artB;
-  double speedB;
 };
 
 static void quat_R(const double* q, double* R) {
@@ -243,10 +231,6 @@ static double wrap_sym(double th, double period) {
   if (m < 0) m += period;
   return m - period / 2;
 }
-// 1 - |cos| of the angle between vertical and the body axis closest to it (relations.tilt_of)
-static double tilt_of(const double* R) {
-  return 1.0 - std::min(1.0, std::max({std::fabs(R[6]), std::fabs(R[7]), std::fabs(R[8])}));
-}
 // closing-axis code (relations.axis_code): no sign, folded by A's symmetry about the vertical
 static void axis_code(double x, double y, double zz, double sym, double* out) {
   x = std::fabs(x); y = std::fabs(y); zz = std::fabs(zz);
@@ -256,12 +240,21 @@ static void axis_code(double x, double y, double zz, double sym, double* out) {
   out[2] = zz;
 }
 
+// one rollout's running sums
+struct Rollout {
+  double goal_acc = 0, entry = NAN;            // the goal reward: per step the weight of the first rewarded step
+  double bar = 0;                              // the unweighted barrier
+  bool hit = false;                            // a barrier pair came into contact
+  double last = 0;                             // Phi (or the distance to the waypoint) at the last state
+  std::vector<double> prev;                    // the barrier pairs' distances at the previous step (NaN: none)
+};
+
 struct Spec {
   std::vector<int> off;                        // view field offsets (NF)
   int view_dim;
   Pair main;
   bool hc_zero;
-  double cutoff = 0.06;                        // the distance sensors' cutoff (objects.DIST_CUTOFF)
+  double cutoff;                               // the distance sensors' cutoff (objects.DIST_CUTOFF)
   std::vector<Relation> rels;
   std::vector<int> bit_rel, bit_role;          // mode bits: relation index, role (0 = A, 1 = B)
   std::map<int64_t, ModeTree> trees;
@@ -269,36 +262,25 @@ struct Spec {
   ModeTree pooled;
   bool has_net = false;
   NetPhi net;
-  std::map<int64_t, Box> support;              // the map's data extent per mode (NetField.clip)
-  bool has_support_pooled = false;
-  Box support_pooled;
   int64_t goal_mode;
   std::vector<int> goal_slice;
   double tau, cap, unexplored;
   int k;
-  int cost_type;                               // 0 field, 1 distance to a target state
-  int wp_resid = 0;                            // cost_type 1: the target's relation coordinates instead of the full distance
-  int progress_final = 0;                      // progress counted on the final step only (execution costs)
-  int blend = 1;                               // Phi blended across the modes' edges (PrimitiveCost._blend)
-  int keep_until_goal = 0;                     // the keep term stops once the goal has held in the rollout
+  double phi_w;                                // Phi's weight per step of the horizon (dt x EXEC['phi_weight'])
+  // the target (set_target): the field's Phi, or the distance to a waypoint (PrimitiveCost.set_waypoint)
+  bool waypoint = false, wp_goal = false;      // wp_goal: a goal node, tracked by its relation and the opening
   std::vector<double> z_target, W_dist;
-  int64_t m_target;
-  double mode_penalty, terminal, phi_w, safety_w, rest_tilt, speed_scale, w_break, w_step, leave_w;
-  std::vector<int> keep_rel;
-  std::vector<Pair> keep_pair;
-  std::vector<int> leave_quat, leave_vel;
-  std::vector<double> leave_length;
+  int64_t m_target = -1;
+  double mode_penalty = 0, terminal = 0;
   std::vector<int> barrier_d;                  // signed distances of the barrier pairs (sensordata indices)
-  std::vector<int> barrier_t;                  // heights of the moving body's parts above the table
-  double barrier_sigma_table = 1;
-  double barrier_sigma = 1;                    // the barrier: barrier_w * exp(-distance / sigma) per pair, sigma =
-  double barrier_tau = 0, barrier_dt = 0.01;   // max(barrier_sigma, closing speed x barrier_tau) (costs.barrier_cost)
-  double pmax0 = 0, pmaxH = 0;                 // Phi's largest term (PrimitiveCost.phi_max): pmax0 + pmaxH x H; the
-  double barrier_w = 0, goal_reward = 0;       // barrier (barrier_w x pmax / H per step), the goal reward (x pmax)
+  double barrier_sigma, barrier_tau, barrier_dt;   // per pair exp(-distance / sigma), sigma = max(barrier_sigma,
+                                                   // closing speed x barrier_tau)
+  double pmax0, pmaxH;                         // Phi's largest term (PrimitiveCost.phi_max): pmax0 + pmaxH x H; the
+  double barrier_w, goal_reward;               // barrier (barrier_w x pmax / H per step), the goal reward (x pmax)
                                                // and a pair coming into contact (pmax) are in its units
-  double rest_speed = 0;                       // the goal is rewarded where what the hand leaves alone is at rest
+  double rest_speed;                           // the goal is rewarded where what the hand leaves alone is at rest
   std::vector<double> goals;                   // validated goal instances (n x ZD; costs.robust_goals): the reward of
-  double goal_w_open = 0, goal_scale = 1;      // a step is exp(-d / goal_scale), d to the nearest (none: 1)
+  double goal_w_open, goal_scale;              // a step is exp(-d / goal_scale), d to the nearest (none: 1)
 
   double goal_weight(const double* z) const {
     const size_t n = goals.size() / ZD;
@@ -328,7 +310,6 @@ struct Spec {
     double RA[9], RB[9], RE[9];
     quat_R(v + off[A_QUAT], RA); quat_R(v + off[B_QUAT], RB); quat_R(v + off[EE_QUAT], RE);
     double yawA = std::atan2(RA[3], RA[0]), yawB = std::atan2(RB[3], RB[0]);
-    double tiltA = tilt_of(RA), tiltB = tilt_of(RB);
     const double *pA = v + off[A_POS], *pB = v + off[B_POS], *pE = v + off[EE_POS];
     const double *eA = v + off[A_EXT], *eB = v + off[B_EXT];
     double dx = pA[0] - pB[0], dy = pA[1] - pB[1], dz = pA[2] - pB[2];
@@ -338,10 +319,10 @@ struct Spec {
     f.p[1] = (-s * dx + c * dy) / (eB[1] + rX);
     f.p[2] = dz / (eA[2] + eB[2]);
     f.sym = at(v, A_SYM);
+    f.symB = at(v, B_SYM);
     f.yaw = wrap_sym(yawA - yawB, f.sym);
-    f.c_xy = at(v, A_B) > 0; f.c_xt = at(v, A_TABLE) > 0; f.c_yt = at(v, B_TABLE) > 0;
+    f.c_xy = at(v, A_B) > 0;
     f.c_hx = at(v, LF_A) > 0 || at(v, RF_A) > 0 || at(v, HAND_A) > 0; f.c_hy = at(v, HAND_B) > 0;
-    f.tilt_x = tiltA; f.tilt_y = tiltB;
     double ex = pE[0] - pA[0], ey = pE[1] - pA[1], ez = pE[2] - pA[2];
     double ca = std::cos(yawA), sa = std::sin(yawA);
     f.hp[0] = (ca * ex + sa * ey) / eA[0];
@@ -357,26 +338,19 @@ struct Spec {
       upright(RB, eB, at(v, B_SYM), at(v, B_ART) > 0, UB);
       const F nf[3] = {LFN_A, RFN_A, PN_A}, df[3] = {LFD_A, RFD_A, PD_A}, dnf[3] = {LFDN_A, RFDN_A, PDN_A};
       const bool found[3] = {f.c_l, f.c_r, at(v, PALM_A) > 0};
+      bool touch; double d[3], dist;
       for (int i = 0; i < 3; ++i) {
-        bool touch; double d[3], dist;
         approach(v + off[nf[i]], found[i], at(v, df[i]), v + off[dnf[i]], 1.0, cutoff, touch, d, dist);
         double back[3] = {-d[0], -d[1], -d[2]};          // A's outward normal points back at the part
-        f.hn[i] = face_of(UA, back);
-        f.hf[i] = touch ? f.hn[i] : FACE_NONE;
-        f.hd[i] = dist;
+        f.hf[i] = touch ? face_of(UA, back) : FACE_NONE;
       }
-      bool touch; double d[3];
-      approach(v + off[ABN], f.c_xy, at(v, ABD), v + off[ABDN], at(v, AB_SIGN), cutoff, touch, d, f.cd);
+      approach(v + off[ABN], f.c_xy, at(v, ABD), v + off[ABDN], at(v, AB_SIGN), cutoff, touch, d, dist);
       double back[3] = {-d[0], -d[1], -d[2]};
-      f.cn[0] = face_of(UA, d); f.cn[1] = face_of(UB, back);
-      f.cf[0] = touch ? f.cn[0] : FACE_NONE; f.cf[1] = touch ? f.cn[1] : FACE_NONE;
-      f.symB = at(v, B_SYM);
+      f.cf[0] = touch ? face_of(UA, d) : FACE_NONE; f.cf[1] = touch ? face_of(UB, back) : FACE_NONE;
     }
     f.artA = at(v, A_ART) > 0; f.artB = at(v, B_ART) > 0;
     f.qA = f.artA ? (at(v, A_Q) - at(v, A_QRANGE, 0)) / std::max(at(v, A_QRANGE, 1) - at(v, A_QRANGE, 0), 1e-9) : 0.0;
     f.qB = f.artB ? (at(v, B_Q) - at(v, B_QRANGE, 0)) / std::max(at(v, B_QRANGE, 1) - at(v, B_QRANGE, 0), 1e-9) : 0.0;
-    const double* vB = v + off[B_VEL];
-    f.speedB = std::sqrt(vB[0] * vB[0] + vB[1] * vB[1] + vB[2] * vB[2]);
   }
 
   static void code(double th, double period, double* out) {
@@ -401,7 +375,8 @@ struct Spec {
       for (double y : r.members) if (std::fabs(q - y) <= r.delta) return true;
       return false;
     }
-    if (!flags_hold(r, f)) return false;
+    for (size_t i = 0; i < r.flag_idx.size(); ++i)          // contact flags
+      if ((r.flag_idx[i] == 0 ? f.c_hx : f.c_hy) != (r.flag_val[i] != 0)) return false;
     const int k = r.kind == CC ? 2 : 3;
     const int* t = r.kind == CC ? f.cf : f.hf;
     bool ok = false;
@@ -414,58 +389,12 @@ struct Spec {
     return ok;
   }
 
-  // how far the state is from the relation's contacts, in units of the distance sensors' cutoff (0: they touch),
-  // over the images in which every required face is approached and no "none" part touches; -1 when there is
-  // none (relations.approach_residual)
-  static bool flags_hold(const Relation& r, const Features& f) {
-    for (size_t i = 0; i < r.flag_idx.size(); ++i)
-      if ((r.flag_idx[i] == 0 ? f.c_hx : f.c_hy) != (r.flag_val[i] != 0)) return false;
-    return true;
-  }
-
-  double residual(const Relation& r, const Features& f, int) const {
-    if (r.kind == SC || !flags_hold(r, f)) return -1;
-    const int k = r.kind == CC ? 2 : 3;
-    const int* tn = r.kind == CC ? f.cn : f.hn;
-    const int* tf = r.kind == CC ? f.cf : f.hf;
-    double dist[3] = {f.cd, f.cd, f.cd};
-    if (r.kind == HC) std::copy(f.hd, f.hd + 3, dist);
-    bool any_req = false;
-    for (int j = 0; j < k; ++j) any_req = any_req || r.faces[j] >= 0;
-    double best = INFINITY;
-    for_elements(r.kind, f.sym, f.symB, [&](const int* a, const int* b, bool sw) {
-      int in[3], it[3];
-      apply_el(tn, k, r.kind, a, b, sw, in);
-      apply_el(tf, k, r.kind, a, b, sw, it);
-      double res = 0;
-      for (int j = 0; j < k; ++j) {
-        if (r.faces[j] >= 0 && in[j] != r.faces[j]) return false;
-        if (r.faces[j] == FACE_NONE && it[j] != FACE_NONE) return false;
-        if (r.faces[j] >= 0) res = std::max(res, dist[(sw && j < 2) ? 1 - j : j]);
-      }
-      best = std::min(best, any_req ? res / cutoff : 0.0);
-      return false;
-    });
-    return std::isfinite(best) ? best : -1;
-  }
-
-  // the keep term's pull back into a relation that should persist (costs: min(residual, 1); 0 when it holds)
-  double residual_any(const Relation& r, const Features& f) const {
-    if (r.kind == SC) {
-      double best = INFINITY;
-      for (double y : r.members) best = std::min(best, std::fabs(f.qA - y));
-      return std::max(best - r.delta, 0.0);
-    }
-    if (holds(r, f, 0)) return 0.0;
-    double res = residual(r, f, 0);
-    return res < 0 ? 1.0 : std::min(res, 1.0);
-  }
-
+  // the mode the cost uses (as Primitive.rel): the goal relation holding is the goal mode
   int64_t mode(const Features& f) const {
     int64_t m = 0;
     for (size_t b = 0; b < bit_rel.size(); ++b)
       if (holds(rels[bit_rel[b]], f, bit_role[b])) m |= (int64_t(1) << b);
-    return m;
+    return (m & goal_mode) ? goal_mode : m;
   }
 
   double softmin(const ModeTree& t, const double* z) const {
@@ -486,31 +415,12 @@ struct Spec {
     return vmin - tau * std::log(acc);
   }
 
-  // z clipped into its mode's box (zc), and kappa x the weighted L1 distance it was moved
-  double clip(const double* z, int64_t m, double* zc) const {
-    const Box* b = nullptr;
-    auto it = support.find(m);
-    if (it != support.end()) b = &it->second;
-    else if (has_support_pooled) b = &support_pooled;
-    for (int j = 0; j < ZD; ++j) zc[j] = z[j];
-    if (!b) return 0.0;
-    double pen = 0;
-    for (int j = 0; j < ZD; ++j) {
-      double zw = z[j] * b->W[j], cw = std::min(std::max(zw, b->lo[j]), b->hi[j]);
-      pen += std::fabs(zw - cw);
-      if (b->W[j] > 0) zc[j] = cw / b->W[j];
-    }
-    return b->kappa * pen;
-  }
-
   double phi(const double* z, int64_t m) const {
     double out = cap;
     if (m == goal_mode) {
       out = 0.0;                                   // any instance of the target relation is the goal
     } else if (has_net) {
-      double zc[ZD];
-      double pen = clip(z, m, zc);
-      out = net.eval(zc, m) + pen;
+      out = net.eval(z);
     } else {
       auto it = trees.find(m);
       if (it != trees.end()) out = softmin(it->second, z);
@@ -519,94 +429,55 @@ struct Spec {
     return std::min(out, cap);
   }
 
-  // the mode the cost uses (PrimitiveCost._cost_mode): the goal relation holding is the goal mode
-  int64_t cost_mode(const Features&, int64_t m) const {
-    return (m & goal_mode) ? goal_mode : m;
-  }
-
-  // value + the blending across the edges of relations' member sets (PrimitiveCost._edges)
-  double edges(const Features& f, int64_t raw, int64_t m, const double* z, double value) const {
-    double out = value;
-    for (size_t b = 0; b < bit_rel.size(); ++b) {
-      const Relation& r = rels[bit_rel[b]];
-      if (((raw >> b) & 1) || r.kind == SC) continue;
-      double res = residual(r, f, bit_role[b]);
-      if (res <= 0) continue;
-      double w = std::min(std::max(1.0 - res, 0.0), 1.0);
-      if (w <= 0) continue;
-      int64_t m2 = cost_mode(f, raw | (int64_t(1) << b));
-      if (m2 != m) out += w * (phi(z, m2) - value);
+  // the distance to the waypoint with its mode mismatch (PrimitiveCost.set_waypoint): a goal node by the goal
+  // relation's coordinates and the hand's opening, any other by the mode's weighted distance
+  double wp_distance(const double* z, int64_t m) const {
+    double d = 0;
+    if (wp_goal) {
+      for (int j : goal_slice) d += std::fabs(z[j] - z_target[j]);
+      d += W_dist[11] * std::fabs(z[11] - z_target[11]);
+    } else {
+      for (int j = 0; j < ZD; ++j) { double e = (z[j] - z_target[j]) * W_dist[j]; d += e * e; }
+      d = std::sqrt(d);
     }
-    return out;
+    return d + mode_penalty * (m != m_target ? 1.0 : 0.0);
   }
 
-  // prev: the barrier pairs' distances at the previous step (NaN before the first); hit: set once a pair touches;
-  // bar: the unweighted barrier, summed (weighted in finish)
-  double step_cost(const double* sens, std::vector<double>& v, double& last_phi, double& goal_acc,
-                   bool final_step, bool& reached, std::vector<double>& prev, bool& hit, double& bar,
-                   double& entry) const {
+  // one control step of a rollout: the goal reward where the goal holds and stays (every step by the weight of
+  // the first such one: how near a validated instance it was reached), the barrier (its range by the closing
+  // speed), and on the last step Phi or the distance to the waypoint
+  void step(const double* sens, double* v, bool last, Rollout& r) const {
     Features f;
-    main.view(sens, v.data());
-    features(v.data(), f);
-    const bool progress = !progress_final || final_step;
-    int64_t m = progress || goal_reward > 0 || keep_until_goal ? mode(f) : 0;
-    m = cost_mode(f, m);
-    if (keep_until_goal && m == goal_mode) reached = true;
-    bool reward_goal = goal_reward > 0 && m == goal_mode && settled(v.data());   // the goal, staying
-    double z[ZD];
-    if (progress || reward_goal) zvec(f, z);
-    if (reward_goal) {                              // reward the goal throughout the rollout, every step by the weight
-      if (std::isnan(entry)) entry = goal_weight(z);  // of the first one (how near a validated instance it was reached)
-      goal_acc += entry;
-    }
-    double safety = safety_w * (f.tilt_y / rest_tilt + f.speedB / speed_scale);
-    double c = safety;
-    if (progress && cost_type == 0) {
-      double ph = phi(z, m);
-      if (blend) ph = edges(f, mode(f), m, z, ph);   // Phi continuous across the modes' edges (PrimitiveCost._blend)
-      last_phi = ph;
-      if (!progress_final) c = ph * phi_w + safety;
-    } else if (progress) {
-      double d = 0;
-      if (wp_resid) {          // 1: the target's relation coordinates (goal nodes); 2: + the hand's opening
-        for (size_t i = 0; i < goal_slice.size(); ++i) d += std::fabs(z[goal_slice[i]] - z_target[goal_slice[i]]);
-        if (wp_resid == 2) d += W_dist[11] * std::fabs(z[11] - z_target[11]);
-      } else {
-        double s2 = 0;
-        for (int j = 0; j < ZD; ++j) { double e = (z[j] - z_target[j]) * W_dist[j]; s2 += e * e; }
-        d = std::sqrt(s2);
+    main.view(sens, v);
+    features(v, f);
+    const int64_t m = mode(f);
+    const bool reward = goal_reward > 0 && m == goal_mode && settled(v);
+    if (reward || last) {
+      double z[ZD];
+      zvec(f, z);
+      if (reward) {
+        if (std::isnan(r.entry)) r.entry = goal_weight(z);
+        r.goal_acc += r.entry;
       }
-      double prog = d + mode_penalty * (m != m_target ? 1.0 : 0.0);
-      c = progress_final ? safety : prog + safety;
-      last_phi = progress_final ? prog : c;
+      if (last) r.last = waypoint ? wp_distance(z, m) : phi(z, m);
     }
-    for (size_t i = 0; i < (keep_until_goal && reached ? 0 : keep_rel.size()); ++i) {   // keep what should persist
-      const Relation& r = rels[keep_rel[i]];
-      Features g;
-      keep_pair[i].view(sens, v.data());
-      features(v.data(), g);
-      bool h = holds(r, g, 0);
-      double res = h ? 0.0 : std::max(residual_any(r, g), 0.0);   // distance to its member set (0 inside)
-      c += w_break * (h ? 0.0 : 1.0) + w_step * res;
-    }
-    for (size_t i = 0; i < leave_quat.size(); ++i) {  // leave every other body alone
-      double R[9];
-      quat_R(sens + leave_quat[i], R);
-      double tilt = tilt_of(R);
-      const double* vv = sens + leave_vel[i];
-      double sp = std::sqrt(vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2]);
-      c += leave_w * (tilt / rest_tilt + sp / leave_length[i]);
-    }
-    for (size_t i = 0; i < barrier_d.size(); ++i) {   // the barrier, its range by the closing speed
-      const double d = sens[barrier_d[i]], p = prev[i];
+    for (size_t i = 0; i < barrier_d.size(); ++i) {
+      const double d = sens[barrier_d[i]], p = r.prev[i];
       const double closing = std::isnan(p) ? 0.0 : std::max((p - d) / barrier_dt, 0.0);
       const double sig = std::max(barrier_sigma, closing * barrier_tau);
-      bar += std::exp(-std::max(d, 0.0) / sig);
-      if (d <= 0.0 && !std::isnan(p) && p > 0.0) hit = true;
-      prev[i] = d;
+      r.bar += std::exp(-std::max(d, 0.0) / sig);
+      if (d <= 0.0 && !std::isnan(p) && p > 0.0) r.hit = true;
+      r.prev[i] = d;
     }
-    for (int b : barrier_t) bar += std::exp(-std::max(sens[b], 0.0) / barrier_sigma_table);   // the table
-    return c;
+  }
+
+  // the rollout's cost: Phi at the last state, weighted by the terminal weight plus the per-step weight x H
+  // (phi_w for the field, 1 for a waypoint), less the goal reward, plus the barrier and a pair coming into contact
+  double cost(const Rollout& r, int H) const {
+    const double P = pmax0 + pmaxH * H;
+    const double o = (terminal + (waypoint ? 1.0 : phi_w) * H) * r.last - goal_reward * P * r.goal_acc / H +
+                     barrier_w * P / H * r.bar + (r.hit ? P : 0.0);
+    return std::isfinite(o) ? o : INFINITY;
   }
 };
 
@@ -620,12 +491,6 @@ static Relation make_rel(py::dict d) {
   r.flag_val = ivec(d["flag_val"].cast<IArr>());
   return r;
 }
-static Box make_box(py::dict d) {
-  Box b;
-  b.W = vec(d["W"].cast<Arr>()); b.lo = vec(d["lo"].cast<Arr>()); b.hi = vec(d["hi"].cast<Arr>());
-  b.kappa = d["kappa"].cast<double>();
-  return b;
-}
 static ModeTree make_tree(py::dict d) {
   ModeTree t;
   t.W = vec(d["W"].cast<Arr>()); t.Zw = vec(d["Zw"].cast<Arr>()); t.Laug = vec(d["Laug"].cast<Arr>());
@@ -636,8 +501,8 @@ static ModeTree make_tree(py::dict d) {
 static Pair make_pair(py::dict d) {
   Pair p;
   p.konst = vec(d["const"].cast<Arr>()); p.src = ivec(d["src"].cast<IArr>()); p.dst = ivec(d["dst"].cast<IArr>());
-  if (d.contains("or_dst")) { p.or_dst = d["or_dst"].cast<int>(); p.or_src = ivec(d["or_src"].cast<IArr>()); }
-  if (d.contains("sup_touch")) {
+  p.or_dst = d["or_dst"].cast<int>(); p.or_src = ivec(d["or_src"].cast<IArr>());
+  if (d.contains("sup_touch")) {               // a support spot
     p.sup_touch = ivec(d["sup_touch"].cast<IArr>()); p.sup_n = ivec(d["sup_n"].cast<IArr>());
     p.sup_d = ivec(d["sup_d"].cast<IArr>()); p.sup_dn = ivec(d["sup_dn"].cast<IArr>());
     p.sup_sign = vec(d["sup_sign"].cast<Arr>());
@@ -700,14 +565,14 @@ class Fused {
   }
 
   // Spike-MPPI nominal plan: integrate the Cartesian velocity plan U through the damped pseudo-inverse of
-  // the pinch-site Jacobian with posture terms (mirrors bep.motor.mppi.SpikeMPPI._nominal_maps).  U is
+  // the pinch-site Jacobian with posture terms (bep.motor.mppi.SpikeMPPI._nominal_maps).  U is
   // (H, 4: vx vy vz wz), roll and pitch servoed to pointing down by ori_gain, or (H, 6: vx vy vz wz wx wy),
   // 6-DoF with a weak pull of roll and pitch toward pointing down (tilt_gain) added to the commanded rates.
   // Null space (projector N = I - J+ J): qdot_des = elbow_gain (elbow_q - q) on joint elbow_joint only (elbow
   // up).  Returns P (H, 7, 4 or 6) and the joint targets Qn (H, 7).
   py::tuple nominal_maps(std::uintptr_t model_addr, Arr q_base, Arr U, IArr qadr, IArr dadr, int sid, double ori_gain,
                          double tilt_gain, double elbow_gain, int elbow_joint, double elbow_q, double dt, Arr low,
-                         Arr high, double manip_gain) {
+                         Arr high) {
     const mjModel* m = reinterpret_cast<const mjModel*>(model_addr);
     auto it = kin_.find(m);
     if (it == kin_.end()) it = kin_.emplace(m, mj_makeData(m)).first;
@@ -769,39 +634,9 @@ class Fused {
         tw[3] = ut[4] + tilt_gain * er[0];                     // pull to pointing down (undirected noise decays)
         tw[4] = ut[5] + tilt_gain * er[1];
       }
-      // null space: qdot_des toward elbow_q on joint elbow_joint (elbow up), and optionally ascend log det(J J^T)
-      // of the pinch Jacobian (finite differences; mirrors SpikeMPPI); projected by N below
+      // null space: qdot_des toward elbow_q on joint elbow_joint (elbow up), projected by N below
       double post[7], Jpost[6];
       for (int k = 0; k < 7; ++k) post[k] = k == elbow_joint ? elbow_gain * (elbow_q - q[k]) : 0.0;
-      if (manip_gain > 0) {
-        auto logdet = [&](const double* qq) {
-          for (int k = 0; k < 7; ++k) d->qpos[qa[k]] = qq[k];
-          mj_kinematics(m, d);
-          mj_comPos(m, d);
-          mj_jacSite(m, d, jp.data(), jr.data(), sid);
-          double Jl[42], M[36];
-          for (int r = 0; r < 3; ++r)
-            for (int k = 0; k < 7; ++k) { Jl[r * 7 + k] = jp[r * nv + da[k]]; Jl[(r + 3) * 7 + k] = jr[r * nv + da[k]]; }
-          for (int a = 0; a < 6; ++a)
-            for (int b = 0; b < 6; ++b) {
-              double acc = a == b ? 1e-6 : 0.0;
-              for (int k = 0; k < 7; ++k) acc += Jl[a * 7 + k] * Jl[b * 7 + k];
-              M[a * 6 + b] = acc;
-            }
-          mju_cholFactor(M, 6, 0);
-          double ld = 0;
-          for (int a = 0; a < 6; ++a) ld += 2 * std::log(M[a * 6 + a]);
-          return ld;
-        };
-        const double h = 1e-3;
-        double f0 = logdet(q), qq[7];
-        for (int k = 0; k < 7; ++k) {
-          std::copy(q, q + 7, qq);
-          qq[k] += h;
-          post[k] += manip_gain * (logdet(qq) - f0) / h;
-        }
-        logdet(q);                                             // leave d at q (and J's data as before)
-      }
       for (int a = 0; a < 6; ++a) { Jpost[a] = 0; for (int j = 0; j < 7; ++j) Jpost[a] += J[a * 7 + j] * post[j]; }
       for (int j = 0; j < 7; ++j) {
         double dq = post[j];
@@ -819,67 +654,46 @@ class Fused {
     s.view_dim = d["view_dim"].cast<int>();
     s.main = make_pair(d["main"].cast<py::dict>());
     s.hc_zero = d["hc_zero"].cast<bool>();
-    for (auto r : d["rels"].cast<py::list>()) {
-      s.rels.push_back(make_rel(r.cast<py::dict>()));
-    }
+    s.cutoff = d["cutoff"].cast<double>();
+    for (auto r : d["rels"].cast<py::list>()) s.rels.push_back(make_rel(r.cast<py::dict>()));
     s.bit_rel = ivec(d["bit_rel"].cast<IArr>()); s.bit_role = ivec(d["bit_role"].cast<IArr>());
     for (auto item : d["trees"].cast<py::dict>()) s.trees[item.first.cast<int64_t>()] = make_tree(item.second.cast<py::dict>());
     if (!d["pooled"].is_none()) { s.has_pooled = true; s.pooled = make_tree(d["pooled"].cast<py::dict>()); }
-    if (d.contains("net") && !d["net"].is_none()) {
+    if (!d["net"].is_none()) {
       py::dict n = d["net"].cast<py::dict>();
       s.has_net = true;
       s.net.E = n["E"].cast<int>(); s.net.in = n["in"].cast<int>(); s.net.h = n["h"].cast<int>();
       s.net.k2 = n["k2"].cast<int>(); s.net.G = n["G"].cast<int>();
-      s.net.nb = n.contains("nb") ? n["nb"].cast<int>() : 0;
       s.net.W1 = vec(n["W1"].cast<Arr>()); s.net.b1 = vec(n["b1"].cast<Arr>());
       s.net.W2 = vec(n["W2"].cast<Arr>()); s.net.b2 = vec(n["b2"].cast<Arr>());
       s.net.W3 = vec(n["W3"].cast<Arr>()); s.net.b3 = vec(n["b3"].cast<Arr>());
       s.net.mu = vec(n["mu"].cast<Arr>()); s.net.sd = vec(n["sd"].cast<Arr>()); s.net.wz = vec(n["wz"].cast<Arr>());
       s.net.goals = vec(n["goals"].cast<Arr>());
-      s.net.tau = n["tau"].cast<double>(); s.net.unc = n["unc"].cast<double>();
-      if (n.contains("support"))
-        for (auto item : n["support"].cast<py::dict>())
-          s.support[item.first.cast<int64_t>()] = make_box(item.second.cast<py::dict>());
-      if (n.contains("support_pooled") && !n["support_pooled"].is_none()) {
-        s.has_support_pooled = true; s.support_pooled = make_box(n["support_pooled"].cast<py::dict>());
-      }
+      s.net.tau = n["tau"].cast<double>();
     }
     s.goal_mode = d["goal_mode"].cast<int64_t>();
     s.goal_slice = ivec(d["goal_slice"].cast<IArr>());
     s.unexplored = d["unexplored"].cast<double>();
     s.tau = d["tau"].cast<double>(); s.cap = d["cap"].cast<double>(); s.k = d["k"].cast<int>();
-    s.cost_type = d["cost_type"].cast<int>();
-    s.wp_resid = d["wp_resid"].cast<int>();
-    s.progress_final = d["progress_final"].cast<int>();
-    if (d.contains("blend")) s.blend = d["blend"].cast<int>();
-    if (d.contains("keep_until_goal")) s.keep_until_goal = d["keep_until_goal"].cast<int>();
-    s.z_target = vec(d["z_target"].cast<Arr>()); s.W_dist = vec(d["W_dist"].cast<Arr>());
-    s.m_target = d["m_target"].cast<int64_t>();
-    s.mode_penalty = d["mode_penalty"].cast<double>(); s.terminal = d["terminal"].cast<double>();
-    s.phi_w = d["phi_w"].cast<double>(); s.safety_w = d["safety_w"].cast<double>();
-    s.rest_tilt = d["rest_tilt"].cast<double>(); s.speed_scale = d["speed_scale"].cast<double>();
-    s.w_break = d["w_break"].cast<double>(); s.w_step = d["w_step"].cast<double>();
-    s.leave_w = d["leave_w"].cast<double>();
-    s.keep_rel = ivec(d["keep_rel"].cast<IArr>());
-    for (auto p : d["keep_pair"].cast<py::list>()) s.keep_pair.push_back(make_pair(p.cast<py::dict>()));
-    s.leave_quat = ivec(d["leave_quat"].cast<IArr>()); s.leave_vel = ivec(d["leave_vel"].cast<IArr>());
-    s.leave_length = vec(d["leave_length"].cast<Arr>());
+    s.phi_w = d["phi_w"].cast<double>();
     s.barrier_d = ivec(d["barrier_d"].cast<IArr>()); s.barrier_w = d["barrier_w"].cast<double>();
-    if (d.contains("cutoff")) s.cutoff = d["cutoff"].cast<double>();
-    if (d.contains("barrier_sigma")) s.barrier_sigma = d["barrier_sigma"].cast<double>();
-    if (d.contains("barrier_tau")) s.barrier_tau = d["barrier_tau"].cast<double>();
-    if (d.contains("barrier_dt")) s.barrier_dt = d["barrier_dt"].cast<double>();
-    if (d.contains("pmax0")) { s.pmax0 = d["pmax0"].cast<double>(); s.pmaxH = d["pmaxH"].cast<double>(); }
-    if (d.contains("barrier_t")) {
-      s.barrier_t = ivec(d["barrier_t"].cast<IArr>()); s.barrier_sigma_table = d["barrier_sigma_table"].cast<double>();
-    }
+    s.barrier_sigma = d["barrier_sigma"].cast<double>(); s.barrier_tau = d["barrier_tau"].cast<double>();
+    s.barrier_dt = d["barrier_dt"].cast<double>();
+    s.pmax0 = d["pmax0"].cast<double>(); s.pmaxH = d["pmaxH"].cast<double>();
     s.goal_reward = d["goal_reward"].cast<double>();
-    if (d.contains("rest_speed")) s.rest_speed = d["rest_speed"].cast<double>();
-    if (d.contains("goals")) {
-      s.goals = vec(d["goals"].cast<Arr>());
-      s.goal_w_open = d["goal_w_open"].cast<double>(); s.goal_scale = d["goal_scale"].cast<double>();
-    }
+    s.rest_speed = d["rest_speed"].cast<double>();
+    s.goals = vec(d["goals"].cast<Arr>());
+    s.goal_w_open = d["goal_w_open"].cast<double>(); s.goal_scale = d["goal_scale"].cast<double>();
     spec_ = std::move(s);
+  }
+
+  // what the last state is scored by: the field's Phi (waypoint false), or the distance to a waypoint state
+  // z_target in mode m_target (PrimitiveCost.set_waypoint); terminal: the last state's own weight
+  void set_target(bool waypoint, bool wp_goal, Arr z_target, Arr W_dist, int64_t m_target, double mode_penalty,
+                  double terminal) {
+    spec_.waypoint = waypoint; spec_.wp_goal = wp_goal;
+    spec_.z_target = vec(z_target); spec_.W_dist = vec(W_dist);
+    spec_.m_target = m_target; spec_.mode_penalty = mode_penalty; spec_.terminal = terminal;
   }
 
   // controls: (N, H, nc) one control per control step; each held for ``substeps`` physics steps.  nc = nu, or
@@ -905,9 +719,8 @@ class Fused {
         for (int n = tid; n < N; n += nthread_) {
           mj_setState(m, d, state.data(), mjSTATE_FULLPHYSICS);
           mju_zero(d->qacc_warmstart, m->nv);   // not part of the state: no rollout carries the previous one's
-          double total = 0, last = 0, goal_acc = 0, bar = 0, entry = NAN;
-          bool reached = false, hit = false;
-          std::vector<double> prev(spec_.barrier_d.size(), NAN);
+          Rollout r;
+          r.prev.assign(spec_.barrier_d.size(), NAN);
           for (int t = 0; t < H; ++t) {
             const double* row = cd + (size_t(n) * H + t) * nu;
             std::copy(row, row + mu, d->ctrl);
@@ -916,10 +729,10 @@ class Fused {
               std::copy(row + mu + nmp, row + mu + nmp + nmq, d->mocap_quat);
             }
             for (int s = 0; s < substeps; ++s) mj_step(m, d);
-            total += spec_.step_cost(d->sensordata, v, last, goal_acc, t + 1 == H, reached, prev, hit, bar, entry);
+            spec_.step(d->sensordata, v.data(), t + 1 == H, r);
           }
-          o[n] = finish(total, last, goal_acc, H, hit, bar);
-          last_goal_[n] = goal_acc / H;
+          o[n] = spec_.cost(r, H);
+          last_goal_[n] = r.goal_acc / H;
         }
       };
       pool_.run(work);
@@ -927,63 +740,7 @@ class Fused {
     return out;
   }
 
-  std::vector<double> last_goal() const { return last_goal_; }
-
-  // a rollout's total from its per-step costs (shared by evaluate and costs_of): the goal reward, and the
-  // terminal: the last step's field value (field cost) or its full per-step cost (target cost), weighted by
-  // the terminal weight plus (progress on the final step only) the per-step progress weight x H (phi_w for
-  // the field, 1 for a waypoint)
-  double finish(double total, double last, double goal_acc, int H, bool hit, double bar) const {
-    const double P = spec_.pmax0 + spec_.pmaxH * H;     // Phi's largest term
-    total -= spec_.goal_reward * P * goal_acc / H;
-    total += spec_.barrier_w * P / H * bar + (hit ? P : 0.0);   // the barrier; a pair came into contact
-    double wf = spec_.terminal + (spec_.progress_final ? (spec_.cost_type == 0 ? spec_.phi_w : 1.0) * H : 0.0);
-    double o = total + wf * last;
-    return std::isfinite(o) ? o : INFINITY;
-  }
-
-  // the rollout costs of given sensor rows (N, H, nsensordata): evaluate's cost without the physics (checks
-  // against the Python implementation on identical input)
-  py::array_t<double> costs_of(Arr sens) {
-    auto s = sens.unchecked<3>();
-    int N = int(s.shape(0)), H = int(s.shape(1)), ns = int(s.shape(2));
-    py::array_t<double> out(N);
-    std::vector<double> v(spec_.view_dim);
-    for (int n = 0; n < N; ++n) {
-      double total = 0, last = 0, goal_acc = 0, bar = 0, entry = NAN;
-      bool reached = false, hit = false;
-      std::vector<double> prev(spec_.barrier_d.size(), NAN);
-      for (int t = 0; t < H; ++t)
-        total += spec_.step_cost(sens.data() + (size_t(n) * H + t) * ns, v, last, goal_acc, t + 1 == H, reached,
-                                 prev, hit, bar, entry);
-      out.mutable_at(n) = finish(total, last, goal_acc, H, hit, bar);
-    }
-    return out;
-  }
-
-  // Phi of given relational states (N, 14) in given modes (checks against the Python implementation)
-  py::array_t<double> phi_of(Arr z, py::array_t<int64_t> modes) {
-    auto zz = z.unchecked<2>();
-    py::array_t<double> out(zz.shape(0));
-    for (py::ssize_t i = 0; i < zz.shape(0); ++i) out.mutable_at(i) = spec_.phi(z.data() + i * 14, modes.at(i));
-    return out;
-  }
-
-  // the per-step cost of given sensor rows (checks against the Python implementation)
-  py::array_t<double> step_costs(Arr sens) {
-    auto s = sens.unchecked<2>();
-    py::array_t<double> out(s.shape(0));
-    std::vector<double> v(spec_.view_dim);
-    double last, goal_acc = 0;
-    for (py::ssize_t i = 0; i < s.shape(0); ++i) {
-      bool reached = false, hit = false;
-      double bar = 0, entry = NAN;
-      std::vector<double> prev(spec_.barrier_d.size(), NAN);   // (each row on its own: no closing speed)
-      out.mutable_at(i) = spec_.step_cost(sens.data() + i * s.shape(1), v, last, goal_acc, true, reached, prev, hit,
-                                          bar, entry) + spec_.barrier_w * bar;   // (unscaled: per step)
-    }
-    return out;
-  }
+  py::array_t<double> last_goal() const { return py::array_t<double>(last_goal_.size(), last_goal_.data()); }
 
  private:
   std::vector<mjData*>& datas(const mjModel* m) {
@@ -1009,11 +766,9 @@ PYBIND11_MODULE(_fused, mod) {
   py::class_<Fused>(mod, "Fused")
       .def(py::init<int>())
       .def("set_spec", &Fused::set_spec)
+      .def("set_target", &Fused::set_target)
       .def("evaluate", &Fused::evaluate, py::arg("model"), py::arg("x0"), py::arg("controls"), py::arg("substeps"),
            py::arg("mocap") = false)
-      .def("last_goal", [](const Fused& f) { return f.last_goal(); })
-      .def("step_costs", &Fused::step_costs)
-      .def("costs_of", &Fused::costs_of)
-      .def("phi_of", &Fused::phi_of)
+      .def("last_goal", &Fused::last_goal)
       .def("nominal_maps", &Fused::nominal_maps);
 }
