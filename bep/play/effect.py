@@ -299,11 +299,13 @@ class EffectModel:
 
     def persistence(self, inst, x, t, ok: bool) -> float:
         """P(an instance holding before the call still holds after it): the rate for its class and roles given the
-        outcome kind, backed off (PLAY['effect_backoff']) to any outcome, then to the frame's default (it holds)."""
+        outcome kind, backed off (PLAY['effect_backoff']) to the frame's default (it holds).  A failed call's rate is
+        backed off through any outcome first; a successful call's is not: what failed calls knocked over says
+        nothing about what a successful one leaves standing."""
         q, u, v = inst
         key = (self.classes.get(q, q), role(u, x, t), role(v, x, t))
         a, p = PLAY["effect_backoff"], 1.0
-        for k in (("any",) + key, (bool(ok),) + key):
+        for k in (((True,) + key,) if ok else (("any",) + key, (False,) + key)):
             kept, n = getattr(self, "persist", {}).get(k, (0.0, 0.0))
             p = (kept + a * p) / (n + a)
         return p

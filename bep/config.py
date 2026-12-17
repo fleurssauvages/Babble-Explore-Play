@@ -217,7 +217,6 @@ EVENTS = dict(
     jaccard=0.5,
     same_states=0.9,
     constant=0.95,
-    mirror=0.5,
 )
 
 LOOP = dict(

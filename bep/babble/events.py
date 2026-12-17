@@ -560,25 +560,7 @@ def relations_from_events(ev: Events, old: RelationSet | None, registry: dict) -
                 groups[tuple(int(f) for f in canon[j])].add(m)
     clusters = [{"faces": k, "members": m} for k, m in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
                 if len(m) >= need(CC, k)]
-    # mirrors: the same probes with X and Y exchanged; keep the order already kept (a relation does not turn
-    # around between sleeps: its schema, graph and map are built in that order), else the one in which X moved more
-    def mobility(c):
-        d = [float(np.linalg.norm(R.view("v_rest", first_row[m])[VIEW_S.A_pos] - R.view("v_pre", first_row[m])[VIEW_S.A_pos]))
-             for m in c["members"]]
-        return float(np.median(d))
-    keep = []
-    for ci, c in enumerate(clusters):
-        mirror = next((cj for cj, c2 in enumerate(clusters) if cj != ci and
-                       len({(u, o ^ 1) for u, o in c["members"]} & c2["members"]) > EVENTS["mirror"] * len(c["members"])),
-                      None)
-        if mirror is not None:
-            known = [(CC, x["faces"]) in prev_faces for x in (c, clusters[mirror])]
-            if known[1] and not known[0]:
-                continue
-            if known[0] == known[1] and (mobility(clusters[mirror]), mirror) > (mobility(c), ci):
-                continue
-        keep.append(c)
-    for c in keep:
+    for c in clusters:                                   # each role order is a relation of its own
         idx = inv[np.array([first_row[m] for m in sorted(c["members"])])]
         flags = {}                                       # the hand's contacts on X and Y, where constant at rest
         for k in CC_FLAGS:

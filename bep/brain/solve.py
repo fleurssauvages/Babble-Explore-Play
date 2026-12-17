@@ -110,8 +110,10 @@ def execute_brain_call(env, R, lib, ctl, key, *, timeout, rec=None, bar=None, el
             bar.update(elapsed + (env.data.time - start), action)
 
     prim, field, _ = lib[prim_name]
-    return execute_call(env, R, prim, field, ctl, x, call_target(env, key), timeout=timeout,
-                        on_step=on_step if rec or show else None)
+    out = execute_call(env, R, prim, field, ctl, x, call_target(env, key), timeout=timeout,
+                       on_step=on_step if rec or show else None)
+    out.pop("trace", None)                     # (the states before the goal held: the learning's, not a task's)
+    return out
 
 
 def rest(env, ctl, seconds: float = 0.5) -> float:
