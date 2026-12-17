@@ -40,6 +40,7 @@ what was learned. Each block is the counterpart of a mechanism of development or
 | Dream | replay during sleep, counterfactuals, recombination | `bep/brain/mind.py` |
 | Episodic memory | hippocampal index | `bep/babble/events.py`, `bep/explore/archive.py`, `bep/play/play.py` |
 | Schemas | Piaget's schemas, accommodation | `bep/play/schemas.py`, `bep/brain/heuristic.py` |
+| Persistence prediction | premotor and parietal cortex predicting physical outcomes (will a tower fall) | `bep/explore/goal_quality.py`, `bep/play/effect.py` |
 | Cognitive map | build a predictive map | `bep/explore/qmap.py` |
 | Prefrontal cortex | goal-directed planning | `bep/brain/brain.py` |
 | Motor control | value, dopamine burst, withdrawal reflex | `bep/motor` |
@@ -135,10 +136,18 @@ situation, all learned from play.
   <sub><i>Figure 10. The time to go from one state to a goal state (here a on b).</i></sub>
 </p>
 
+### Persistence prediction
+
+`bep/play/effect.py`, `bep/explore/goal_quality.py` · A relation can hold and still not last, for example a cube
+on another one that gets grasped. The effect models count which relations survive each call, and which never hold
+together. The planner uses them to avoid undoing what is built. During sleep, the dream's scenes are also shaken, and
+what survives weights the motor controller's goals towards placements that last.
+
 ### Cognitive map
 
 `bep/explore/qmap.py` · The cognitive map is one small neural network that estimates how long it takes to go from any
-state to any other, learned from every schema's graph. This estimate is the cost Φ that guides the motor controller
+state to any other, learned from every schema's graph and from how long the calls of play and the dream
+actually took to reach their goal. This estimate is the cost Φ that guides the motor controller
 towards the goal.
 
 <p align="center">
@@ -150,7 +159,9 @@ towards the goal.
 
 `bep/brain` · This is the planner. The task is given as an example arrangement (for example, a finished tower), read as
 relations that must hold, must not hold, or do not matter. The planner searches for a sequence of schema calls with
-the effect models' predictions, preferring calls that are fast and likely to succeed. When a call fails, it learns from it and plans again.
+the effect models' predictions, preferring calls that are fast, likely to succeed, and unlikely to undo what is
+already built (persistence prediction). The learned estimate of the time still needed guides the search but does not
+stop it on its own, since it can overestimate where learning rarely went. When a call fails, it learns from it and plans again.
 
 ### Motor control
 
@@ -251,11 +262,12 @@ bep/
 │   ├── explore.py          growing each schema's graph from its goals and from its starts
 │   ├── archive.py          the graph: validated states and edges
 │   ├── field.py            Φ from the graph (nearest neighbours)
+│   ├── goal_quality.py     persistence prediction under shaking: the goal reward's weights
 │   └── qmap.py             the cognitive map: Φ from a quasimetric network
 │
 ├── play/               play
 │   ├── play.py             chained calls and their records
-│   ├── effect.py           what each call does: success, time, relations
+│   ├── effect.py           what each call does: success, time, relations, what lasts through it
 │   └── schemas.py          splits and merges
 │
 ├── brain/              planning and tasks

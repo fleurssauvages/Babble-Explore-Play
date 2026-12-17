@@ -8,7 +8,8 @@ for object-object primitives, none for the others.  The cost has three terms:
                 replaces it (set_waypoint).
     goal        a reward on rollout steps in which the learned relation holds at rest: goal_reward x phi_max x
                 the mean over steps, weighted by how near the rollout enters the goal to a validated (robust)
-                goal instance of the archive (exp(-d / scale), robust_goals).
+                goal instance of the archive (max over instances of weight x exp(-d / scale), robust_goals; the
+                weight: the instance's learned persistence, bep.explore.goal_quality.goal_weights).
     barrier     per step, exp(-distance / sigma) between the hand or arm and every body but X (and the target
                 too unless the schema's validated paths touch it with the hand: hand_touches_target), and
                 between X and every body but its target; sigma grows with the pair's closing speed (a time to
@@ -21,6 +22,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..config import CONTROL_DT, EXEC
+from ..explore.goal_quality import goal_weights
 from ..world.objects import VIEW_S, at_rest
 from ..world.relations import CC, Z_OPEN
 
@@ -67,19 +69,29 @@ def hand_touches_target(prim, field) -> bool:
 _PARTS = ("link6", "link7", "hand", "left_finger", "right_finger")   # the moving body's parts (those a body has)
 
 
-def robust_goals(prim, field):
+def robust_goals(prim, field, pair=None):
     """The schema's validated goal instances: the relational states of the archive's goal nodes (each kept only if it
     stayed under tilted gravity, EXPLORE['robust_*']), distinct, with the distance between instances the goal nodes
     are tracked by (goal_gap + the hand's opening, as PrimitiveCost.set_waypoint) and its scale: the median distance
-    of an instance to its nearest other one (one object unit with a single instance).  None without an archive."""
+    of an instance to its nearest other one (one object unit with a single instance).  None without an archive.
+    ``pair``: the call's kinds (X, Y); an object-object schema's instances are those of the same pair (z is in
+    Y's units: a placement on the table's spot is not one on a cube), all of them when the pair has none."""
+    from ..explore.primitive import ctx_pair
     rm = getattr(field, "roadmap", None)
     if rm is None or getattr(rm, "_archive", None) is None:
         return None
-    if getattr(rm, "_robust_goals", None) is not None:
-        return rm._robust_goals or None
-    Z = [np.asarray(nd.z, float) for nd in rm._archive.nodes if nd.goal]
+    cache = getattr(rm, "_robust_goals", None)
+    if not isinstance(cache, dict):                     # per pair (a field cached before keeps a single set)
+        cache = rm._robust_goals = {}
+    key = tuple(pair) if pair is not None and prim.kind == CC else None
+    if key in cache:
+        return cache[key] or None
+    nodes = [nd for nd in rm._archive.nodes if nd.goal]
+    if key is not None:
+        nodes = [nd for nd in nodes if ctx_pair(nd.B_pose) == key] or nodes
+    Z = [np.asarray(nd.z, float) for nd in nodes]
     if not Z:
-        rm._robust_goals = ()
+        cache[key] = ()
         return None
     G = np.unique(np.round(np.stack(Z), 9), axis=0)
     w_open = float(prim.metric_of(prim.goal_mode)[Z_OPEN])
@@ -88,8 +100,8 @@ def robust_goals(prim, field):
         D = goal_distance(prim, G[:, None], G[None], w_open)
         np.fill_diagonal(D, np.inf)
         scale = float(np.median(D.min(axis=1)))
-    rm._robust_goals = (G, w_open, max(scale, 1e-6))
-    return rm._robust_goals
+    cache[key] = (G, w_open, max(scale, 1e-6))
+    return cache[key]
 
 
 def goal_distance(prim, z, g, w_open):
@@ -116,7 +128,10 @@ class PrimitiveCost:
         if tname is not None and tname in env.cubes and not hand_touches_target(prim, field):
             dist += [int(env.sidx[f"dist_{p}_{tname}"][0]) for p in _PARTS if f"dist_{p}_{tname}" in env.sidx]
         self.barrier_d = np.array(dist, int)
-        self.goals = robust_goals(prim, field)          # the goal reward: near a validated goal instance
+        pair = (env.kinds[x], env.kinds[tname] if tname in env.kinds else "spot")
+        self.goals = robust_goals(prim, field, pair)    # the goal reward: near a validated goal instance of the pair,
+        self.goal_w = goal_weights(prim, self.goals[0], pair) if self.goals is not None else None   # each weighted
+        # by how likely it is to persist (bep.explore.goal_quality; 1 without a model)
         self.wp = None                     # waypoint (z, mode) when executing along the roadmap
         self.last_goal = None              # the goal reward's share each rollout of the last evaluation earned
         self._now = None

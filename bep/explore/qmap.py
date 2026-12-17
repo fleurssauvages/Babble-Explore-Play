@@ -15,6 +15,12 @@ Training (at sleep, warm-started from the previous epoch's weights), on every sc
 * labels: the schema's Dijkstra time-to-goal of every node and trajectory sample, L_i ~ Phi_k(z_i) =
   softmin over the schema's goal states g of d(z_i, g)  (Huber);
 * trajectory upper bounds: d(z_t, z_t') <= t' - t along every validated motion;
+* execution upper bounds: Phi_k(z) <= the time left until the goal held, at the states of the last
+  QMAP['trace_s'] of every successful call of play and the dream (bep.motor.hog_motor.CallTrace): where the
+  executors actually pass near the goal, which the explored graphs cover thinly (a hinge: a slow execution
+  never raises Phi);
+* the labels' Huber term is weighted by 1 / (L + QMAP['rel_c']) (normalised): an error near the goal costs
+  more than the same error far from it (near the goal it is a wrong direction, far from it a small share);
 * triangle lower bounds: d(z_i, z_j) >= L_i - L_j for random pairs of the same schema (Phi_k(z_i) <=
   d(z_i, z_j) + Phi_k(z_j));
 * the bodies' yaw symmetries: every sample also stands for its symmetric images (bep.explore.field);
@@ -147,8 +153,9 @@ def _farthest(Z: np.ndarray, n: int) -> np.ndarray:
     return np.array(pick)
 
 
-def schema_data(archive, prim) -> dict | None:
-    """Labelled samples, goal states and trajectory pairs of one schema's archive (with symmetric images)."""
+def schema_data(archive, prim, traces=None) -> dict | None:
+    """Labelled samples, goal states and trajectory pairs of one schema's archive (with symmetric images), and
+    ``traces`` (Z, L): states of executed calls with the time left until their goal held (upper bounds)."""
     Z, M, L = archive.samples()
     ok = np.isfinite(L) & (M >= 0)
     if ok.sum() < 20:
@@ -184,7 +191,11 @@ def schema_data(archive, prim) -> dict | None:
         dR = sR[:-1] - sR[1:]
         i = np.flatnonzero((sT[1:] == sT[:-1]) & (dR > 0) & (dR < 0.5) & ~s_held[:-1])
         pairs = np.stack([sZ[i], sZ[i + 1]], axis=1), dR[i]
-    return {"Z": Zi, "L": Li, "G": G, "P": pairs[0], "dP": pairs[1],
+    U, LU = np.zeros((0, ZDIM)), np.zeros(0)
+    if traces is not None and len(traces[1]):
+        U, src = symmetry_images(np.asarray(traces[0], float).reshape(-1, ZDIM), prim)
+        LU = np.asarray(traces[1], float)[src]
+    return {"Z": Zi, "L": Li, "G": G, "P": pairs[0], "dP": pairs[1], "U": U, "LU": LU,
             "cap": float(Li.max() + 3.0),
             "Zh": Z[hs], "Lh": L[hs]}
 
@@ -286,19 +297,24 @@ class QMap:
         torch = _torch()
         rng = np.random.default_rng(0)
         B = max(64, QMAP["batch"] // len(names))
-        tau, sw, tw = QMAP["tau"], QMAP["spread_w"], QMAP["traj_w"]
+        tau, sw, tw, uw = QMAP["tau"], QMAP["spread_w"], QMAP["traj_w"], QMAP["trace_w"]
         empty = np.zeros((0, FEAT))
         blocks, segs, off = [], [], 0
         for n in names:                                   # one table of inputs: per schema X, G, P0, P1
             d = data[n]
+            U = d.get("U", np.zeros((0, ZDIM)))
             parts = [feat(d["Z"]), feat(d["G"]),
-                     feat(d["P"][:, 0]) if len(d["P"]) else empty, feat(d["P"][:, 1]) if len(d["P"]) else empty]
+                     feat(d["P"][:, 0]) if len(d["P"]) else empty, feat(d["P"][:, 1]) if len(d["P"]) else empty,
+                     feat(U) if len(U) else empty]
             o = np.cumsum([off] + [len(q) for q in parts])
-            segs.append({"X": o[0], "G": o[1], "P0": o[2], "P1": o[3],
-                         "nX": len(parts[0]), "nG": len(parts[1]), "nP": len(parts[2]),
-                         "L": np.asarray(d["L"], np.float32), "dP": np.asarray(d["dP"], np.float32)})
+            L = np.asarray(d["L"], np.float32)
+            rw = 1.0 / (L + QMAP["rel_c"])                     # near the goal the labels weigh more
+            segs.append({"X": o[0], "G": o[1], "P0": o[2], "P1": o[3], "U": o[4],
+                         "nX": len(parts[0]), "nG": len(parts[1]), "nP": len(parts[2]), "nU": len(parts[4]),
+                         "L": L, "R": (rw / rw.mean()).astype(np.float32), "dP": np.asarray(d["dP"], np.float32),
+                         "LU": np.asarray(d.get("LU", np.zeros(0)), np.float32)})
             blocks += parts
-            off = int(o[4])
+            off = int(o[5])
         table = torch.tensor(np.concatenate(blocks), dtype=torch.float32)
         # bootstrap: each network of the ensemble weighs every labelled sample by its own Poisson(1) count (fixed for
         # the fit), so the networks agree where the data is dense and disagree where it is thin (their spread is
@@ -306,28 +322,28 @@ class QMap:
         E = self.net.W1.shape[0]
         boot = [rng.poisson(1.0, size=(E, s["nX"])).astype(np.float32) for s in segs]
 
-        cuts = [[B, s["nG"], B] + ([B, B] if s["nP"] else []) for s in segs]
-        has = [bool(s["nP"]) for s in segs]                                          # rows of each schema, in order
+        cuts = [[B, s["nG"], B] + ([B, B] if s["nP"] else []) + ([B] if s["nU"] else []) for s in segs]
+        has = [(bool(s["nP"]), bool(s["nU"])) for s in segs]                         # rows of each schema, in order
         net = self.net
 
-        def core(x, Li, Lj, dP, Wb, W):
+        def core(x, Li, Lj, Ri, dP, LU, Wb, W):
             """The loss from the drawn rows (pure tensor code: what torch.compile fuses)."""
             mu, sd, W1, b1, W2, b2, W3, b3 = W
             h = (x - mu) / sd
             h = torch.relu(torch.bmm(h.unsqueeze(0).expand(W1.shape[0], -1, -1), W1) + b1)
             h = torch.relu(torch.bmm(h, W2) + b2)
             e = torch.bmm(h, W3) + b3                                                # (E, N, 2k)
-            loss, at, ab, ap = 0.0, 0, 0, 0
-            for c, hp in zip(cuts, has):
+            loss, at, ab, ap, au = 0.0, 0, 0, 0, 0
+            for c, (hp, hu) in zip(cuts, has):
                 pieces = torch.split(e[:, at:at + sum(c)], c, dim=1)
                 at += sum(c)
                 es, eg, ej = pieces[0], pieces[1], pieces[2]
-                li, lj, wb = Li[ab:ab + B], Lj[ab:ab + B], Wb[:, ab:ab + B]
+                li, lj, ri, wb = Li[ab:ab + B], Lj[ab:ab + B], Ri[ab:ab + B], Wb[:, ab:ab + B]
                 ab += B
                 d = net.dist(es.unsqueeze(2), eg.unsqueeze(1))                       # (E, B, G)
                 phi = -tau * torch.logsumexp(-d / tau, dim=-1)                          # (E, B)
                 hub = torch.nn.functional.huber_loss(phi, li.expand(phi.shape[0], -1), delta=1.0, reduction="none")
-                loss = loss + (wb * hub).mean()
+                loss = loss + (wb * ri * hub).mean()
                 # triangle lower bound on random pairs of the same schema
                 loss = loss + sw * (wb * torch.relu(li - lj - net.dist(es, ej)).pow(2)).mean()
                 j = 3
@@ -335,30 +351,42 @@ class QMap:
                     dp = net.dist(pieces[j], pieces[j + 1])
                     loss = loss + tw * torch.relu(dp - dP[ap:ap + B]).pow(2).mean()
                     ap += B
+                    j += 2
+                if hu:                                    # execution upper bounds: Phi <= the time left
+                    du = net.dist(pieces[j].unsqueeze(2), eg.unsqueeze(1))
+                    pu = -tau * torch.logsumexp(-du / tau, dim=-1)
+                    loss = loss + uw * torch.relu(pu - LU[au:au + B]).pow(2).mean()
+                    au += B
             return loss
         # compiled once per shape of the batch (the schemas' row counts): not at every sleep
-        sig = (tuple(tuple(c) for c in cuts), tuple(has), B, tau, sw, tw)
+        sig = (tuple(tuple(c) for c in cuts), tuple(has), B, tau, sw, tw, uw)
         cache = self.__dict__.setdefault("_steps", {})   # (core reads only these and the same network)
         step = cache[sig] if sig in cache else cache.setdefault(sig, _compiled(core))
 
         def loss_fn():
-            rows, li, lj, dp, wb = [], [], [], [], []
+            rows, li, lj, ri, dp, lu, wb = [], [], [], [], [], [], []
             for s, bw in zip(segs, boot):                 # same draws, in the same order, as one schema at a time
                 idx = rng.integers(s["nX"], size=B)
                 wb.append(bw[:, idx])
                 j = rng.integers(s["nX"], size=B)
                 p = rng.integers(s["nP"], size=B) if s["nP"] else None
+                u = rng.integers(s["nU"], size=B) if s["nU"] else None
                 rows += [s["X"] + idx, s["G"] + np.arange(s["nG"]), s["X"] + j]
                 if p is not None:
                     rows += [s["P0"] + p, s["P1"] + p]
                     dp.append(s["dP"][p])
+                if u is not None:
+                    rows.append(s["U"] + u)
+                    lu.append(s["LU"][u])
                 li.append(s["L"][idx])
                 lj.append(s["L"][j])
+                ri.append(s["R"][idx])
             x = table[torch.from_numpy(np.concatenate(rows))]
             dP = torch.from_numpy(np.concatenate(dp)) if dp else torch.zeros(0)
+            LU = torch.from_numpy(np.concatenate(lu)) if lu else torch.zeros(0)
             W = (net.mu, net.sd, *net.params())
-            return step(x, torch.from_numpy(np.concatenate(li)), torch.from_numpy(np.concatenate(lj)), dP,
-                        torch.from_numpy(np.concatenate(wb, axis=1)), W)
+            return step(x, torch.from_numpy(np.concatenate(li)), torch.from_numpy(np.concatenate(lj)),
+                        torch.from_numpy(np.concatenate(ri)), dP, LU, torch.from_numpy(np.concatenate(wb, axis=1)), W)
         return loss_fn
 
     def goal_embed(self, name: str) -> np.ndarray:
@@ -474,6 +502,29 @@ def wrap_library(lib: dict, qmap: QMap) -> dict:
 
 
 # ------------------------------------------------------------------ the loop extension
+def execution_traces(loop) -> dict:
+    """Per schema, (Z, L): the traced states of the successful calls of play and the dream that were made with the
+    schema's relation as it is defined now (its key), the latest QMAP['trace_max'] of them."""
+    from ..world.relations import RelationSet
+    player = getattr(loop, "player", None)
+    rel_dir = loop.out / "relations"
+    if player is None or not rel_dir.with_suffix(".json").exists():
+        return {}
+    try:
+        keys = {r.name: r.key_hash() for r in RelationSet.load(rel_dir)}
+    except Exception:                                    # noqa: BLE001  (no relations saved yet)
+        return {}
+    Z, L = {}, {}
+    for r in player.fit_records():
+        tr, t = r.get("trace"), r.get("primitive")
+        if not tr or not tr.get("L") or t not in keys or r.get("rel_keys", {}).get(t) != keys[t]:
+            continue
+        Z.setdefault(t, []).extend(tr["z"])
+        L.setdefault(t, []).extend(tr["L"])
+    n = QMAP["trace_max"]
+    return {t: (np.asarray(Z[t][-n:], float), np.asarray(L[t][-n:], float)) for t in Z}
+
+
 class MapExtension:
     """Sleep: refit the map on every schema's archive (warm-started); snapshot: qmap.npz with the epoch."""
 
@@ -484,8 +535,10 @@ class MapExtension:
         path = loop.out / "qmap.npz"
         if self.qmap is None:
             self.qmap = QMap(path if path.exists() else None)
-        data = {t: schema_data(ex.archive, ex.prim) for t, ex in loop.explorers.items()}
+        traces = execution_traces(loop)
+        data = {t: schema_data(ex.archive, ex.prim, traces.get(t)) for t, ex in loop.explorers.items()}
         info = self.qmap.fit(data)
+        info["trace_samples"] = {t: len(v[1]) for t, v in traces.items()}
         if info.get("fitted"):
             self.qmap.save(path)
         return {"map": info}

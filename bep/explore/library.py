@@ -33,6 +33,7 @@ def load_library(scene, cache: dict | None = None) -> tuple:
     ``cache``: primitives and fields kept from the previous load, reused while the files they are built from are
     unchanged (a worker reloading after one schema's exploration rebuilds only that schema's field)."""
     from .field import field_for
+    from .goal_quality import load_model
     scene = _one(scene)
     R = RelationSet.load(scene / "relations")
     lib, specs = {}, json.loads((scene / "primitives.json").read_text())
@@ -59,6 +60,7 @@ def load_library(scene, cache: dict | None = None) -> tuple:
             if cache is not None:
                 cache[pkey] = prim
         prim.roles = {tuple(k) for k in p["roles"]}
+        prim.persistence = load_model(folder, relation)     # the goal reward's weights (bep.explore.goal_quality)
         mt = folder / "metric.json"
         if mt.exists():                   # the distance learned during exploration (before the roadmap is built)
             prim.set_metric({int(m): w for m, w in json.loads(mt.read_text()).items()})

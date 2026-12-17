@@ -52,6 +52,7 @@ class WorldModel:
         self._next: dict = {}                     # (state, call) -> graph after a success (kept across decisions)
         self._expand: dict = {}                   # state -> {call: (p, s_ok, cost)} (this decision)
         self._offset: dict = {}
+        self.keep: frozenset = frozenset()        # the goal's instances: a call is priced with the risk of undoing them
 
     def begin(self, poses: dict) -> None:
         """A decision starts: the durations' geometric terms from the bodies' current poses, and fresh
@@ -91,6 +92,12 @@ class WorldModel:
                     continue
                 s2 = self.next_state(s, i)
                 if s2 != s:
+                    # the goal's instances achieved in s that the call should leave holding: each may still be
+                    # undone by it (its learned persistence, bep.play.effect.EffectModel.persistence)
+                    for inst in s & s2 & self.keep:
+                        p *= m.persistence(inst, self.keys[i][1], self.tgt[i], True)
+                    if p < min_p:
+                        continue
                     out[i] = (p, s2, (p * t_ok + (1 - p) * m.t_fail) / p)
         self._expand[s] = out
         return out
@@ -109,4 +116,6 @@ class WorldModel:
             seen[s2] = seen.get(s2, 0) + 1
             self._next.pop((s, i), None)
         m.learn(s, poses, x, self.tgt[i], ok, dur, weight=BRAIN["real_weight"])
+        m.learn_persistence(s, s2, x, self.tgt[i], ok, weight=BRAIN["real_weight"])
+        self._next = {k: v for k, v in self._next.items() if k[1] not in self.by_prim[t][0]}    # re-predicted
         return ok

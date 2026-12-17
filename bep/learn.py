@@ -41,7 +41,7 @@ from .world.relations import RelationSet
 
 SNAPSHOT = ("relations.json", "relations.npz", "relations_all.json", "relations_all.npz", "probes.npz",
             "primitives.json", "learning.json", "play.jsonl", "mind.jsonl", "dream_states.pkl", "qmap.npz",
-            "schemas.json", "heuristic.pkl")
+            "schemas.json", "heuristic.pkl", "goal_quality.json")
 
 
 def epoch_summary(info: dict, elapsed: float) -> str:
@@ -112,6 +112,7 @@ class Loop:
         from .babble.predictor import PredictorExtension
         from .brain.heuristic import HeuristicExtension
         from .brain.mind import DreamExtension
+        from .explore.goal_quality import GoalQualityExtension
         from .explore.qmap import MapExtension
         from .play.schemas import SchemaExtension
         from .workers import Pool
@@ -134,6 +135,7 @@ class Loop:
         # the event predictor (babble's competence)
         self.dream, self.map, self.schemas = DreamExtension(self.out), MapExtension(), SchemaExtension(self.out)
         self.heuristic, self.predictor = HeuristicExtension(), PredictorExtension()
+        self.goal_quality = GoalQualityExtension(self.out)     # measured and reported only (not used yet)
         state = self.out / "loop_state.pkl"
         if state.exists():                  # resume a run (next epochs after the saved ones)
             with open(state, "rb") as f:
@@ -196,7 +198,7 @@ class Loop:
         self._explorers()
         self._write_library()
         info = {"relations": [r.name for r in R], "schemas": [p["target"] for p in self.prims]}
-        for ext in (self.dream, self.map, self.schemas, self.heuristic, self.predictor):
+        for ext in (self.dream, self.goal_quality, self.map, self.schemas, self.heuristic, self.predictor):
             info.update(ext.sleep(self))
         self.player.compact()
         self.pool.restart()                  # memory: fresh workers each epoch (their caches are rebuilt anyway)

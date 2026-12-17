@@ -136,6 +136,7 @@ def attach(cost) -> None:
     """Give a PrimitiveCost its native specification (``cost.native_spec``)."""
     env, prim = cost.env, cost.prim
     G, w_open, scale = cost.goals if cost.goals is not None else (np.zeros((0, ZDIM)), 0.0, 1.0)
+    Gw = cost.goal_w if cost.goal_w is not None else np.ones(len(G))
     spec = {"off": np.array([VIEW_SLICES[f][0] for f in VIEW_FIELDS], np.int32), "view_dim": int(VIEW_DIM),
             "main": _pair(env, cost.x, cost.target), "hc_zero": bool(prim.kind == HC and not prim.x_is_part),
             **_relations(prim.R),
@@ -147,7 +148,8 @@ def attach(cost) -> None:
             "barrier_d": np.asarray(cost.barrier_d, np.int32), "barrier_w": float(EXEC["barrier_weight"]),
             "barrier_sigma": float(EXEC["barrier_sigma"]), "barrier_tau": float(EXEC["barrier_tau"]),
             "barrier_dt": float(cost.dt), "goal_reward": float(EXEC["goal_reward"]),
-            "goals": np.ascontiguousarray(G, float).ravel(), "goal_w_open": float(w_open),
-            "goal_scale": float(scale)}                    # exp(-d / scale)
+            "goals": np.ascontiguousarray(G, float).ravel(), "goal_w": np.ascontiguousarray(Gw, float),
+            "goal_w_open": float(w_open),
+            "goal_scale": float(scale)}                    # max over goals of goal_w x exp(-d / scale)
     _field(spec, cost.field)
     cost.native_spec = spec

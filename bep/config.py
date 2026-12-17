@@ -111,7 +111,7 @@ EXEC = dict(
     arm_drift=0.005,
     arm_substeps=2,
     arm_rollouts=128,
-    goal_reward=0.2,
+    goal_reward=0.05,
     keep_min=5,
 )
 
@@ -145,6 +145,8 @@ PLAY = dict(
     effect_merge_z=2.5,
     effect_merge_n=8.0,
     effect_backoff=2.0,
+    exclusive_min=20,
+    exclusive_max=0.02,
     min_move=0.2,
     min_per_prim=20,
     min_per_context=4,
@@ -157,12 +159,24 @@ MIND = dict(
     cap=1500,
     compose_tries=12,
     compose_settle_s=0.5,
+    compose_scenes=16,           # scenes each worker composes per sleep (starts, persistence labels)
     dream_states=2,
     dream_fail_share=0.5,
     dream_half_life=1.0,
     dream_alternatives=3,
     scenes_cap=200,
     max_age=3,
+)
+
+GOALQ = dict(
+    labels_cap=3000,
+    min_labels=40,
+    folds=5,
+    l2=1.0,
+    settle_s=0.5,
+    directions=3,
+    tilts=(0.15, 0.3, 0.45, 0.6),
+    pushes=(0.25, 0.5, 1.0, 1.5),
 )
 
 
@@ -238,6 +252,10 @@ QMAP = dict(
     holdout_max=0.4,
     max_samples=60000,
     support_q=0.005,
+    rel_c=0.5,                   # the labels' weight 1 / (L + rel_c) (s), normalised: accuracy where the goal is near
+    trace_s=1.0, trace_every=5,  # executed calls: their states of the last trace_s before the goal held, every
+    trace_w=1.0,                 # trace_every control steps, as upper bounds Phi <= time left (weight trace_w)
+    trace_max=20000,             # the latest trace samples per schema
 )
 
 SCHEMA = dict(
@@ -254,6 +272,7 @@ BRAIN = dict(
     real_prior=2.0,
     real_weight=5.0,
     max_states=20000,
+    h_stop=0.5,
     goal_weight_s=40.0,
     min_p=0.05,
     h_expectile=0.3,

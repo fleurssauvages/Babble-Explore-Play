@@ -280,19 +280,20 @@ struct Spec {
                                                // and a pair coming into contact (pmax) are in its units
   double rest_speed;                           // the goal is rewarded where what the hand leaves alone is at rest
   std::vector<double> goals;                   // validated goal instances (n x ZD; costs.robust_goals): the reward of
-  double goal_w_open, goal_scale;              // a step is exp(-d / goal_scale), d to the nearest (none: 1)
+  std::vector<double> goal_w;                  // a step is the largest over them of goal_w x exp(-d / goal_scale)
+  double goal_w_open, goal_scale;              // (goal_w: learned persistence, goal_quality; none: 1)
 
   double goal_weight(const double* z) const {
     const size_t n = goals.size() / ZD;
     if (!n) return 1.0;
-    double best = INFINITY;
+    double best = 0.0;
     for (size_t i = 0; i < n; ++i) {
       const double* g = goals.data() + i * ZD;
       double d = goal_w_open * std::fabs(z[11] - g[11]);
       for (int j : goal_slice) d += std::fabs(z[j] - g[j]);
-      best = std::min(best, d);
+      best = std::max(best, goal_w[i] * std::exp(-d / goal_scale));
     }
-    return std::exp(-best / goal_scale);
+    return best;
   }
 
   double at(const double* v, F f, int i = 0) const { return v[off[f] + i]; }
@@ -683,6 +684,7 @@ class Fused {
     s.goal_reward = d["goal_reward"].cast<double>();
     s.rest_speed = d["rest_speed"].cast<double>();
     s.goals = vec(d["goals"].cast<Arr>());
+    s.goal_w = vec(d["goal_w"].cast<Arr>());
     s.goal_w_open = d["goal_w_open"].cast<double>(); s.goal_scale = d["goal_scale"].cast<double>();
     spec_ = std::move(s);
   }

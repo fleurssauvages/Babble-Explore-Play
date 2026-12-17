@@ -225,6 +225,8 @@ def call_and_record(env, R, lib, call, g0, p0, view0) -> tuple:
            "relations": sorted(r.name for r in R), "rel_keys": {r.name: r.key_hash() for r in R},
            "flags0": [int(v) for v in flags(view0)],
            "state0": np.round(state0, 6).tolist(), "ctrl0": np.round(ctrl0, 4).tolist()}   # (dreams replay from here)
+    if ok and out.get("trace"):                     # the states before the goal held, with the time left (the map's)
+        rec["trace"] = out["trace"]
     start = {"primitive": t, "ok": ok, "view": view0, "ctrl": ctrl0, "state": state0, "pair": prim.role_pair(env, x, target),
              "flags0": rec["flags0"], "before": rec["before"], "x": x, "target": rec["target"]}
     return rec, start, g1, p1

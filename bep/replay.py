@@ -150,8 +150,15 @@ def replay(path, *, speed: float = 1.0, loop: bool = False, show_ui: bool = Fals
     try:
         open_ = True
         while open_:
-            wall0, sim0 = time.perf_counter(), float(rel[first])
-            for i in range(first, last + 1):
+            # each refresh shows the frame of the elapsed (scaled) time: frames the viewer has no time to draw are
+            # skipped (recordings hold one frame per control step, faster than the screen refreshes)
+            wall0, sim0, i = time.perf_counter(), float(rel[first]), first
+            _set_state(env, rec, first)                # (a loop restarts from the first frame)
+            if not _sync(viewer):
+                break
+            while i < last:
+                i = max(i + 1, min(last, int(np.searchsorted(rel, sim0 + (time.perf_counter() - wall0) * speed,
+                                                             side="right")) - 1))
                 wait = wall0 + (float(rel[i]) - sim0) / speed - time.perf_counter()
                 if wait > 0 and not _wait(viewer, wait):
                     open_ = False

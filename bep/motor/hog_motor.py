@@ -277,6 +277,59 @@ def _hand_ctl(env):
     return ctl
 
 
+# ------------------------------------------------------------------ what a call leaves for the cognitive map
+class CallTrace:
+    """A call's last QMAP['trace_s'] seconds of states outside the goal mode (every QMAP['trace_every'] control
+    steps), labelled once the goal holds with the time left until it first held: upper bounds on the time-to-goal
+    along a real execution, which the map's refit uses where the explored graphs are thin (bep.explore.qmap)."""
+
+    def __init__(self, dt: float):
+        from collections import deque
+        from ..config import QMAP
+        self.dt, self.every = dt, max(1, int(QMAP["trace_every"]))
+        self.buf = deque(maxlen=max(1, int(round(QMAP["trace_s"] / (dt * self.every)))))
+
+    def add(self, k: int, z, in_goal: bool) -> None:
+        if k % self.every == 0 and not in_goal:
+            self.buf.append((k, np.round(np.asarray(z, float), 3)))
+
+    def labelled(self, k_goal: int) -> dict:
+        """{"z": [[...]], "L": [...]}: the states before step ``k_goal`` (the goal's first step of its final hold)."""
+        rows = [(z, (k_goal - k) * self.dt) for k, z in self.buf if k < k_goal]
+        return {"z": [z.tolist() for z, _ in rows], "L": [round(float(t), 3) for _, t in rows]}
+
+
+# ------------------------------------------------------------------ diagnostics: a per-step log of the executor
+import os as _os
+_STEP_LOG = _os.environ.get("BEP_EXEC_LOG")           # a JSONL path: one line per control step (off by default)
+
+
+def _log_step(env, cost, prim, x, target, k, view, rel, mode, phi, hold, aim) -> None:
+    """One control step's cost terms: mode, Phi as used and the map's network value before the goal mode's zero,
+    the goal reward's share (nearest validated goal instance), the goal test, rest, the hand's position."""
+    import json
+    from ..world.objects import at_rest
+    from .costs import goal_distance
+    z = rel["z"]
+    f = cost.field
+    net = float(f.raw_value(z, -1)) if hasattr(f, "raw_value") else None
+    share = dmin = None
+    if cost.goals is not None:
+        G, w_open, scale = cost.goals[:3]
+        d = goal_distance(prim, np.asarray(z)[None], G, w_open)
+        dmin = float(d.min())
+        share = float((cost.goal_w * np.exp(-d / scale)).max())
+    hand = env.data.xpos[env.model.body("hand").id] if "hand" in [env.model.body(i).name for i in range(env.model.nbody)] else None
+    row = dict(call=f"{prim.name}({x},{target if isinstance(target, str) else 'spot'})", t=round(k * CONTROL_DT, 3),
+               mode=int(mode), goal_mode=int(prim.goal_mode), is_goal=bool(prim.is_goal(rel)),
+               rest=bool(at_rest(view, in_hand=True)), hold=int(hold), phi=phi, phi_net=net, goal_d=dmin,
+               goal_share=share, waypoint=aim is not None, held=bool(rel.get("held", False)),
+               hand=None if hand is None else [round(float(v), 4) for v in hand],
+               grip=float(env.data.ctrl[env.gi]))
+    with open(_STEP_LOG, "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+
+
 def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = EXEC["timeout_s"],
                       on_step=None, stop=None, ctl=None) -> dict:
     """A call (primitive, X, target) planned by Spike-MPPI with the primitive's cost (bep.motor.costs.PrimitiveCost:
@@ -306,10 +359,12 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
     macro = None                                      # a forward edge's command being replayed (floating hand)
     nav = field.roadmap
     hop_s = EXEC["hop_stall"] * (nav.edge_s + 0.5)
+    trace = CallTrace(dt)
     for k in range(int(round(timeout / dt))):
         sensors = env.sensors()
         view, rel = cost.now(sensors)
         mode = int(rel["mode"])
+        trace.add(k, rel["z"], mode == prim.goal_mode)
         held = prim.kind == CC and holding(rel) and mode != prim.goal_mode   # X's place matters, the grasp
                                                                               # is kept: not compared
         if aim is not None:                                   # recovering: follow the graph's edges
@@ -335,10 +390,12 @@ def run_primitive_hog(env, R, prim, field, x: str, target, *, timeout: float = E
         if cost.done(sensors):                                # the goal holds and stays
             hold += 1
             if hold * dt >= EXEC["hold_s"]:
-                return {"result": "done", "time": k * dt}
+                return {"result": "done", "time": k * dt, "trace": trace.labelled(k - hold + 1)}
         else:
             hold = 0
         phi = float(cost.phi(rel["z"], mode))
+        if _STEP_LOG:
+            _log_step(env, cost, prim, x, target, k, view, rel, mode, phi, hold, aim)
         if hold or phi < best * (1.0 - EXEC["stall_rel"]):
             best, since = min(best, phi), 0
         else:
@@ -398,15 +455,17 @@ def run_primitive_hop(env, R, prim, field, x: str, target, *, timeout: float = E
     joining = False
     t_hop, hold = 0.0, 0
     hop_limit = EXEC["hop_stall"] * (nav.edge_s + 0.5) + HOG["grip_s"]
+    trace = CallTrace(dt)
     for k in range(int(round(timeout / dt))):
         view = view_fn()
         rel = prim.rel(env, view, VIEW_S)
         z, m = rel["z"], int(rel["mode"])
+        trace.add(k, z, m == prim.goal_mode)
         held = prim.kind == CC and holding(rel, view) and m != prim.goal_mode    # (as run_primitive_hog)
         if prim.is_goal(rel) and at_rest(view, in_hand=True):            # the goal holds and stays (nothing still falling)
             hold += 1
             if hold * dt >= EXEC["hold_s"]:
-                return {"result": "done", "time": k * dt}
+                return {"result": "done", "time": k * dt, "trace": trace.labelled(k - hold + 1)}
         else:
             hold = 0
         if cur is not None:                                  # progress: a node of lower cost-to-go within eps

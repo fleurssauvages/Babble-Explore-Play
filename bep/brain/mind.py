@@ -13,7 +13,8 @@ calls only.
     making that relation, from the same start (its context read again for that primitive);
   * consolidation: the records join the models' fits at this sleep (the dream is the first sleep extension: the
     map and bep.play.schemas run after it).
-* Recombination: the relation instances of the remembered states give relative poses, and bodies of a random
+* Recombination: the relation instances of the remembered states, and the goal relation's instances in the
+  object-object schemas' archive goal nodes, give relative poses, and bodies of a random
   layout are put in relation with each other at those poses.  A support is never moved once something rests on
   it, so the instances compose into stacks and rows.  A scene is kept only if, after settling, every composed
   instance holds with every body at rest.
@@ -70,8 +71,15 @@ def _at_rest(env) -> bool:
     return True
 
 
-def compose(env, R, rng, poses: dict) -> dict | None:
-    """A composed scene in ``env`` (see the module docstring): {"state", "ctrl", "instances"}, or None."""
+def compose(env, R, rng, poses: dict, lib: dict | None = None, labels: list | None = None,
+            prng=None) -> dict | None:
+    """A composed scene in ``env`` (see the module docstring): {"state", "ctrl", "instances"}, or None.
+
+    ``labels``: every composed instance whose relation is a schema of ``lib`` is appended, kept scene or not:
+    {"q", "pair", "z" (the instance as placed, before settling), "load" (bodies placed on X, transitively),
+    "held" (it still holds after settling), "trials" ([tilt, push, held] under graded perturbations of the settled
+    scene, _perturb, drawn from ``prng``)}: the persistence of a relation's instances under the agent's own
+    compositions (bep.explore.goal_quality; nothing is changed in which scenes are kept)."""
     import mujoco
     from ..world.objects import apply_layout
     from ..world.scenes import random_layout
@@ -112,11 +120,68 @@ def compose(env, R, rng, poses: dict) -> dict | None:
         mujoco.mj_forward(env.model, env.data)
         if env.bad_penetration():
             continue
+        placed = []
+        if labels is not None and lib:
+            sens = env.sensors()
+            for q, u, v in made:
+                if q in lib:
+                    load = sum(1 for w in support if _rests_on(support, w, u))
+                    placed.append({"q": q, "pair": [env.kinds[u], env.kinds[v]], "inst": (q, u, v), "load": load,
+                                   "z": np.asarray(lib[q][0].rel(env, sens, x=u, target=v)["z"], float).tolist()})
         mujoco.mj_step(env.model, env.data, nstep=max(1, int(MIND["compose_settle_s"] / env.model.opt.timestep)))
         held = set(as_tuples(relation_graph(env, R)))
+        if placed:
+            insts = [lab["inst"] for lab in placed]
+            trials = _perturb(env, R, insts, sorted({b for _, u, v in made for b in (u, v)}),
+                              prng if prng is not None else rng) \
+                if any(i in held for i in insts) else {i: [] for i in insts}
+            for lab in placed:
+                i = lab.pop("inst")
+                labels.append(dict(lab, held=i in held, trials=trials[i]))
         if all(i in held for i in made) and _at_rest(env):
             return {"state": env.get_state(), "ctrl": env.data.ctrl.copy(), "instances": [list(i) for i in made]}
     return None
+
+
+def _perturb(env, R, insts: list, bodies: list, rng) -> dict:
+    """Which of the composed instances ``insts`` hold after graded perturbations of the settled scene: the scene
+    settles again under gravity tilted by each of GOALQ['tilts'] (radians), and after a horizontal kick of each of
+    GOALQ['pushes'] (m/s) to one of the composed ``bodies`` (as a hand or a body brushing the structure), each in
+    GOALQ['directions'] random directions.  {instance: [[tilt, push, held], ...]}; the scene is restored."""
+    import mujoco
+    from ..config import GOALQ
+    state, ctrl = env.get_state(), env.data.ctrl.copy()
+    g0 = env.model.opt.gravity.copy()
+    n = max(1, int(GOALQ["settle_s"] / env.model.opt.timestep))
+    out = {i: [] for i in insts}
+    grid = [(t, 0.0) for t in GOALQ["tilts"]] + [(0.0, v) for v in GOALQ["pushes"]]
+    try:
+        for tilt, push in grid:
+            for _ in range(GOALQ["directions"]):
+                a = float(rng.uniform(0.0, 2 * np.pi))
+                _restore(env, state, ctrl)
+                env.model.opt.gravity[:] = np.linalg.norm(g0) * np.array(
+                    [np.sin(tilt) * np.cos(a), np.sin(tilt) * np.sin(a), -np.cos(tilt)])
+                if push:
+                    d = env.cube_dadr[bodies[int(rng.integers(len(bodies)))]]
+                    env.data.qvel[d:d + 2] += push * np.array([np.cos(a), np.sin(a)])
+                mujoco.mj_step(env.model, env.data, nstep=n)
+                held = set(as_tuples(relation_graph(env, R)))
+                for i in insts:
+                    out[i].append([float(tilt), float(push), i in held])
+    finally:
+        env.model.opt.gravity[:] = g0
+        _restore(env, state, ctrl)
+    return out
+
+
+def _rests_on(support: dict, w, u) -> bool:
+    """Whether w rests on u, directly or through other bodies (``support``: body -> what it was placed on)."""
+    while w in support:
+        w = support[w]
+        if w == u:
+            return True
+    return False
 
 
 def _restore(env, state, ctrl) -> None:
@@ -209,18 +274,33 @@ def dream_state(task: dict) -> dict:
     return out
 
 
+def goal_poses_task(task: dict) -> dict:
+    """The relative poses of a schema's goal relation in its archive's goal nodes (exploration's validated goal
+    instances): recombination places bodies at the offsets the executor is rewarded for, not only at those play
+    met, so the persistence labels (bep.explore.goal_quality) cover the goals they weight."""
+    from ..play.play import _library
+    env, R, _, _ = _library(task["run"], task["version"], task["scene"])
+    out: dict = {}
+    for q, state, ctrl in task["nodes"]:
+        _restore(env, state, ctrl)
+        for k, pXY, yaw in memory_poses(env, R).get(q, []):
+            out.setdefault(q, []).append([list(k), np.asarray(pXY).tolist(), float(yaw)])
+    return out
+
+
 def compose_task(task: dict) -> dict:
     """Compose scenes from remembered relative poses (a dream's recombination)."""
     from ..play.play import _library
     env, R, lib, _ = _library(task["run"], task["version"], task["scene"])
     rng = np.random.default_rng(task["seed"])
+    prng = np.random.default_rng([task["seed"], 1])           # the perturbations' own stream
     poses = {q: [(tuple(k), np.asarray(p, float), float(y)) for k, p, y in lst] for q, lst in task["poses"].items()}
-    out = []
+    out, labels = [], []
     for _ in range(task["n"]):
-        sc = compose(env, R, rng, poses)
+        sc = compose(env, R, rng, poses, lib=lib, labels=labels, prng=prng)
         if sc is not None:
             out.append({"state": sc["state"].tolist(), "ctrl": sc["ctrl"].tolist(), "instances": sc["instances"]})
-    return {"scenes": out}
+    return {"scenes": out, "labels": labels}
 
 
 def load_dream_states(path: Path) -> dict[str, list]:
@@ -246,6 +326,7 @@ class DreamExtension:
         # the dream's states ({"state", "ctrl"}) by kind, the latest scenes_cap of each: one kind cannot crowd out
         # the others (a sleep ends many more calls than it composes scenes)
         self.kinds = load_dream_states(self.path)
+        self.labels: list = []                  # this sleep's composed instances and whether they held
 
     @property
     def states(self) -> list:
@@ -287,9 +368,26 @@ class DreamExtension:
         got += draw([i for i in fails if i not in got], n - len(got))      # too few successes: more failures
         return [cands[i] for i in got]
 
+    @staticmethod
+    def _goal_nodes(loop) -> list:
+        """(relation, state, ctrl) of every goal node in the archives of the object-object schemas."""
+        from ..explore.archive import Archive
+        from ..world.relations import CC
+        nodes = []
+        for p in loop.library():
+            t = p["target"]
+            ex = loop.explorers.get(t)
+            if ex is None or ex.prim.kind != CC:
+                continue
+            for nd in Archive.load(loop.out / f"prim_{t}" / "archive.npz").nodes:
+                if nd.goal:
+                    nodes.append((t, np.asarray(nd.state, float).tolist(), np.asarray(nd.ctrl, float).tolist()))
+        return nodes
+
     def sleep(self, loop) -> dict:
         from ..config import task_seed
         from ..play.play import library_version
+        self.labels = []
         if not loop.library():
             return {}
         epoch = loop.epoch
@@ -312,12 +410,20 @@ class DreamExtension:
         for o in outs:
             for q, lst in o["poses"].items():
                 poses.setdefault(q, []).extend([list(k), np.asarray(p).tolist(), float(y)] for k, p, y in lst)
+        # ... and the goal relation's poses in each object-object schema's archive goal nodes
+        nodes = self._goal_nodes(loop)
+        if nodes:
+            chunks = [nodes[k::loop.pool.n] for k in range(loop.pool.n)]
+            for o in loop.pool.map("bep.brain.mind:goal_poses_task", [dict(base, nodes=c) for c in chunks if c]):
+                for q, lst in o.items():
+                    poses.setdefault(q, []).extend(lst)
         scenes = []
         if poses:
             got = loop.pool.map("bep.brain.mind:compose_task",
-                                [dict(base, poses=poses, n=2, seed=task_seed(loop.seed + 19, epoch * 1000 + k))
+                                [dict(base, poses=poses, n=MIND["compose_scenes"], seed=task_seed(loop.seed + 19, epoch * 1000 + k))
                                  for k in range(loop.pool.n)])
             scenes = [{"state": s["state"], "ctrl": s["ctrl"]} for g in got for s in g["scenes"]]
+            self.labels = [lab for g in got for lab in g["labels"]]      # read by bep.explore.goal_quality
         # the dream's states: the starts it replayed, where its calls ended, its composed scenes
         ends = [e for o in outs for e in o["ends"]]
         replayed = [{"state": np.asarray(r["state0"], float), "ctrl": np.asarray(r["ctrl0"], float)} for r in pick]

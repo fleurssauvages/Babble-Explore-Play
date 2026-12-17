@@ -274,7 +274,39 @@ class EffectModel:
             for level, key in enumerate(self._contexts(before, r["x"], tgt)):
                 tab[(bool(r["success"]), level, key)][sig] += w
         self.outcomes = {k: dict(v) for k, v in tab.items()}
+        self.exclusive = exclusive_pairs([{tuple(i) for i in r[k]} for r in recs for k in ("before", "after")],
+                                         self.classes)
+        self.persist = {}                      # a plain dict: the models are pickled (play.write_models)
+        for r in recs:
+            self._count_persistence({tuple(i) for i in r["before"]}, {tuple(i) for i in r["after"]}, r["x"],
+                                    r["target"], bool(r["success"]), float(r.get("weight", 1.0)), r.get("relations"))
         return self
+
+    # ---------------------------------------------------------------- persistence (the frame, learned)
+    def _count_persistence(self, before: set, after: set, x, t, ok: bool, w: float, known=None) -> None:
+        """Whether each instance holding before the call still holds after it, by its relation's effect class and
+        its bodies' roles, given the call's outcome kind: (ok, class, role u, role v) -> [weight held, weight]."""
+        for (q, u, v) in before:
+            if known is not None and q not in known:
+                continue
+            key = (self.classes.get(q, q), role(u, x, t), role(v, x, t))
+            for k in ((ok,) + key, ("any",) + key):
+                self.persist.setdefault(k, np.zeros(2))[:] += (w * ((q, u, v) in after), w)
+
+    def learn_persistence(self, rels, rels2, x, t, ok: bool, weight: float = 1.0) -> None:
+        """One real call's persistence evidence (bep.brain.model.WorldModel.observe)."""
+        self._count_persistence({tuple(i) for i in rels}, {tuple(i) for i in rels2}, x, t, bool(ok), weight)
+
+    def persistence(self, inst, x, t, ok: bool) -> float:
+        """P(an instance holding before the call still holds after it): the rate for its class and roles given the
+        outcome kind, backed off (PLAY['effect_backoff']) to any outcome, then to the frame's default (it holds)."""
+        q, u, v = inst
+        key = (self.classes.get(q, q), role(u, x, t), role(v, x, t))
+        a, p = PLAY["effect_backoff"], 1.0
+        for k in (("any",) + key, (bool(ok),) + key):
+            kept, n = getattr(self, "persist", {}).get(k, (0.0, 0.0))
+            p = (kept + a * p) / (n + a)
+        return p
 
     # ---------------------------------------------------------------- outcomes (lifted operators)
     @staticmethod
@@ -487,8 +519,9 @@ class EffectModel:
         return np.clip(((F - d.mu[:n]) / d.sd[:n]) @ d.w[:n] + offset, *self.t_range)
 
     def most_likely(self, rels, x, t, ok: bool) -> frozenset:
-        """The most likely relation graph after the call, given its outcome kind (outcome_dist, applied).  The
-        outcome depends on the instances of X, T and the hand only (in roles): it is memoised on those."""
+        """The most likely relation graph after the call, given its outcome kind (outcome_dist, applied), without
+        the instances unlikely to persist through it (persistence).  The outcome depends on the instances of X, T
+        and the hand only (in roles): it is memoised on those."""
         kind = 0 if t is None else 1 if isinstance(t, str) and t != "spot" else 2      # no target, a body, a spot
         near = {x, HAND, (x, t, TABLE)[kind]}
         core = frozenset(self._lift(i, x, t) for i in rels if i[1] in near or i[2] in near)
@@ -496,7 +529,60 @@ class EffectModel:
         change = self._likely.get(key)
         if change is None:
             change = self._likely[key] = self.outcome_dist(rels, x, t, ok)[0][1]
-        return self.apply(rels, change, x, t)
+        out = self.apply(rels, change, x, t)
+        # the frame: an instance the change leaves alone stays only if such instances persist through the call
+        # (e.g. a body resting on X when X is grasped)
+        drop = {i for i in map(tuple, rels) if i in out and self.persistence(i, x, t, ok) < 0.5}
+        # an instance the call made replaces the old ones never seen together with such an instance (exclusive)
+        made = out - frozenset(map(tuple, rels))
+        drop |= {i for i in out - made for j in made if self.excludes(i, j)}
+        return out - drop if drop else out
+
+    def excludes(self, a, b) -> bool:
+        """Whether instances a and b were never seen holding together while sharing a body in the same slot
+        (exclusive_pairs), e.g. one body resting on two others."""
+        ex = getattr(self, "exclusive", None)
+        if not ex:
+            return False
+        c = self.classes.get
+        return ((a[1] == b[1] and a[2] != b[2] and (c(a[0], a[0]), c(b[0], b[0]), "subject") in ex) or
+                (a[2] == b[2] and a[1] != b[1] and (c(a[0], a[0]), c(b[0], b[0]), "object") in ex))
+
+
+def exclusive_pairs(graphs: list, classes: dict) -> set:
+    """Pairs of relation classes whose instances are never seen together sharing a body in the same slot (one
+    body the subject of both with different objects, or the object of both with different subjects), though each
+    is seen often: {(class a, class b, "subject" | "object")}.  Learned from the relation graphs of the records:
+    a body has both in fewer than PLAY['exclusive_max'] of the bodies (over the graphs) that have the rarer of the
+    two in that slot, with at least PLAY['exclusive_min'] such bodies."""
+    seen = defaultdict(float)                  # (class, slot) -> bodies (over the graphs) with an instance there
+    both = defaultdict(float)                  # (class a, class b, slot) -> bodies with both
+    for g in graphs:
+        slots = defaultdict(list)              # (body, slot) -> [(class, other body)]
+        for (q, u, v) in g:
+            if v:
+                slots[(u, "subject")].append((classes.get(q, q), v))
+                slots[(v, "object")].append((classes.get(q, q), u))
+        for (_, slot), lst in slots.items():
+            has, pairs = set(), set()
+            for (a, o) in lst:
+                has.add((a, slot))
+                for (b, o2) in lst:
+                    if o2 != o:
+                        pairs.add((a, b, slot))
+            for k in has:
+                seen[k] += 1
+            for k in pairs:
+                both[k] += 1
+    out = set()
+    names = {a for a, _ in seen}
+    for slot in ("subject", "object"):
+        for a in names:
+            for b in names:
+                n = min(seen.get((a, slot), 0.0), seen.get((b, slot), 0.0))
+                if n >= PLAY["exclusive_min"] and both.get((a, b, slot), 0.0) < PLAY["exclusive_max"] * n:
+                    out.add((a, b, slot))
+    return out
 
 
 def record_shapes(r) -> dict:

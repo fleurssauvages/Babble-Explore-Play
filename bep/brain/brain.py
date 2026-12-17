@@ -27,6 +27,7 @@ class Brain:
         """heuristic: the learned literal costs (bep.brain.heuristic.LiteralCost); regression: the schemas as
         lifted operators (bep.brain.regression.Regression)."""
         self.model = WorldModel(models, actions, homes)
+        self.model.keep = frozenset(tuple(i) for i in goal.require)
         self.goal, self.heuristic, self.regression = goal, heuristic, regression
         self.ops = [regression.ground(k) for k in self.model.keys]
         self.bodies = [{x, tt} if tt not in (None, "spot") else {x} for _, x, tt in self.model.keys]
@@ -47,9 +48,10 @@ class Brain:
         (best first on cost so far plus h) and a backward step (goal regression through the schemas' lifted
         operators, bep.brain.regression).  A forward state that satisfies a backward subgoal is a meeting point: the
         subgoal's calls are replayed from it with the effect models; a plan that reaches the goal that way (or
-        through a forward state that satisfies the goal) is priced forward.  The search goes on until no forward
-        state left can lead to a cheaper plan (its cost so far plus h is no lower than the best plan's cost) or the
-        state budget is spent.
+        through a forward state that satisfies the goal) is priced forward.  The search goes on until no open forward
+        state can lead to a cheaper plan (its cost so far plus BRAIN['h_stop'] times h is no lower than the best plan's
+        cost: the learned h orders the search but is no bound, it may overestimate where learning rarely went) or
+        the state budget is spent.
 
         A call that is not ``covered`` now (no validated experience from the current state,
         bep.brain.solve.covered_calls) is not available in a planned state where its subject and target are as now
@@ -81,6 +83,9 @@ class Brain:
 
         g, back = {s0: 0.0}, {s0: None}
         fheap, n = [(self.h(s0), 0, 0.0, s0)], 1
+        w = BRAIN["h_stop"]
+        gheap, closed = [(w * self.h(s0), 0.0, 0, s0)], set()   # open states by cost so far + h_stop x h: the
+        #                                                         stopping test (the learned h orders the search)
         G0 = self.G0
         checks, calls = [self.goal_check], {G0: ()}
         bheap = [(B.mean_cost * self.goal_check.unmet(s0, view(s0)), 0, 0.0, G0)]
@@ -121,10 +126,14 @@ class Brain:
         while (fheap or bheap) and nf + nb < limit:
             while fheap and fheap[0][2] != g[fheap[0][3]]:
                 heapq.heappop(fheap)                      # superseded entries
-            if found is not None and (not fheap or fheap[0][0] >= found[0]):
-                break                                     # no forward state left can lead to a cheaper plan
+            while gheap and (gheap[0][3] in closed or gheap[0][1] != g[gheap[0][3]]):
+                heapq.heappop(gheap)
+            if found is not None and (not gheap or gheap[0][0] >= found[0]):
+                break                                     # no open forward state can lead to a cheaper plan (cost so
+                #                                           far + a share of h: the learned h is no bound)
             if fheap:                                     # ---- one forward step
                 _, _, c, s = heapq.heappop(fheap)
+                closed.add(s)
                 nf += 1
                 if self.goal_check.holds(s, view(s)):
                     better((c, path_to(s)))
@@ -143,6 +152,8 @@ class Brain:
                         if c2 < g.get(s2, np.inf):
                             g[s2], back[s2] = c2, (i, s)
                             heapq.heappush(fheap, (c2 + self.h(s2), n, c2, s2))
+                            heapq.heappush(gheap, (c2 + w * self.h(s2), c2, n, s2))
+                            closed.discard(s2)
                             n += 1
             if bheap:                                     # ---- one backward step
                 _, _, c, G = heapq.heappop(bheap)
