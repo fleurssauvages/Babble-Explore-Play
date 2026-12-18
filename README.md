@@ -1,4 +1,4 @@
-# Babble, Explore, Play: Learning Manipulation From Scratch in Minutes
+# Babble, Explore, Play: Learning Manipulation Skills in Minutes
 
 A Franka Panda learns manipulation skills in a known physics simulator (MuJoCo), which it uses as its model of the
 world: to explore from saved states and to roll out motions before executing them. What it is not given is what to
