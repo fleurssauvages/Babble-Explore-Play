@@ -1,8 +1,15 @@
-# Babble, Explore, Play: Self-Discovered Manipulation for Zero-Shot Transfer
+# Babble, Explore, Play: Learning Manipulation From Scratch in Minutes
 
-A Franka Panda learns manipulation primitives from random probes, then composes them in scenes
-with more bodies. Learning runs on a **floating hand** (the gripper without the arm), within the arm's
-reachability map. **Spike-MPPI** ([paper](https://arxiv.org/abs/2609.28325) ·
+A Franka Panda learns manipulation skills in a known physics simulator (MuJoCo), which it uses as its model of the
+world: to explore from saved states and to roll out motions before executing them. What it is not given is what to
+do with it: no relations, skills or rewards are hand-designed, and no task is seen while learning. It babbles,
+discovers the relations its moves make (a cube held, a cube on another), learns to make each one, and plays by
+chaining them. About **3 minutes** of learning (three epochs of 30 s of activity, each followed by sleep) are enough
+to solve tasks it never saw, zero-shot: a four-cube tower in 10 of 16 seeds, reversing a tower in 7 of 16
+([Results](#results)).
+
+Learning runs on a **floating hand** (the gripper without the arm), within the arm's reachability map.
+**Spike-MPPI** ([paper](https://arxiv.org/abs/2609.28325) ·
 [code](https://github.com/fleurssauvages/Spike-MPPI-Manipulation/tree/master)) is used only to execute
 tasks, on the floating hand or on the full arm.
 
@@ -12,6 +19,7 @@ tasks, on the floating hand or on the full arm.
   <a href="#explore">Explore</a> ·
   <a href="#play">Play</a> ·
   <a href="#motor-control">Motor control</a> ·
+  <a href="#results">Results</a> ·
   <a href="#run">Run</a> ·
   <a href="#layout">Layout</a> ·
   <a href="#install">Install</a> ·
