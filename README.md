@@ -194,9 +194,9 @@ Tasks are solved zero-shot with the learning of `runs/seed0` after 3 epochs (`ep
 </p>
 
 <p align="center">
-  <img src="assets/readme/restack_seed0.gif" alt="restack, seed 0" width="480">
-  <img src="assets/readme/restack_seed1.gif" alt="restack, seed 1" width="480"><br>
-  <sub><i>Figure 13. Reversing a tower (A on top, then D on top) after 3 epochs of learning, in real time: seed 0 (21.4 s) and seed 1 (24.0 s).</i></sub>
+  <img src="assets/readme/restack_seed6.gif" alt="restack, seed 6" width="480">
+  <img src="assets/readme/restack_seed5.gif" alt="restack, seed 5" width="480"><br>
+  <sub><i>Figure 13. Reversing a tower (A on top, then D on top) after 3 epochs of learning, in real time: seed 6 (27.9 s) and seed 5 (33.8 s).</i></sub>
 </p>
 
 <p align="center">
