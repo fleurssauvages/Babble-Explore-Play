@@ -1,4 +1,4 @@
-mujoco==3.3.*          # physics (the native backend links the libmujoco shipped with this package)
+mujoco==4.2.*          # physics (the native backend links the libmujoco shipped with this package)
 numpy>=1.26
 scipy>=1.11
 pybind11>=2.12         # fused native rollouts (bep/motor/native, built automatically on first use)

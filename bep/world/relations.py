@@ -166,6 +166,7 @@ def sc_features(sens: np.ndarray, S, role: str = "A") -> dict:
 
 # --------------------------------------------------------------- contact faces
 FACE_NONE, FACE_ANY = -1, -2                   # no contact; a pattern entry that accepts anything
+FACE_NEVER = 6                                 # a pattern entry no face matches (RelationSet.absorb)
 FACE_NAMES = ("+x", "-x", "+y", "-y", "+z", "-z")
 _ID = np.arange(6)
 _R90 = np.array([2, 3, 1, 0, 4, 5])            # a quarter turn about the body's vertical axis: +x -> +y -> -x -> -y
@@ -522,6 +523,59 @@ class RelationSet:
 
     def bit(self, name: str) -> int:
         return 1 << self.bit_names().index(name)
+
+    # ------------------------------------------------------------- inclusion (tasks only)
+    def refinements(self, name: str) -> list[Relation]:
+        """The relations that refine ``name``: of its kind, with its flags, the same faces except one or more parts
+        that touch where it requires them not to (it says none, they a face): holding one, the hand or X makes
+        the parent's contacts and more (e.g. a grasp with the palm on top refines the grasp with the palm free).
+        Faces are compared as learned (absorb's changes aside), in their stored canonical form (canonical_faces)."""
+        p = self.get(name)
+        if p.kind == SC:
+            return []
+        pf, pfl = self._learned(p)
+        out = []
+        for r in self.relations:
+            faces, flags = self._learned(r)
+            if r.name == name or r.kind != p.kind or flags != pfl or len(faces) != len(pf):
+                continue
+            extra = [a >= 0 and b == FACE_NONE for a, b in zip(faces, pf)]
+            if any(extra) and all(e or a == b or b == FACE_ANY for e, a, b in zip(extra, faces, pf)):
+                out.append(r)
+        return out
+
+    def _learned(self, r: Relation) -> tuple:
+        """(faces, flags) of r as learned, whatever absorb changed."""
+        return getattr(self, "_orig", {}).get(r.name, (r.faces, r.flags))
+
+    def absorb(self, parents) -> list[str]:
+        """Read every refinement of the ``parents`` as its parent (in place, until the next call; absorb(()) restores
+        the learned patterns): a parent's parts that its refinements touch become "any" (the extra contact is
+        ignored: it holds, and its residual is read, wherever its own contacts are made), and the refinements never
+        hold (their states are the parent's: one mode, one graph instance).  Only bep.brain.solve uses it, within
+        one task episode (EXEC['inclusion']); the relation set the primitives share is the one changed, so the
+        executor, the native rollout cost (built per call from these patterns), coverage and the graph agree.
+        Returns the parents that have refinements."""
+        for nm, (faces, flags) in getattr(self, "_orig", {}).items():
+            r = self.get(nm)
+            r.faces, r.flags = faces, flags
+        self._orig = {}
+        plan = {nm: self.refinements(nm) for nm in sorted(set(parents))}      # (read on the learned patterns)
+        done = []
+        for nm, refs in plan.items():
+            if not refs:
+                continue
+            p = self.get(nm)
+            self._orig.setdefault(nm, (p.faces, dict(p.flags)))
+            pf = self._orig[nm][0]
+            touched = {j for r in refs for j, (a, b) in enumerate(zip(self._learned(r)[0], pf))
+                       if a >= 0 and b == FACE_NONE}
+            p.faces = tuple(FACE_ANY if j in touched else f for j, f in enumerate(p.faces))
+            for r in refs:
+                self._orig.setdefault(r.name, (r.faces, dict(r.flags)))
+                r.faces = (FACE_NEVER,) * len(r.faces)
+            done.append(nm)
+        return done
 
     # ------------------------------------------------------------- I/O
     def save(self, path: str | Path) -> None:

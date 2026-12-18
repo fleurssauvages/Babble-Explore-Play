@@ -7,5 +7,6 @@ bep/assets/_generated_*
 bep/motor/native/build/
 bep/motor/native/*.so
 bep/motor/native/.build.lock
+bep/motor/native/.mujoco_version
 CLAUDE.md
 scripts/

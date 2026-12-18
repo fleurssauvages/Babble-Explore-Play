@@ -169,16 +169,32 @@ stop it on its own, since it can overestimate where learning rarely went. When a
 the best by a cost of three terms: Φ from the cognitive map (how far the goal still is), a reward when the goal is
 reached (a dopamine burst), and a barrier against unwanted contacts (a withdrawal reflex).
 
+## Results
+
+Tasks are solved zero-shot with the learning of `runs/seed0` after 3 epochs (`epoch_2`), on the Franka arm.
+
 <p align="center">
   <img src="assets/readme/tower_seed0.gif" alt="tower, seed 0" width="480">
-  <img src="assets/readme/tower_seed1.gif" alt="tower, seed 1" width="480"><br>
-  <sub><i>Figure 12. Two towers after 3 epochs of learning, in real time: seed 0 (21.3 s) and seed 1 (22.9 s).</i></sub>
+  <img src="assets/readme/tower_seed7.gif" alt="tower, seed 7" width="480"><br>
+  <sub><i>Figure 12. Two towers after 3 epochs of learning, in real time: seed 0 (18.4 s) and seed 7 (21.8 s).</i></sub>
+</p>
+
+<p align="center">
+  <img src="assets/readme/tower_grid.png" alt="tower, seeds 0 to 15" width="960"><br>
+  <sub><i>Figure 14. The tower on seeds 0 to 15: 10 solved, 6 out of time (40 s). Grey tiles give the
+  highest stack reached: five of them built the full tower, which then fell.</i></sub>
 </p>
 
 <p align="center">
   <img src="assets/readme/restack_seed0.gif" alt="restack, seed 0" width="480">
   <img src="assets/readme/restack_seed1.gif" alt="restack, seed 1" width="480"><br>
   <sub><i>Figure 13. Reversing a tower (A on top, then D on top) after 3 epochs of learning, in real time: seed 0 (21.4 s) and seed 1 (24.0 s).</i></sub>
+</p>
+
+<p align="center">
+  <img src="assets/readme/restack_grid.png" alt="restack, seeds 0 to 15" width="960"><br>
+  <sub><i>Figure 15. Reversing a tower on seeds 0 to 15: 7 solved, 8 out of time (60 s), 1 without a
+  plan. Grey tiles give the highest reversed stack reached: six of them built it in full, which then fell.</i></sub>
 </p>
 
 ## Run

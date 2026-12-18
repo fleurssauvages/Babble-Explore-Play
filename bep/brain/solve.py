@@ -152,6 +152,18 @@ def settled_graph(env, R, ctl, *, rec=None) -> tuple[frozenset, float]:
     return g, t
 
 
+def refined_now(env, R, parents) -> set:
+    """The relations among ``parents`` (absorbed now, RelationSet.absorb) a learned refinement of which holds in the
+    current state, read on the learned patterns."""
+    refs = {p: {r.name for r in R.refinements(p)} for p in parents}
+    R.absorb(())
+    try:
+        held = {i.rel for i in relation_graph(env, R)}
+    finally:
+        R.absorb(parents)
+    return {p for p, names in refs.items() if names & held}
+
+
 def planning_progress(bar, elapsed):
     if bar is None or not bar.enabled:
         return None
@@ -169,37 +181,48 @@ def run_task(env, R, lib, models, ctl, goal, support, saved, *, max_time, verbos
         return dict(success=success, actions=log, decisions=len(log), plan_wall=round(plan_wall, 1),
                     wall=round(time.time() - t_wall, 1), **kw)
 
-    while t < max_time - CONTROL_DT:
-        rels = as_tuples(relation_graph(env, R))
-        if goal.unmet(rels) == 0:
-            if success_test(env, support):                                 # checked at once, no waiting
-                return result(True, time=round(t, 2))
-            if bar:
-                bar.update(t, "settling")
-            t += rest(env, ctl)                       # the relations are right: let go and let the scene settle
-            if success_test(env, support):
-                return result(True, time=round(t, 2))
-        tp = time.time()
-        poses = object_poses(env)
-        key, info = agent.decide(rels, poses, covered_calls(env, lib, agent.model),
-                                 on_progress=planning_progress(bar, t))
-        plan_wall += time.time() - tp
-        if key is None:
-            return result(False, time=None, reason="search limit" if info["state_limit_reached"] else "no plan",
-                          info=info)
-        out = execute_brain_call(env, R, lib, ctl, key, timeout=min(EXEC["timeout_s"], max_time - t),
-                                 rec=rec, bar=bar, elapsed=t)
-        t += out["time"]
-        rels2, ts = settled_graph(env, R, ctl, rec=rec)
-        t += ts
-        entry = {"t0": round(t - out["time"] - ts, 2), "action": name(key), **out, "plan": info["plan"],
-                 "plan_s": info["plan_s"], "p_planned": info["p_first"], "unmet_after": goal.unmet(rels2),
-                 "ok": agent.observe(rels, key, out["time"], rels2, poses, out["result"], object_poses(env))}
-        log.append(entry)
-        if verbose:
-            if bar:
-                bar.clear()
-            print("   ", json.dumps(entry, default=str), flush=True)
+    absorbed: list = []                        # inclusion (EXEC['inclusion']): the relations read with their refinements
+    try:
+        while t < max_time - CONTROL_DT:
+            rels = as_tuples(relation_graph(env, R))
+            if goal.unmet(rels) == 0:
+                if success_test(env, support):                                 # checked at once, no waiting
+                    return result(True, time=round(t, 2))
+                if bar:
+                    bar.update(t, "settling")
+                t += rest(env, ctl)                       # the relations are right: let go and let the scene settle
+                if success_test(env, support):
+                    return result(True, time=round(t, 2))
+            tp = time.time()
+            poses = object_poses(env)
+            key, info = agent.decide(rels, poses, covered_calls(env, lib, agent.model),
+                                     on_progress=planning_progress(bar, t))
+            plan_wall += time.time() - tp
+            if key is None:
+                return result(False, time=None, reason="search limit" if info["state_limit_reached"] else "no plan",
+                              info=info)
+            call_absorbed = R.absorb(absorbed + [lib[key[0]][0].target]) if EXEC["inclusion"] else []
+            out = execute_brain_call(env, R, lib, ctl, key, timeout=min(EXEC["timeout_s"], max_time - t),
+                                     rec=rec, bar=bar, elapsed=t)
+            t += out["time"]
+            rels2, ts = settled_graph(env, R, ctl, rec=rec)
+            t += ts
+            entry = {"t0": round(t - out["time"] - ts, 2), "action": name(key), **out, "plan": info["plan"],
+                     "plan_s": info["plan_s"], "p_planned": info["p_first"], "unmet_after": goal.unmet(rels2),
+                     "ok": agent.observe(rels, key, out["time"], rels2, poses, out["result"], object_poses(env))}
+            if call_absorbed:
+                # kept: the relations a refinement of which holds now (made with an extra contact); all dropped when
+                # the outcome is not what the brain expected (it plans again from the learned relations)
+                absorbed = sorted(refined_now(env, R, call_absorbed)) if entry["ok"] else []
+                entry["absorbed"] = absorbed
+                R.absorb(absorbed)
+            log.append(entry)
+            if verbose:
+                if bar:
+                    bar.clear()
+                print("   ", json.dumps(entry, default=str), flush=True)
+    finally:
+        R.absorb(())                              # the learned relations again (the library is shared by episodes)
     return result(False, time=None, reason="time")
 
 

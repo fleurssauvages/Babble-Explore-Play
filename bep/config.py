@@ -113,6 +113,11 @@ EXEC = dict(
     arm_rollouts=128,
     goal_reward=0.05,
     keep_min=5,
+    # tasks only (bep.brain.solve, never learning): a call whose target relation is made with an extra contact (a
+    # learned refinement of it, e.g. the palm on top of a grasped body) counts as made, and the refinement is read
+    # as its target until the episode ends or a call's outcome is not what the brain expected
+    # (bep.world.relations.RelationSet.absorb)
+    inclusion=True,
 )
 
 HOG = dict(

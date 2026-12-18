@@ -33,10 +33,15 @@ def _module():
         here = Path(__file__).resolve().parent
         with open(here / ".build.lock", "w") as lock:       # many workers may start at once: one builds
             fcntl.flock(lock, fcntl.LOCK_EX)
+            import mujoco
             so = list(here.glob("_fused*.so"))
-            if not so or min(f.stat().st_mtime for f in so) < (here / "fused.cpp").stat().st_mtime:   # missing or stale
-                subprocess.check_call([sys.executable, str(here / "setup.py"), "build_ext", "--inplace"],
+            stamp = here / ".mujoco_version"                # the MuJoCo the module was built against (it links libmujoco)
+            built_for = stamp.read_text().strip() if stamp.exists() else None
+            if (not so or min(f.stat().st_mtime for f in so) < (here / "fused.cpp").stat().st_mtime    # missing or stale
+                    or built_for != mujoco.__version__):
+                subprocess.check_call([sys.executable, str(here / "setup.py"), "build_ext", "--inplace", "--force"],
                                       stdout=subprocess.DEVNULL)
+                stamp.write_text(mujoco.__version__)
         sys.path.insert(0, str(here))
         import _fused  # noqa: E402
         _MOD = _fused
